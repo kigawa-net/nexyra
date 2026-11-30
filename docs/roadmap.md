@@ -116,12 +116,14 @@
 - Vulkan ローダ（libvulkan.so.1 を dlopen）・インスタンス/デバイス/キューの初期化
 - HOST_VISIBLE バッファ、descriptor set、compute pipeline、command buffer、fence
 - FP32 add カーネル（`VulkanBackend::add`）。Intel Arc A750 と lavapipe で CPU と完全一致
-- FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 スレッド・ループ実装）。
-  16³〜64×32×48 で CPU と一致。256³ で Arc 約 32–34 GFLOP/s、lavapipe 約 10 GFLOP/s
+- FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 共有メモリタイル、Workgroup 同期）。
+  16³〜256³ と端数形状で CPU と一致。256³ で Arc A750 約 54–57 GFLOP/s（タイル化前 32–34）、
+  lavapipe 約 12–17 GFLOP/s
+- `nexyra serve`: 保存済みモデルを OpenAI 互換 API（`/v1/completions`）として配信
 
 未着手:
 
-- 共有メモリを使ったタイル化・レジスタブロッキング
+- レジスタブロッキング（4×4 出力/スレッド）による更なる高速化
 - バッファ・descriptor・コマンドバッファの再利用（現在は呼び出しごとに作成）
 - Kernel Fusion
 - CPU/GPU の詳細なベンチマーク比較
@@ -196,7 +198,8 @@
 
 - OpenAI 互換 API サーバーの最小実装（`nexyra-api`）: `/v1/models`、`/v1/completions`、
   `/health`。HTTP/1.1 と JSON は自前実装。`Completer` トレイトでモデルを差し替える
-- ストリーミング・認証・モデル接続（CLI から API への配線）は未実装
+- `nexyra serve` で保存済みモデルを配信（CLI が `Completer` を実装、生成は Mutex で直列化）
+- ストリーミング・認証・keep-alive は未実装
 
 **成果物**
 

@@ -11,10 +11,10 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 
 > **現在の状態: Phase 4（GPU Compute）進行中**
 > Phase 0–3 は完了し、Tokenizer → LM → 学習 → CLI → 生成（KV cache）が動きます。
-> Vulkan Compute は add と FP32 matmul まで実装し、Intel Arc A750 と lavapipe で
-> CPU と一致することを確認しました（256³ で Arc 約 32–34 GFLOP/s）。
-> OpenAI 互換 API サーバーの最小実装（`/v1/completions`）も先行して入っています。
-> カーネルのタイル化・Kernel Fusion は未着手です（テスト 237 件）。
+> Vulkan Compute は add と FP32 matmul（16×16 共有メモリタイル）まで実装し、
+> Intel Arc A750 と lavapipe で CPU と一致することを確認しました。
+> 256³ matmul は Arc A750 で約 54–57 GFLOP/s（タイル化前の約 1.7 倍）。
+> `nexyra serve` で保存済みモデルを OpenAI 互換 API として配信できます（テスト 241 件）。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
@@ -155,6 +155,13 @@ cargo run --release -p nexyra-cli -- train \
 # 生成: 保存したモデルからテキストを生成
 cargo run --release -p nexyra-cli -- generate \
   --model model --prompt "nexyra " --max-new 32
+
+# API: OpenAI 互換サーバーとして配信
+cargo run --release -p nexyra-cli -- serve \
+  --model model --addr 127.0.0.1:8080
+curl -s http://127.0.0.1:8080/v1/completions \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"nexyra ","max_tokens":16}'
 ```
 
 `nexyra --help` で全オプションを表示します。学習と生成の一連の流れだけを
