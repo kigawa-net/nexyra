@@ -53,10 +53,10 @@ impl KernelDescriptor {
     pub fn new(name: impl Into<String>, workgroup_size: Dim3) -> Result<Self> {
         let name = name.into();
         if name.is_empty() {
-            return Err(Error::shape("kernel name must not be empty"));
+            return Err(Error::invalid_argument("kernel name must not be empty"));
         }
         if workgroup_size.volume() == 0 {
-            return Err(Error::shape("workgroup size must be non-zero"));
+            return Err(Error::invalid_argument("workgroup size must be non-zero"));
         }
         Ok(Self {
             name,
@@ -88,7 +88,9 @@ impl LaunchConfig {
     /// 構成を生成する。どの次元も 0 であってはならない。
     pub fn new(grid: Dim3, workgroup: Dim3) -> Result<Self> {
         if grid.volume() == 0 || workgroup.volume() == 0 {
-            return Err(Error::shape("grid and workgroup must be non-zero"));
+            return Err(Error::invalid_argument(
+                "grid and workgroup must be non-zero",
+            ));
         }
         Ok(Self { grid, workgroup })
     }
@@ -98,7 +100,9 @@ impl LaunchConfig {
     /// `elements == 0`、`workgroup_size == 0`、またはグリッド数が `u32` に収まらない場合はエラー。
     pub fn for_elements(elements: usize, workgroup_size: u32) -> Result<Self> {
         if elements == 0 || workgroup_size == 0 {
-            return Err(Error::shape("elements and workgroup size must be non-zero"));
+            return Err(Error::invalid_argument(
+                "elements and workgroup size must be non-zero",
+            ));
         }
         let groups = elements.div_ceil(workgroup_size as usize);
         let groups = u32::try_from(groups).map_err(|_| Error::Overflow)?;

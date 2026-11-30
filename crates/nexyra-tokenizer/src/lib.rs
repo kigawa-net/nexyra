@@ -172,12 +172,12 @@ impl BpeTokenizer {
     /// `vocab_size` が 256 未満、または [`MAX_VOCAB_SIZE`] を超える場合。
     pub fn train(corpus: &str, vocab_size: usize) -> Result<Self> {
         if vocab_size < BYTE_VOCAB_SIZE {
-            return Err(Error::shape(format!(
+            return Err(Error::invalid_argument(format!(
                 "vocab_size {vocab_size} is below the minimum {BYTE_VOCAB_SIZE}"
             )));
         }
         if vocab_size > MAX_VOCAB_SIZE {
-            return Err(Error::shape(format!(
+            return Err(Error::invalid_argument(format!(
                 "vocab_size {vocab_size} exceeds the maximum {MAX_VOCAB_SIZE}"
             )));
         }
@@ -242,7 +242,9 @@ impl BpeTokenizer {
     pub fn add_special_token(&mut self, name: &str) -> Result<u32> {
         check_special_name(name)?;
         if self.specials.iter().any(|s| s == name) {
-            return Err(Error::shape(format!("duplicate special token {name:?}")));
+            return Err(Error::invalid_argument(format!(
+                "duplicate special token {name:?}"
+            )));
         }
         let id = self.vocab_size();
         self.specials.push(name.to_owned());
@@ -351,9 +353,9 @@ impl BpeTokenizer {
     /// # Errors
     ///
     /// ヘッダ・件数・行の形式違反、未定義 ID の参照、重複する併合規則、
-    /// 不正・重複した special 名、末尾の余分な行はすべて [`Error::Shape`]。
+    /// 不正・重複した special 名、末尾の余分な行はすべて [`Error::InvalidArgument`]。
     pub fn from_text(text: &str) -> Result<Self> {
-        let bad = |m: &str| Error::shape(format!("invalid tokenizer file: {m}"));
+        let bad = |m: &str| Error::invalid_argument(format!("invalid tokenizer file: {m}"));
         let body = text
             .strip_suffix('\n')
             .ok_or_else(|| bad("missing trailing newline"))?;
@@ -407,20 +409,20 @@ impl BpeTokenizer {
     ///
     /// # Errors
     ///
-    /// I/O 失敗時。共有エラー型に I/O 用の種別が無いため [`Error::Shape`] に文脈として包む。
+    /// I/O 失敗時は [`Error::Io`]。
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         std::fs::write(path.as_ref(), self.to_text())
-            .map_err(|e| Error::shape(format!("failed to write tokenizer: {e}")))
+            .map_err(|e| Error::io(format!("failed to write tokenizer: {e}")))
     }
 
     /// ファイルから読み込む（[`from_text`](Self::from_text)）。
     ///
     /// # Errors
     ///
-    /// I/O 失敗（[`Error::Shape`] に包む）または形式違反。
+    /// I/O 失敗は [`Error::Io`]、形式違反は [`Error::InvalidArgument`]。
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let text = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| Error::shape(format!("failed to read tokenizer: {e}")))?;
+            .map_err(|e| Error::io(format!("failed to read tokenizer: {e}")))?;
         Self::from_text(&text)
     }
 }
@@ -435,7 +437,7 @@ fn parse_u(s: &str) -> Option<usize> {
 
 fn check_special_name(name: &str) -> Result<()> {
     if name.is_empty() || name.chars().any(char::is_whitespace) {
-        return Err(Error::shape(format!(
+        return Err(Error::invalid_argument(format!(
             "invalid special token name {name:?} (must be non-empty, no whitespace)"
         )));
     }

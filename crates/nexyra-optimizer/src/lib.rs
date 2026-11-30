@@ -27,8 +27,7 @@ pub trait Optimizer {
 }
 
 fn invalid(msg: &str) -> Error {
-    // `nexyra_core::Error` に引数エラーの種別が無いため、形状エラーで代用する。
-    Error::shape(format!("invalid hyperparameter: {msg}"))
+    Error::invalid_argument(format!("invalid hyperparameter: {msg}"))
 }
 
 /// 値と勾配を取り出す。勾配が無ければ `None`。長さが違えば形状エラー。

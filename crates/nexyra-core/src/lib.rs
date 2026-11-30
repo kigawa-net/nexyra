@@ -36,6 +36,21 @@ pub enum Error {
         /// 有効な要素数。
         len: usize,
     },
+    /// 引数が不正（ハイパーパラメータ、アラインメント、語彙サイズなど）。
+    InvalidArgument {
+        /// 何が不正かの説明。
+        message: String,
+    },
+    /// 入出力エラー。
+    Io {
+        /// OS から返されたメッセージ。
+        message: String,
+    },
+    /// メモリを確保できなかった。
+    OutOfMemory {
+        /// 要求されたバイト数。
+        requested: usize,
+    },
     /// サイズ計算などのオーバーフロー。
     Overflow,
     /// バックエンド・実装が未対応の操作。
@@ -49,6 +64,20 @@ impl Error {
             message: message.into(),
         }
     }
+
+    /// 引数エラーを生成する。
+    pub fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::InvalidArgument {
+            message: message.into(),
+        }
+    }
+
+    /// 入出力エラーを生成する。
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::Io {
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -58,6 +87,11 @@ impl fmt::Display for Error {
             Self::UnsupportedDType { dtype } => write!(f, "unsupported dtype: {dtype}"),
             Self::IndexOutOfBounds { index, len } => {
                 write!(f, "index {index} out of bounds (len {len})")
+            }
+            Self::InvalidArgument { message } => write!(f, "invalid argument: {message}"),
+            Self::Io { message } => write!(f, "io error: {message}"),
+            Self::OutOfMemory { requested } => {
+                write!(f, "out of memory (requested {requested} bytes)")
             }
             Self::Overflow => write!(f, "size overflow"),
             Self::Unsupported(what) => write!(f, "unsupported operation: {what}"),

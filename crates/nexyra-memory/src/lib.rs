@@ -112,11 +112,13 @@ impl HostAllocator {
 
     fn check_owned(&self, block: &Block) -> Result<()> {
         if block.allocator_id != self.id {
-            return Err(Error::Unsupported("block belongs to another allocator"));
+            return Err(Error::invalid_argument(
+                "block belongs to another allocator",
+            ));
         }
         match self.live.get(&block.offset) {
             Some(&(size, align)) if size == block.size && align == block.align => Ok(()),
-            _ => Err(Error::Unsupported("block is not live (double free?)")),
+            _ => Err(Error::invalid_argument("block is not live (double free?)")),
         }
     }
 
@@ -140,10 +142,10 @@ impl HostAllocator {
 impl Allocator for HostAllocator {
     fn alloc(&mut self, size: usize, align: usize) -> Result<Block> {
         if size == 0 {
-            return Err(Error::Unsupported("zero-sized allocation"));
+            return Err(Error::invalid_argument("zero-sized allocation"));
         }
         if !align.is_power_of_two() {
-            return Err(Error::Unsupported("alignment must be a power of two"));
+            return Err(Error::invalid_argument("alignment must be a power of two"));
         }
         let mut found = None;
         for (i, &(start, len)) in self.free_list.iter().enumerate() {
@@ -158,7 +160,7 @@ impl Allocator for HostAllocator {
             }
         }
         let Some((i, start, end, aligned)) = found else {
-            return Err(Error::Unsupported("out of memory"));
+            return Err(Error::OutOfMemory { requested: size });
         };
         let tail = aligned + size;
         // 先頭の余白と末尾の余りを空き領域として残す。
