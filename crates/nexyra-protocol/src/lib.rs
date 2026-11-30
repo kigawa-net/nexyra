@@ -19,6 +19,15 @@
 
 use nexyra_core::{Error, Result};
 
+mod messages;
+mod transport;
+
+pub use messages::{
+    decode_heartbeat, decode_hello, decode_node_info, encode_heartbeat, encode_hello,
+    encode_node_info, Hello,
+};
+pub use transport::Connection;
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-protocol";
 
@@ -270,6 +279,38 @@ pub fn get_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
         .ok_or_else(|| invalid("truncated u32"))?;
     *pos = end;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// リトルエンディアンの `u64` を追記する。
+pub fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// 先頭からリトルエンディアンの `u64` を読み、`pos` を進める。
+pub fn get_u64(bytes: &[u8], pos: &mut usize) -> Result<u64> {
+    let end = pos.checked_add(8).ok_or(Error::Overflow)?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid("truncated u64"))?;
+    *pos = end;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+/// リトルエンディアンの `u16` を追記する。
+pub fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// 先頭からリトルエンディアンの `u16` を読み、`pos` を進める。
+pub fn get_u16(bytes: &[u8], pos: &mut usize) -> Result<u16> {
+    let end = pos.checked_add(2).ok_or(Error::Overflow)?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| invalid("truncated u16"))?;
+    *pos = end;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 /// 長さ（u32）+ UTF-8 バイト列で文字列を追記する。
