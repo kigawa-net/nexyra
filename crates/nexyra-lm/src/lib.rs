@@ -2,10 +2,224 @@
 //!
 //! 言語モデル本体（backbone・LM head）。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
-//! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
+//! token Embedding → 因果 [`TransformerBlock`] × N → 最終 RMSNorm → LM head、という
+//! decoder-only の Transformer。入力は 1 系列（batch 次元なし）で、出力 logits は
+//! `[seq, vocab_size]`。設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use nexyra_autograd::{Graph, NodeId};
+use nexyra_compute::Backend;
+use nexyra_core::{Error, Result};
+use nexyra_neural::{Embedding, Lcg, Linear, TransformerBlock};
+use nexyra_tensor::{Shape, Tensor};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-lm";
+
+/// 言語モデルの設定。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LmConfig {
+    /// 語彙サイズ。
+    pub vocab_size: usize,
+    /// 隠れ次元。`num_heads` で割り切れること。
+    pub hidden_size: usize,
+    /// Transformer ブロック数。
+    pub num_layers: usize,
+    /// アテンションのヘッド数。
+    pub num_heads: usize,
+    /// 受け付ける最大系列長。
+    pub max_seq_len: usize,
+    /// 最終 RMSNorm の `eps`（ブロック内の正規化は neural 側の固定値を使う）。
+    pub rms_eps: f32,
+    /// 真なら LM head の重みに Embedding 表を共有する。
+    pub tie_embeddings: bool,
+}
+
+impl LmConfig {
+    /// テスト・試作用の小さなプリセット（hidden 32, layers 2, heads 4, seq 64）。
+    pub fn tiny(vocab_size: usize) -> Self {
+        Self {
+            vocab_size,
+            hidden_size: 32,
+            num_layers: 2,
+            num_heads: 4,
+            max_seq_len: 64,
+            rms_eps: 1e-5,
+            tie_embeddings: false,
+        }
+    }
+
+    /// 設定の妥当性を検査する。不正なら `Error::InvalidArgument`。
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: &str| Err(Error::invalid_argument(format!("LmConfig: {m}")));
+        if self.vocab_size == 0 {
+            return bad("vocab_size must be non-zero");
+        }
+        if self.hidden_size == 0 {
+            return bad("hidden_size must be non-zero");
+        }
+        if self.num_layers == 0 {
+            return bad("num_layers must be non-zero");
+        }
+        if self.num_heads == 0 {
+            return bad("num_heads must be non-zero");
+        }
+        if self.hidden_size % self.num_heads != 0 {
+            return bad("hidden_size must be a multiple of num_heads");
+        }
+        if self.max_seq_len == 0 {
+            return bad("max_seq_len must be non-zero");
+        }
+        if !self.rms_eps.is_finite() || self.rms_eps <= 0.0 {
+            return bad("rms_eps must be positive and finite");
+        }
+        Ok(())
+    }
+}
+
+/// 親 seed と通し番号から子 seed を作る。
+fn sub_seed(seed: u64, k: u64) -> u64 {
+    let mut rng = Lcg::new(seed ^ k.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    let hi = (rng.next_f32().to_bits() as u64) << 32;
+    hi | rng.next_f32().to_bits() as u64
+}
+
+/// decoder-only Transformer 言語モデル。
+#[derive(Debug, Clone)]
+pub struct TransformerLm {
+    config: LmConfig,
+    embedding: Embedding,
+    blocks: Vec<TransformerBlock>,
+    final_norm: NodeId,
+    /// `tie_embeddings` が偽のときのみ `Some`。
+    head: Option<Linear>,
+}
+
+impl TransformerLm {
+    /// 設定を検証し、パラメータを `graph` 上に確保する。同じ `seed` なら同じ初期値。
+    pub fn init(graph: &mut Graph, config: LmConfig, seed: u64) -> Result<Self> {
+        config.validate()?;
+        let h = config.hidden_size;
+        let embedding = Embedding::init(graph, config.vocab_size, h, sub_seed(seed, 1))?;
+        let mut blocks = Vec::with_capacity(config.num_layers);
+        for i in 0..config.num_layers as u64 {
+            blocks.push(TransformerBlock::init(
+                graph,
+                h,
+                config.num_heads,
+                true,
+                sub_seed(seed, 100 + i),
+            )?);
+        }
+        let norm = Tensor::from_vec(Shape::new(vec![h])?, vec![1.0; h])?;
+        let final_norm = graph.leaf(norm, true);
+        let head = if config.tie_embeddings {
+            None
+        } else {
+            Some(Linear::init_no_bias(
+                graph,
+                h,
+                config.vocab_size,
+                sub_seed(seed, 2),
+            )?)
+        };
+        Ok(Self {
+            config,
+            embedding,
+            blocks,
+            final_norm,
+            head,
+        })
+    }
+
+    /// 設定。
+    pub fn config(&self) -> &LmConfig {
+        &self.config
+    }
+
+    fn embedding_table(&self) -> NodeId {
+        self.embedding.params()[0]
+    }
+
+    /// `tokens` → logits `[tokens.len(), vocab_size]`。
+    ///
+    /// 長さは `1..=max_seq_len`、各 token は `< vocab_size`（違反は `Error`）。
+    pub fn forward(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        tokens: &[usize],
+    ) -> Result<NodeId> {
+        if tokens.is_empty() || tokens.len() > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: sequence length {} must be in 1..={}",
+                tokens.len(),
+                self.config.max_seq_len
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t >= self.config.vocab_size) {
+            return Err(Error::IndexOutOfBounds {
+                index: t,
+                len: self.config.vocab_size,
+            });
+        }
+        let mut x = self.embedding.forward(graph, be, tokens)?;
+        for b in &self.blocks {
+            x = b.forward(graph, be, x)?;
+        }
+        let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+        match &self.head {
+            Some(head) => head.forward(graph, be, x),
+            None => {
+                let wt = graph.transpose(be, self.embedding_table())?;
+                graph.matmul(be, x, wt)
+            }
+        }
+    }
+
+    /// 全学習対象パラメータ（重複なし）。
+    pub fn params(&self) -> Vec<NodeId> {
+        let mut p = self.embedding.params();
+        for b in &self.blocks {
+            p.extend(b.params());
+        }
+        p.push(self.final_norm);
+        if let Some(head) = &self.head {
+            p.extend(head.params());
+        }
+        p
+    }
+
+    /// 名前付きパラメータ（チェックポイント保存用）。順序は [`Self::params`] と同じ。
+    ///
+    /// tie 時は `head` を含まない（`embedding` が兼ねる）。
+    pub fn named_params(&self, _graph: &Graph) -> Vec<(String, NodeId)> {
+        let mut out = vec![("embedding".to_string(), self.embedding_table())];
+        for (i, b) in self.blocks.iter().enumerate() {
+            let mut names = vec![format!("blocks.{i}.norm1")];
+            for h in 0..self.config.num_heads {
+                for w in ["wq", "wk", "wv", "wo"] {
+                    names.push(format!("blocks.{i}.attn.heads.{h}.{w}"));
+                }
+            }
+            names.push(format!("blocks.{i}.attn.out_bias"));
+            names.push(format!("blocks.{i}.norm2"));
+            for n in ["up.weight", "up.bias", "down.weight", "down.bias"] {
+                names.push(format!("blocks.{i}.ff.{n}"));
+            }
+            let ids = b.params();
+            debug_assert_eq!(names.len(), ids.len());
+            out.extend(names.into_iter().zip(ids));
+        }
+        out.push(("final_norm".to_string(), self.final_norm));
+        if let Some(head) = &self.head {
+            out.push(("head".to_string(), head.weight()));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;

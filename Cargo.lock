@@ -145,6 +145,9 @@ dependencies = [
 name = "nexyra-lm"
 version = "0.1.0"
 dependencies = [
+ "nexyra-autograd",
+ "nexyra-backend-cpu",
+ "nexyra-compute",
  "nexyra-core",
  "nexyra-neural",
  "nexyra-tensor",

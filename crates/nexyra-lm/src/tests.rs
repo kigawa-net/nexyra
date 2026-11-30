@@ -1,0 +1,171 @@
+use std::collections::HashSet;
+
+use nexyra_backend_cpu::CpuBackend;
+
+use super::*;
+
+fn setup(tie: bool) -> (Graph, TransformerLm) {
+    let mut g = Graph::new();
+    let mut c = LmConfig::tiny(20);
+    c.tie_embeddings = tie;
+    let lm = TransformerLm::init(&mut g, c, 7).unwrap();
+    (g, lm)
+}
+
+fn count(g: &Graph, ids: &[NodeId]) -> usize {
+    ids.iter().map(|&i| g.value(i).unwrap().numel()).sum()
+}
+
+#[test]
+fn config_validation() {
+    assert!(LmConfig::tiny(10).validate().is_ok());
+    let t = LmConfig::tiny(10);
+    for c in [
+        LmConfig {
+            vocab_size: 0,
+            ..t.clone()
+        },
+        LmConfig {
+            hidden_size: 0,
+            ..t.clone()
+        },
+        LmConfig {
+            num_layers: 0,
+            ..t.clone()
+        },
+        LmConfig {
+            num_heads: 0,
+            ..t.clone()
+        },
+        LmConfig {
+            num_heads: 5,
+            ..t.clone()
+        },
+        LmConfig {
+            max_seq_len: 0,
+            ..t.clone()
+        },
+        LmConfig {
+            rms_eps: 0.0,
+            ..t.clone()
+        },
+    ] {
+        assert!(matches!(c.validate(), Err(Error::InvalidArgument { .. })));
+        assert!(TransformerLm::init(&mut Graph::new(), c, 1).is_err());
+    }
+}
+
+#[test]
+fn forward_shape() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    let y = lm.forward(&mut g, &be, &[1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(g.value(y).unwrap().shape().dims(), &[5, 20]);
+    let (mut g, lm) = setup(true);
+    let y = lm.forward(&mut g, &be, &[1, 2, 3]).unwrap();
+    assert_eq!(g.value(y).unwrap().shape().dims(), &[3, 20]);
+}
+
+#[test]
+fn causality() {
+    let be = CpuBackend::new();
+    for tie in [false, true] {
+        let (mut g, lm) = setup(tie);
+        let a = lm.forward(&mut g, &be, &[1, 2, 3, 4]).unwrap();
+        let b = lm.forward(&mut g, &be, &[1, 2, 3, 9]).unwrap();
+        let (va, vb) = (g.value(a).unwrap().to_vec(), g.value(b).unwrap().to_vec());
+        assert_eq!(va[..60], vb[..60]);
+        assert_ne!(va[60..], vb[60..]);
+    }
+}
+
+#[test]
+fn invalid_inputs() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    assert!(matches!(
+        lm.forward(&mut g, &be, &[20]),
+        Err(Error::IndexOutOfBounds { .. })
+    ));
+    assert!(lm.forward(&mut g, &be, &[]).is_err());
+    assert!(lm.forward(&mut g, &be, &[0; 65]).is_err());
+    assert!(lm.forward(&mut g, &be, &[0; 64]).is_ok());
+}
+
+#[test]
+fn backward_gives_finite_grads_to_all_params() {
+    let be = CpuBackend::new();
+    for tie in [false, true] {
+        let (mut g, lm) = setup(tie);
+        let logits = lm.forward(&mut g, &be, &[1, 2, 3, 4]).unwrap();
+        let loss = g.cross_entropy(&be, logits, &[2, 3, 4, 5]).unwrap();
+        assert!(g.value(loss).unwrap().to_vec()[0].is_finite());
+        g.backward(&be, loss).unwrap();
+        for (name, id) in lm.named_params(&g) {
+            let grad = g.grad(id).unwrap_or_else(|| panic!("no grad: {name}"));
+            assert!(grad.to_vec().iter().all(|v| v.is_finite()), "{name}");
+        }
+    }
+}
+
+#[test]
+fn tie_embeddings_param_count() {
+    let (g1, untied) = setup(false);
+    let (g2, tied) = setup(true);
+    let (p1, p2) = (untied.params(), tied.params());
+    assert_eq!(p1.len(), p2.len() + 1);
+    assert_eq!(count(&g1, &p1), count(&g2, &p2) + 32 * 20);
+    // 手計算: emb + blocks + final_norm (+ head)
+    let h = 32;
+    let block =
+        2 * h + 4 * (3 * h * (h / 4) + (h / 4) * h) + h + (h * 4 * h + 4 * h) + (4 * h * h + h);
+    assert_eq!(count(&g2, &p2), 20 * h + 2 * block + h);
+}
+
+#[test]
+fn named_params_unique_and_match_params() {
+    for tie in [false, true] {
+        let (g, lm) = setup(tie);
+        let named = lm.named_params(&g);
+        let names: HashSet<_> = named.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names.len(), named.len());
+        let ids: Vec<_> = named.iter().map(|(_, i)| *i).collect();
+        assert_eq!(ids, lm.params());
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        assert_eq!(names.contains("head"), !tie);
+    }
+}
+
+#[test]
+fn one_sgd_step_reduces_or_keeps_finite_loss() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    let (inp, tgt) = ([1usize, 2, 3, 4], [2usize, 3, 4, 5]);
+    let params = lm.params();
+    let loss_of = |g: &mut Graph| {
+        let l = lm.forward(g, &be, &inp).unwrap();
+        g.cross_entropy(&be, l, &tgt).unwrap()
+    };
+    let mark = g.len();
+    let l0 = loss_of(&mut g);
+    let before = g.value(l0).unwrap().to_vec()[0];
+    g.backward(&be, l0).unwrap();
+    for &p in &params {
+        let w = g.value(p).unwrap();
+        let gr = g.grad(p).unwrap().to_vec();
+        let new: Vec<f32> = w
+            .to_vec()
+            .iter()
+            .zip(&gr)
+            .map(|(a, b)| a - 0.1 * b)
+            .collect();
+        let t = Tensor::from_vec(w.shape().clone(), new).unwrap();
+        g.set_value(p, t).unwrap();
+    }
+    g.truncate(mark);
+    g.zero_grad();
+    let l1 = loss_of(&mut g);
+    let after = g.value(l1).unwrap().to_vec()[0];
+    assert!(before.is_finite() && after.is_finite());
+    assert!(after < before, "{before} -> {after}");
+}
