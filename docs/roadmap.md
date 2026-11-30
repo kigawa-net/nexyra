@@ -76,13 +76,18 @@
 実装済み:
 
 - バイト単位 BPE トークナイザ（学習・encode/decode・特殊トークン・保存/読み込み）
+- Transformer 部品: Linear・RMSNorm・Embedding・FeedForward（SiLU）・
+  Multi-Head Attention（causal mask）・pre-norm TransformerBlock
+- 自動微分の拡張: scale・broadcast_add・softmax・RMSNorm・LayerNorm・
+  gather_rows・SiLU・cross entropy（いずれも backward 付き）
+- トークンサンプリング（greedy・temperature・top-k・top-p、決定的 PRNG）
+- チェックポイントのバイナリ保存・読み込み（CRC-32 による破損検出）
 
 未着手:
 
-- Attention / FFN / RMSNorm を用いた Transformer backbone
-- LM head と自己回帰生成
-- 小規模モデルの事前学習
-- KV cache
+- Transformer backbone と LM head（`nexyra-lm`）
+- 小規模モデルの事前学習ループ（`nexyra-train`）
+- 自己回帰生成と KV cache（`nexyra-infer`）
 
 **成果物**
 
@@ -114,6 +119,11 @@
 - GPU 不在環境では CPU にフォールバックする
 
 ## Phase 5 — Distributed Runtime
+
+前倒しで実装済み:
+
+- ローカルストレージ抽象（`Store` / `LocalStore`、原子的書き込み）
+- チェックポイント形式 v1（名前付き f32 テンソル、リトルエンディアン、CRC-32）
 
 **成果物**
 

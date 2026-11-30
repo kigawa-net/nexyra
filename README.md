@@ -10,9 +10,9 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 振る舞うことを目指します。名称は Nexus（接続・結合）と Neural（神経回路）に由来します。
 
 > **現在の状態: Phase 3（Language Model）進行中**
-> Phase 0–2 は完了し、FP32 テンソル・CPU スカラーバックエンド・自動微分・
-> SGD/AdamW・バイト単位 BPE まで実装済みです（テスト 81 件）。
-> Transformer backbone と実際の学習は未着手です。
+> Phase 0–2 は完了し、Transformer の部品（Attention・FFN・RMSNorm・Embedding・Block）、
+> トークンサンプリング、チェックポイント保存まで実装済みです（テスト 133 件）。
+> LM 本体（backbone と LM head）・学習ループ・自己回帰生成は未着手です。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
