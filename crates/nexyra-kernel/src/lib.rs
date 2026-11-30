@@ -1,12 +1,41 @@
 //! # nexyra-kernel
 //!
-//! カーネル記述と起動インターフェース。
+//! カーネル記述と起動インターフェース、および SPIR-V カーネルの生成。
 //!
-//! 将来の GPU カーネルの土台となる最小限の型だけを定義する。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
+//!
+//! ## SPIR-V 要素演算カーネルとバックエンドとの契約
+//!
+//! [`elementwise_add`] / [`elementwise_mul`] / [`relu`] / [`scale`] が返すモジュールは
+//! 次の契約に従う（Vulkan バックエンドはこれに合わせてパイプラインを作る）。
+//!
+//! - 対象は FP32 の 1 次元配列。SPIR-V 1.3、`Shader` capability、Logical/GLSL450。
+//!   storage buffer を `StorageBuffer` ストレージクラスで使うため Vulkan 1.1 以上が必要。
+//! - EntryPoint は `"main"`（`GLCompute`）、`LocalSize = 64, 1, 1`
+//!   （[`LOCAL_SIZE_X`]）。ディスパッチのグループ数は `ceil(count / 64)`。
+//! - DescriptorSet 0 の storage buffer（std430、`struct { float data[]; }`、
+//!   `Block`、`ArrayStride 4`）:
+//!   - binding 0: 入力 `a`
+//!   - binding 1: 入力 `b`（add / mul のみ。relu / scale では宣言されない）
+//!   - binding 2: 出力 `out`
+//! - Push constant（offset 0 から）:
+//!   - add / mul / relu: `{ uint count; }`（size 4）
+//!   - scale: `{ uint count; float factor; }`（`count` は offset 0、`factor` は offset 4、size 8）
+//! - `GlobalInvocationId.x < count` のときだけ `out[gid]` を書く。
+//!
+//! ## glslc を使わない理由
+//!
+//! 開発環境にシェーダコンパイラ（glslc / glslangValidator）が無く、ビルド時の外部ツール依存も
+//! 避けたいので、[`spirv::SpirvBuilder`] で SPIR-V を Rust のみで組み立てる。出力は決定的で、
+//! 構造はユニットテストで検証する（GPU での受け入れ検証は Vulkan バックエンド側で行う）。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+pub mod kernels;
+pub mod spirv;
+
+pub use kernels::{elementwise_add, elementwise_mul, relu, scale, LOCAL_SIZE_X};
 
 use nexyra_core::{Error, Result};
 
