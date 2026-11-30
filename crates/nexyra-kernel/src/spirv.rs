@@ -94,6 +94,8 @@ pub enum StorageClass {
 /// 組み込み変数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltIn {
+    /// `WorkgroupId`。
+    WorkgroupId = 26,
     /// `LocalInvocationId`。
     LocalInvocationId = 27,
     /// `WorkgroupSize`。

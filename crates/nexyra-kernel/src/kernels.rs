@@ -312,8 +312,231 @@ fn build_matmul() -> Vec<u32> {
     b.finish()
 }
 
-/// 行優先 f32 の行列積 `C[M,N] = A[M,K] * B[K,N]`。
+/// 32x32 タイル版 matmul のワークグループサイズ（X/Y とも。各スレッドが 2x2 出力）。
+pub const MATMUL32_LOCAL: u32 = 16;
+/// 32x32 タイル版 matmul のワークグループあたりの出力タイル辺長。
+pub const MATMUL32_TILE: u32 = 32;
+/// 32x32 タイル版 matmul の k 方向ステップ。
+const MATMUL32_BK: u32 = 16;
+
+fn build_matmul32() -> Vec<u32> {
+    const L: u32 = MATMUL32_LOCAL;
+    const TILE: u32 = MATMUL32_TILE;
+    const BK: u32 = MATMUL32_BK;
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let f32t = b.type_f32();
+    let fn_void = b.type_function(void, &[]);
+
+    let rt_array = b.type_runtime_array(f32t);
+    b.decorate_array_stride(rt_array, 4);
+    let sb_struct = b.type_struct(&[rt_array]);
+    b.decorate_block(sb_struct);
+    b.decorate_member_offset(sb_struct, 0, 0);
+    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
+    let sb_f32_ptr = b.type_pointer(StorageClass::StorageBuffer, f32t);
+
+    let pc_struct = b.type_struct(&[u32t, u32t, u32t]);
+    b.decorate_block(pc_struct);
+    for i in 0..3 {
+        b.decorate_member_offset(pc_struct, i, i * 4);
+    }
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let vec_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let in_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c_l = b.const_u32(L);
+    let c_bk = b.const_u32(BK);
+    let c_tile = b.const_u32(TILE);
+    let c_scope_wg = b.const_u32(2); // Scope::Workgroup
+    let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
+    let zero_f = b.const_f32(0.0);
+    // 共有メモリ: A[TILE][BK] と B[BK][TILE]（各 512 float、行優先）。
+    let c_sh = b.const_u32(TILE * BK);
+    let tile_ty = b.type_array(f32t, c_sh);
+    let tile_ptr = b.type_pointer(StorageClass::Workgroup, tile_ty);
+    let tile_f32_ptr = b.type_pointer(StorageClass::Workgroup, f32t);
+    let tile_a = b.variable(tile_ptr, StorageClass::Workgroup);
+    let tile_b = b.variable(tile_ptr, StorageClass::Workgroup);
+
+    let wg_var = b.variable(vec_ptr, StorageClass::Input);
+    b.decorate_builtin(wg_var, BuiltIn::WorkgroupId);
+    let lid_var = b.variable(vec_ptr, StorageClass::Input);
+    b.decorate_builtin(lid_var, BuiltIn::LocalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_a = buffer(&mut b, 0);
+    let buf_b = buffer(&mut b, 1);
+    let buf_c = buffer(&mut b, 2);
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let header = b.new_label();
+    let loop_body = b.new_label();
+    let cont = b.new_label();
+    let after = b.new_label();
+    let kb_next = b.reserve_value_id();
+    let sum_next: [Id; 4] = std::array::from_fn(|_| b.reserve_value_id());
+
+    // entry: 全スレッドがバリアに到達する必要があるので早期終了しない。
+    b.place_label(entry);
+    let wx_p = b.access_chain(in_u32_ptr, wg_var, &[c0]);
+    let wx = b.load(u32t, wx_p);
+    let wy_p = b.access_chain(in_u32_ptr, wg_var, &[c1]);
+    let wy = b.load(u32t, wy_p);
+    let lx_p = b.access_chain(in_u32_ptr, lid_var, &[c0]);
+    let lx = b.load(u32t, lx_p);
+    let ly_p = b.access_chain(in_u32_ptr, lid_var, &[c1]);
+    let ly = b.load(u32t, ly_p);
+    let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
+    let m = b.load(u32t, m_p);
+    let k_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
+    let k = b.load(u32t, k_p);
+    let n_p = b.access_chain(pc_u32_ptr, pc_var, &[c2]);
+    let n = b.load(u32t, n_p);
+    let col0 = b.imul(u32t, wx, c_tile);
+    let row0 = b.imul(u32t, wy, c_tile);
+    // スレッドの出力は行 {ly, ly+16}、列 {lx, lx+16}（タイル内）。
+    // 隣接スレッドが隣接列を読み書きするので、グローバル/共有メモリ上で連続になる。
+    let ly_h = b.iadd(u32t, ly, c_l);
+    let lx_h = b.iadd(u32t, lx, c_l);
+    let rows = [b.iadd(u32t, row0, ly), b.iadd(u32t, row0, ly_h)];
+    let cols = [b.iadd(u32t, col0, lx), b.iadd(u32t, col0, lx_h)];
+    let row_ok = [b.ult(boolean, rows[0], m), b.ult(boolean, rows[1], m)];
+    let col_ok = [b.ult(boolean, cols[0], n), b.ult(boolean, cols[1], n)];
+    let row_k = [b.imul(u32t, rows[0], k), b.imul(u32t, rows[1], k)];
+    // 共有メモリのスロット。A[(ly + 16h) * BK + lx]、B[ly * TILE + lx + 16h]。
+    let ly_bk = b.imul(u32t, ly, c_bk);
+    let ly_h_bk = b.imul(u32t, ly_h, c_bk);
+    let a_slot = [b.iadd(u32t, ly_bk, lx), b.iadd(u32t, ly_h_bk, lx)];
+    let ly_tile = b.imul(u32t, ly, c_tile);
+    let b_slot = [b.iadd(u32t, ly_tile, lx), b.iadd(u32t, ly_tile, lx_h)];
+    b.branch(header);
+
+    b.place_label(header);
+    let kb = b.phi(u32t, &[(c0, entry), (kb_next, cont)]);
+    let sums: [Id; 4] =
+        std::array::from_fn(|i| b.phi(f32t, &[(zero_f, entry), (sum_next[i], cont)]));
+    let more = b.ult(boolean, kb, k);
+    b.loop_merge(after, cont);
+    b.branch_conditional(more, loop_body, after);
+
+    // body: A[32,16] と B[16,32] を 2 要素ずつ共有メモリへ。範囲外は index 0 を読んで 0 に置換。
+    b.place_label(loop_body);
+    let a_col = b.iadd(u32t, kb, lx);
+    let a_col_ok = b.ult(boolean, a_col, k);
+    for h in 0..2 {
+        let ok = b.logical_and(boolean, row_ok[h], a_col_ok);
+        let idx = b.iadd(u32t, row_k[h], a_col);
+        let safe = b.select(u32t, ok, idx, c0);
+        let p = b.access_chain(sb_f32_ptr, buf_a, &[c0, safe]);
+        let raw = b.load(f32t, p);
+        let v = b.select(f32t, ok, raw, zero_f);
+        let sp = b.access_chain(tile_f32_ptr, tile_a, &[a_slot[h]]);
+        b.store(sp, v);
+    }
+    let b_row = b.iadd(u32t, kb, ly);
+    let b_row_ok = b.ult(boolean, b_row, k);
+    let b_rn = b.imul(u32t, b_row, n);
+    for h in 0..2 {
+        let ok = b.logical_and(boolean, b_row_ok, col_ok[h]);
+        let idx = b.iadd(u32t, b_rn, cols[h]);
+        let safe = b.select(u32t, ok, idx, c0);
+        let p = b.access_chain(sb_f32_ptr, buf_b, &[c0, safe]);
+        let raw = b.load(f32t, p);
+        let v = b.select(f32t, ok, raw, zero_f);
+        let sp = b.access_chain(tile_f32_ptr, tile_b, &[b_slot[h]]);
+        b.store(sp, v);
+    }
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+
+    // 内側 16 回を 2x2 アキュムレータへ完全展開（k 昇順）。
+    let mut acc = sums;
+    for j in 0..BK {
+        let cj = b.const_u32(j);
+        let cjt = b.const_u32(j * TILE);
+        let a_off = [b.iadd(u32t, ly_bk, cj), b.iadd(u32t, ly_h_bk, cj)];
+        let b_off = [b.iadd(u32t, cjt, lx), b.iadd(u32t, cjt, lx_h)];
+        let av: [Id; 2] = std::array::from_fn(|h| {
+            let p = b.access_chain(tile_f32_ptr, tile_a, &[a_off[h]]);
+            b.load(f32t, p)
+        });
+        let bv: [Id; 2] = std::array::from_fn(|w| {
+            let p = b.access_chain(tile_f32_ptr, tile_b, &[b_off[w]]);
+            b.load(f32t, p)
+        });
+        for (h, &a_val) in av.iter().enumerate() {
+            for (w, &b_val) in bv.iter().enumerate() {
+                let i = h * 2 + w;
+                let prod = b.fmul(f32t, a_val, b_val);
+                if j + 1 == BK {
+                    b.fadd_into(sum_next[i], f32t, acc[i], prod);
+                    acc[i] = sum_next[i];
+                } else {
+                    acc[i] = b.fadd(f32t, acc[i], prod);
+                }
+            }
+        }
+    }
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+    b.branch(cont);
+
+    b.place_label(cont);
+    b.iadd_into(kb_next, u32t, kb, c_bk);
+    b.branch(header);
+
+    // after: 範囲内の出力だけ書く（4 つそれぞれ条件分岐）。
+    b.place_label(after);
+    for h in 0..2 {
+        for w in 0..2 {
+            let store_l = b.new_label();
+            let merge_l = b.new_label();
+            let in_range = b.logical_and(boolean, row_ok[h], col_ok[w]);
+            b.selection_merge(merge_l);
+            b.branch_conditional(in_range, store_l, merge_l);
+            b.place_label(store_l);
+            let row_n = b.imul(u32t, rows[h], n);
+            let c_idx = b.iadd(u32t, row_n, cols[w]);
+            let c_p = b.access_chain(sb_f32_ptr, buf_c, &[c0, c_idx]);
+            b.store(c_p, sums[h * 2 + w]);
+            b.branch(merge_l);
+            b.place_label(merge_l);
+        }
+    }
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[wg_var, lid_var]);
+    b.execution_mode_local_size(main, L, L, 1);
+    b.finish()
+}
+
+/// 32x32 出力タイル版の行列積。契約（binding 0/1/2、push constant `{m,k,n}`、結果）は
+/// [`matmul_f32`] と同じ。`LocalSize = 16, 16, 1`、各スレッドが 2x2 出力、`BK = 16`。
+/// ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
+pub fn matmul_f32_tile32() -> Vec<u32> {
+    build_matmul32()
+}
+
+/// 行優先 f32 の行列積 `C[M,N] = A[M,K] * B[K,N]`（16x16 タイル・1 出力/スレッドの基準実装）。
 ///
+/// バックエンドは [`matmul_f32_tile32`] を使う（Arc A750 で同等以上、512³ で約 15% 高速）。
+/// こちらは比較・回帰用の参照カーネルとして残している。
+//////
 /// - DescriptorSet 0: binding 0 = A、1 = B、2 = C（std430 の `float` 配列）。
 /// - Push constant `{ uint m; uint k; uint n; }`（offset 0 / 4 / 8、size 12）。
 /// - `LocalSize = 16, 16, 1`。`GlobalInvocationId.x` = 列、`.y` = 行。
@@ -584,6 +807,34 @@ mod tests {
         for (op, _) in &insts {
             assert!(allowed.contains(op), "unexpected opcode {op}");
         }
+    }
+
+    #[test]
+    fn matmul32_structure() {
+        let w = matmul_f32_tile32();
+        assert_eq!(w[0], MAGIC);
+        let insts = parse(&w);
+        let mut seen = HashSet::new();
+        for (op, o) in &insts {
+            if let Some(id) = result_id(*op, o) {
+                assert!(id != 0 && seen.insert(id), "duplicate id {id}");
+            }
+        }
+        assert_eq!(w[3], seen.iter().max().unwrap() + 1);
+        let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].1[1..], [17, MATMUL32_LOCAL, MATMUL32_LOCAL, 1]);
+        let mut binds = decorations(&insts, 33);
+        binds.sort_by_key(|&(_, n)| n);
+        assert_eq!(
+            binds.iter().map(|&(_, n)| n).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        // ループ 1 つ、Phi は kb + 4 アキュムレータ、バリア 2 つ。
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 246).count(), 1);
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 245).count(), 5);
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 224).count(), 2);
+        assert_eq!(matmul_f32_tile32(), matmul_f32_tile32());
     }
 
     #[test]

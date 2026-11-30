@@ -381,7 +381,8 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(&add_code, 4)?;
         self.pipeline_layout = layout;
         self.pipeline = pipeline;
-        let mm_code = nexyra_kernel::kernels::matmul_f32();
+        // 32x32 出力タイル（16x16 スレッド x 2x2 出力）。
+        let mm_code = nexyra_kernel::kernels::matmul_f32_tile32();
         let (layout, pipeline) = self.make_pipeline(&mm_code, 12)?;
         self.matmul_pipeline_layout = layout;
         self.matmul_pipeline = pipeline;
@@ -865,8 +866,9 @@ impl VulkanBackend {
         let a_bytes = mk.checked_mul(4).ok_or(Error::Overflow)?;
         let b_bytes = kn.checked_mul(4).ok_or(Error::Overflow)?;
         let c_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
-        let groups_x = n32.div_ceil(nexyra_kernel::kernels::MATMUL_LOCAL_X);
-        let groups_y = m32.div_ceil(nexyra_kernel::kernels::MATMUL_LOCAL_Y);
+        let tile = nexyra_kernel::kernels::MATMUL32_TILE;
+        let groups_x = n32.div_ceil(tile);
+        let groups_y = m32.div_ceil(tile);
         if groups_x > MAX_GROUPS || groups_y > MAX_GROUPS {
             return Err(Error::Unsupported(
                 "matmul: matrix too large for one dispatch",
@@ -1714,6 +1716,10 @@ mod tests {
                 (64, 64, 64),
                 (128, 128, 128),
                 (256, 256, 256),
+                (33, 35, 37),
+                (63, 65, 67),
+                (127, 129, 131),
+                (512, 512, 512),
                 (65, 33, 47),
                 (31, 17, 29),
                 (17, 1, 33),

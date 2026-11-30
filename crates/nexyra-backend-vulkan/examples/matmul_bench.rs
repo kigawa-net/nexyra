@@ -1,6 +1,6 @@
 //! FP32 matmul の簡易ベンチマーク（`cargo run --release --example matmul_bench -p nexyra-backend-vulkan`）。
 //!
-//! 全デバイスで 128^3 と 256^3 を数回実行し、時間と GFLOP/s を表示する。
+//! 全デバイスで 128^3 / 256^3 / 512^3 を数回実行し、時間と GFLOP/s を表示する。
 //! 計測にはバッファ確保・ホスト↔デバイスのコピー・同期待ちが含まれる。
 
 use std::hint::black_box;
@@ -34,7 +34,7 @@ fn main() {
             }
         };
         println!("device {index}: {}", be.device_info().name);
-        for size in [128usize, 256] {
+        for size in [128usize, 256, 512] {
             let a = fill(size * size, 1);
             let b = fill(size * size, 2);
             // ウォームアップ。
