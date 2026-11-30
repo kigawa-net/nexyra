@@ -85,14 +85,15 @@
 - `TransformerLm`（Embedding → N×Block → final RMSNorm → LM head、tie embeddings 対応）
 - `TokenDataset` / `Trainer`（決定的なバッチ化、AdamW、損失平均、チェックポイント連携）
 - `Generator`（自己回帰生成、greedy/サンプリング、eos と最大長の制御）
+- batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）
 - KV cache（`TransformerLm::forward_step` / `CachedGenerator`。キャッシュありとなしの生成が一致）
 - CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
 残り（完了条件の外のフォローアップ）:
 
-- batch 次元を持つ forward（現在は 1 系列ずつ）
 - 生成時のキャッシュ組み立てコピーの削減
+- 可変長系列のバッチ（現状は同一 seq_len のみ）
 
 **成果物**
 
@@ -120,11 +121,15 @@
   16³〜256³ と端数形状で CPU と一致。256³ で Arc A750 約 54–57 GFLOP/s（タイル化前 32–34）、
   lavapipe 約 12–17 GFLOP/s
 - `nexyra serve`: 保存済みモデルを OpenAI 互換 API（`/v1/completions`）として配信
+- batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）と
+  Trainer のバッチ学習（損失は全トークン平均）
+- バッファ・descriptor set・command buffer・fence のプール（1000 回の add で
+  バッファ確保は 3 本のみ。Arc は submit/fence のレイテンシが支配的で速度は横ばい）
 
 未着手:
 
 - レジスタブロッキング（4×4 出力/スレッド）による更なる高速化
-- バッファ・descriptor・コマンドバッファの再利用（現在は呼び出しごとに作成）
+- 複数呼び出しをまとめた submit、device-local メモリ + staging
 - Kernel Fusion
 - CPU/GPU の詳細なベンチマーク比較
 
