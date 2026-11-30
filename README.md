@@ -14,9 +14,9 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 > Vulkan Compute は add と FP32 matmul（16×16 共有メモリタイル）まで実装し、
 > Intel Arc A750 と lavapipe で CPU と一致することを確認しました。
 > 256³ matmul は Arc A750 で約 90 GFLOP/s、512³ で約 240 GFLOP/s（32×32 タイル）。
-> 小さな演算は `add_batch` でまとめて submit（Arc で単発比 6.3 倍）。
-> 学習は batch 次元・勾配クリップ・warmup/cosine・検証損失・ベスト保存に対応し、
-> `nexyra serve` で OpenAI 互換 API として配信できます（テスト 285 件）。
+> `relu(A@B + bias)` の融合カーネル、小さな演算の一括 submit（`add_batch`、単発比 6.3 倍）、
+> 学習の batch・勾配クリップ・warmup/cosine・検証損失・ベスト保存、
+> OpenAI 互換 API の SSE ストリーミングに対応しています（テスト 297 件）。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
@@ -170,6 +170,11 @@ cargo run --release -p nexyra-cli -- serve \
 curl -s http://127.0.0.1:8080/v1/completions \
   -H 'content-type: application/json' \
   -d '{"prompt":"nexyra ","max_tokens":16}'
+
+# ストリーミング（SSE）
+curl -N http://127.0.0.1:8080/v1/completions \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"nexyra ","max_tokens":16,"stream":true}'
 ```
 
 `nexyra --help` で全オプションを表示します。学習と生成の一連の流れだけを

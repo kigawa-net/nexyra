@@ -124,6 +124,7 @@
 - FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 スレッドの 32×32 タイル、
   共有メモリ・Workgroup 同期）。端数形状を含む 16 形状で CPU と一致。
   Arc A750 で 256³ 約 90 GFLOP/s、512³ 約 240 GFLOP/s（16×16 タイル比 512³ で約 15% 向上）
+- 融合カーネル `relu(A@B + bias)`（`VulkanBackend::matmul_bias_relu`）
 - `nexyra serve`: 保存済みモデルを OpenAI 互換 API（`/v1/completions`）として配信
 - batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）と
   Trainer のバッチ学習（損失は全トークン平均）
@@ -215,7 +216,8 @@
 - OpenAI 互換 API サーバーの最小実装（`nexyra-api`）: `/v1/models`、`/v1/completions`、
   `/health`。HTTP/1.1 と JSON は自前実装。`Completer` トレイトでモデルを差し替える
 - `nexyra serve` で保存済みモデルを配信（CLI が `Completer` を実装、生成は Mutex で直列化）
-- ストリーミング・認証・keep-alive は未実装
+- SSE ストリーミング（`"stream": true`、chunked、CLI はトークン境界の UTF-8 を保持して配信）
+- 認証・keep-alive は未実装
 
 **成果物**
 
