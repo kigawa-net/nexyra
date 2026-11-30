@@ -11,9 +11,9 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 
 > **現在の状態: Phase 3（Language Model）進行中（KV cache 以外は実装）**
 > Tokenizer → Transformer LM → 学習 → チェックポイント → 自己回帰生成までが
-> 一通り動きます（テスト 157 件）。`cargo run -p nexyra-cli --example tiny_lm` で
-> 小さなコーパスの学習と生成を実行できます。
-> 残りは KV cache・生成の高速化・batch 次元の導入です。
+> 一通り動きます（テスト 165 件）。CPU は AVX2/FMA カーネルで高速化しています。
+> `cargo run -p nexyra-cli --example tiny_lm` で小さなコーパスの学習と生成を
+> 実行できます。残りは KV cache・生成の高速化・batch 次元の導入です。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次

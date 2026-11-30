@@ -140,7 +140,7 @@ fn named_params_unique_and_match_params() {
 fn one_sgd_step_reduces_or_keeps_finite_loss() {
     let be = CpuBackend::new();
     let (mut g, lm) = setup(false);
-    let (inp, tgt) = ([1u32, 2, 3, 4], [2usize, 3, 4, 5]);
+    let (inp, tgt) = ([1u32, 2, 3, 4], [2u32, 3, 4, 5]);
     let params = lm.params();
     let loss_of = |g: &mut Graph| {
         let l = lm.forward(g, &be, &inp).unwrap();

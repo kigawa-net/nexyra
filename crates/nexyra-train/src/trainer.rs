@@ -145,9 +145,7 @@ impl Trainer {
             let mut total = None;
             for (input, target) in batch {
                 let logits = lm.forward(graph, be, input)?;
-                // cross_entropy の target は行列添字なので usize に変換する。
-                let target: Vec<usize> = target.iter().map(|&t| t as usize).collect();
-                let loss = graph.cross_entropy(be, logits, &target)?;
+                let loss = graph.cross_entropy(be, logits, target)?;
                 total = Some(match total {
                     None => loss,
                     Some(t) => graph.add(be, t, loss)?,

@@ -24,14 +24,14 @@
 - `DType`（6 種の定義）・`Shape`・`Strides`・`Tensor`（F32、offset と strides によるビュー）
 - `HostAllocator`（free-list・アラインメント・二重解放検出・統計）
 - `CpuBackend`（要素演算・matmul・転置・リダクション・活性化・softmax・RMSNorm・LayerNorm）
-- 単体テスト 48 件
+- x86_64 の AVX2/FMA カーネル（matmul・add/sub/mul/div、実行時検出とスカラーフォールバック）
+- 単体テスト 48 件（SIMD 追加後は backend-cpu 31 件）
 
 未着手（完了条件の外のフォローアップ）:
 
-- CPU SIMD カーネル
 - 量子化（INT8 / INT4）
 - Kernel Fusion
-- ベンチマークの自動化
+- ベンチマークの自動化（現在は `matmul_bench` を手動実行）
 
 **成果物**
 
@@ -194,4 +194,3 @@
 - WAN での実用性（帯域・遅延・パケット損失）の検証（Phase 7）
 - 分散学習の収束性（Phase 5）
 - 独自アーキテクチャの有効性をどう比較評価するか（Phase 6 以降）
-- token ID の型が `u32`（tokenizer）と `usize`（LM・train・infer）で分かれている。早めに統一する

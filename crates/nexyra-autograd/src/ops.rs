@@ -184,11 +184,12 @@ impl Graph {
     ///
     /// `logits` は `[rows, cols]`、`targets.len()` は `rows` と一致すること（不一致は
     /// `Error::Shape`）。範囲外の target は `Error::IndexOutOfBounds`。
+    /// target は token ID と同じ `u32` で受け取る。
     pub fn cross_entropy(
         &mut self,
         _backend: &impl Backend,
         logits: NodeId,
-        targets: &[usize],
+        targets: &[u32],
     ) -> Result<NodeId> {
         let vl = &self.node(logits)?.value;
         let (rows, cols) = require_rank2("cross_entropy logits", vl)?;
@@ -201,6 +202,7 @@ impl Graph {
         let data = vl.to_vec();
         let mut total = 0.0f32;
         for (row, &t) in data.chunks(cols).zip(targets) {
+            let t = t as usize;
             if t >= cols {
                 return Err(Error::IndexOutOfBounds {
                     index: t,
@@ -214,7 +216,10 @@ impl Graph {
         let value = make(&[], vec![total / rows as f32])?;
         let rg = self.any_grad(&[logits]);
         let id = self.push(Op::CrossEntropy, vec![logits], value, rg);
-        self.aux.insert(id, Aux::Indices(targets.to_vec()));
+        self.aux.insert(
+            id,
+            Aux::Indices(targets.iter().map(|&t| t as usize).collect()),
+        );
         Ok(id)
     }
 
