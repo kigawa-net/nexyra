@@ -89,6 +89,8 @@
 - batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）
 - KV cache（`TransformerLm::forward_step` / `CachedGenerator`。キャッシュありとなしの生成が一致）
 - CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
+- `nexyra train` の `--schedule`（constant/cosine）・`--warmup`・`--min-lr`・
+  `--max-grad-norm`・`--resume`
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
 残り（完了条件の外のフォローアップ）:
