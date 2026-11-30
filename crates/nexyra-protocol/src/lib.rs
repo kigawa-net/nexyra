@@ -338,6 +338,32 @@ pub fn get_string(bytes: &[u8], pos: &mut usize) -> Result<String> {
     String::from_utf8(slice.to_vec()).map_err(|_| invalid("string is not valid UTF-8"))
 }
 
+/// `f32` の列をリトルエンディアンのバイト列にする。
+///
+/// テンソルの転送で使う。長さの上限は [`MAX_PAYLOAD`]（呼び出し側で確認）。
+pub fn encode_f32(values: &[f32]) -> Result<Vec<u8>> {
+    let bytes = values.len().checked_mul(4).ok_or(Error::Overflow)?;
+    if bytes > MAX_PAYLOAD {
+        return Err(invalid("f32 payload too large"));
+    }
+    let mut out = Vec::with_capacity(bytes);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// [`encode_f32`] の逆。長さが 4 の倍数でなければエラー。
+pub fn decode_f32(bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.len() % 4 != 0 {
+        return Err(invalid("f32 payload length is not a multiple of 4"));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +460,15 @@ mod tests {
         assert!(Frame::new(MessageType::TensorChunk, 0, vec![0u8; MAX_PAYLOAD + 1]).is_err());
         let f = Frame::new(MessageType::TensorChunk, 0, vec![0u8; MAX_PAYLOAD]).unwrap();
         assert_eq!(f.encoded_len(), HEADER_LEN + MAX_PAYLOAD);
+    }
+
+    #[test]
+    fn f32_slice_roundtrip() {
+        let values = [0.0f32, -1.5, 3.25, f32::MAX, f32::MIN_POSITIVE];
+        let bytes = encode_f32(&values).unwrap();
+        assert_eq!(bytes.len(), values.len() * 4);
+        assert_eq!(decode_f32(&bytes).unwrap(), values);
+        assert!(decode_f32(&bytes[..3]).is_err());
+        assert_eq!(decode_f32(&[]).unwrap(), Vec::<f32>::new());
     }
 }

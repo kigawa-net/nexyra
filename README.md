@@ -16,9 +16,9 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 > 256³ matmul は Arc A750 で約 90 GFLOP/s、512³ で約 240 GFLOP/s（32×32 タイル）。
 > `relu(A@B + bias)` の融合カーネル、小さな演算の一括 submit（`add_batch`、単発比 6.3 倍）、
 > 学習の batch・勾配クリップ・warmup/cosine・検証損失・ベスト保存、
-> OpenAI 互換 API の SSE ストリーミングに対応しています（テスト 324 件）。
+> OpenAI 互換 API の SSE ストリーミングに対応しています（テスト 327 件）。
 > Phase 5 に向けて、Nexyra Protocol のフレーム・TCP トランスポート、
-> ノード管理、モジュール配置、リング型の集合通信（AllReduce / AllGather / Broadcast）
+> ノード管理、モジュール配置、リング型の集合通信（TCP 上での AllReduce を含む）
 > も実装を開始しました。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 

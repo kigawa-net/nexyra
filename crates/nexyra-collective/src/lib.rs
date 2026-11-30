@@ -18,6 +18,10 @@
 
 use nexyra_core::{Error, Result};
 
+mod tcp;
+
+pub use tcp::FrameLink;
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-collective";
 
