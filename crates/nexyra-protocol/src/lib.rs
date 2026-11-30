@@ -20,12 +20,14 @@
 use nexyra_core::{Error, Result};
 
 mod messages;
+mod mux;
 mod transport;
 
 pub use messages::{
     decode_heartbeat, decode_hello, decode_node_info, encode_heartbeat, encode_hello,
     encode_node_info, Hello,
 };
+pub use mux::MuxConnection;
 pub use transport::Connection;
 
 /// クレート名。
