@@ -344,6 +344,53 @@ impl Trainer {
         rank: usize,
         world: usize,
     ) -> Result<TrainReport> {
+        self.run_distributed_inner(graph, be, lm, dataset, fixed_len, link, rank, world, None)
+    }
+
+    /// [`Self::run_distributed`] に加え、**rank 0 だけ**が `checkpoint_every` ごと
+    /// （と最終ステップ後）に `target` へ保存する。
+    ///
+    /// 全ランクのパラメータは勾配平均により一致しているため、rank 0 の保存で足りる。
+    /// 保存先は rank 0 から見える共有ストレージを想定する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_distributed_with_checkpoint(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+        link: &mut impl RingLink,
+        rank: usize,
+        world: usize,
+        target: (&dyn Store, &str),
+    ) -> Result<TrainReport> {
+        self.run_distributed_inner(
+            graph,
+            be,
+            lm,
+            dataset,
+            fixed_len,
+            link,
+            rank,
+            world,
+            Some(target),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_distributed_inner(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+        link: &mut impl RingLink,
+        rank: usize,
+        world: usize,
+        ckpt: Option<(&dyn Store, &str)>,
+    ) -> Result<TrainReport> {
         if world == 0 {
             return Err(Error::invalid_argument("Trainer: world must be > 0"));
         }
@@ -394,6 +441,14 @@ impl Trainer {
             self.optimizer.set_lr(lr)?;
             learning_rates.push(lr);
             self.optimizer.step(graph, &params)?;
+
+            if let Some((store, key)) = ckpt {
+                let due = c.checkpoint_every.is_some_and(|n| step % n == 0);
+                if rank == 0 && (due || step == c.steps) {
+                    graph.truncate(fixed_len);
+                    self.save(graph, lm, store, key)?;
+                }
+            }
         }
         graph.truncate(fixed_len);
         Ok(TrainReport {

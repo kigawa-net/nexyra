@@ -87,6 +87,8 @@ mod tests {
 
     use crate::{LrSchedule, TokenDataset, TrainConfig, Trainer};
     use nexyra_lm::{LmConfig, TransformerLm};
+    use nexyra_storage::{LocalStore, Store};
+    use std::path::PathBuf;
 
     struct NoopLink;
 
@@ -278,5 +280,105 @@ mod tests {
             / ((l0.tokens + l1.tokens) as f32);
         assert!((a0 - expected).abs() < 1e-5, "{a0} vs {expected}");
         assert!((a1 - expected).abs() < 1e-5, "{a1} vs {expected}");
+    }
+
+    #[test]
+    fn distributed_checkpoint_is_saved_by_rank_zero() {
+        let (out0, in1) = pair();
+        let (out1, in0) = pair();
+        let base = std::env::temp_dir().join(format!("nexyra-dist-ckpt-{}", std::process::id()));
+        let d0 = base.join("r0");
+        let d1 = base.join("r1");
+        std::fs::create_dir_all(&d0).unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+
+        let run = |rank: usize, out: Connection, inc: Connection, dir: PathBuf| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let mut graph = Graph::new();
+                let cfg = LmConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    num_layers: 1,
+                    num_heads: 2,
+                    max_seq_len: 16,
+                    rms_eps: 1e-5,
+                    tie_embeddings: false,
+                };
+                let lm = TransformerLm::init(&mut graph, cfg, 7).unwrap();
+                let fixed = graph.len();
+                let tokens: Vec<u32> = (0..64).map(|i| ((i * 5 + rank) % 30) as u32).collect();
+                let dataset = TokenDataset::from_tokens(tokens);
+                let config = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 2,
+                    learning_rate: 0.01,
+                    seed: 1,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer = Trainer::new(config).unwrap();
+                let store = LocalStore::new(dir);
+                let mut link = FrameLink::new(out, inc);
+                let report = trainer
+                    .run_distributed_with_checkpoint(
+                        &mut graph,
+                        &be,
+                        &lm,
+                        &dataset,
+                        fixed,
+                        &mut link,
+                        rank,
+                        2,
+                        (&store, "dist.ckpt"),
+                    )
+                    .unwrap();
+                let trained: Vec<Vec<f32>> = lm
+                    .params()
+                    .iter()
+                    .map(|&p| graph.value(p).unwrap().to_vec())
+                    .collect();
+                let saved = store.get("dist.ckpt").unwrap().is_some();
+                let mut reloaded = Vec::new();
+                if rank == 0 {
+                    let mut g2 = Graph::new();
+                    let cfg2 = LmConfig {
+                        vocab_size: 32,
+                        hidden_size: 16,
+                        num_layers: 1,
+                        num_heads: 2,
+                        max_seq_len: 16,
+                        rms_eps: 1e-5,
+                        tie_embeddings: false,
+                    };
+                    let lm2 = TransformerLm::init(&mut g2, cfg2, 7).unwrap();
+                    Trainer::load(&mut g2, &lm2, &store, "dist.ckpt", true).unwrap();
+                    reloaded = lm2
+                        .params()
+                        .iter()
+                        .map(|&p| g2.value(p).unwrap().to_vec())
+                        .collect();
+                }
+                (report, trained, saved, reloaded)
+            })
+        };
+        let h0 = run(0, out0, in0, d0);
+        let h1 = run(1, out1, in1, d1);
+        let (r0, t0, s0, re0) = h0.join().unwrap();
+        let (r1, t1, s1, _) = h1.join().unwrap();
+        assert_eq!(r0.steps, 2);
+        assert_eq!(r1.steps, 2);
+        assert!(s0, "rank 0 must save");
+        assert!(!s1, "rank 1 must not save");
+        assert_eq!(t0, re0, "checkpoint must round-trip rank 0 params");
+        assert_eq!(t0.len(), t1.len());
+        for (a, b) in t0.iter().zip(&t1) {
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
