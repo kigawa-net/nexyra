@@ -65,11 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         temperature: 0.0,
         ..SamplingConfig::default()
     })?;
-    let prompt: Vec<usize> = tokenizer
-        .encode("nexyra ")?
-        .into_iter()
-        .map(|id| id as usize)
-        .collect();
+    let prompt = tokenizer.encode("nexyra ")?;
     let generated = generator.generate(
         &mut graph,
         &backend,
@@ -78,8 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut sampler,
         &GenerateConfig::new(16),
     )?;
-    let ids: Vec<u32> = generated.iter().map(|&id| id as u32).collect();
-    println!("generated: {}", tokenizer.decode(&ids)?);
+    println!("generated: {}", tokenizer.decode(&generated)?);
 
     Ok(())
 }

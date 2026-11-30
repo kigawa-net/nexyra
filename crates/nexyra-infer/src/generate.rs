@@ -69,7 +69,7 @@ impl Generator {
         graph: &mut Graph,
         be: &impl Backend,
         lm: &TransformerLm,
-        tokens: &[usize],
+        tokens: &[u32],
         sampler: &mut Sampler,
     ) -> Result<u32> {
         graph.truncate(self.fixed_len);
@@ -94,10 +94,10 @@ impl Generator {
         graph: &mut Graph,
         be: &impl Backend,
         lm: &TransformerLm,
-        prompt: &[usize],
+        prompt: &[u32],
         sampler: &mut Sampler,
         config: &GenerateConfig,
-    ) -> Result<Vec<usize>> {
+    ) -> Result<Vec<u32>> {
         config.validate()?;
         let cfg = lm.config();
         if prompt.is_empty() || prompt.len() > cfg.max_seq_len {
@@ -107,7 +107,7 @@ impl Generator {
                 cfg.max_seq_len
             )));
         }
-        if let Some(&t) = prompt.iter().find(|&&t| t >= cfg.vocab_size) {
+        if let Some(&t) = prompt.iter().find(|&&t| t as usize >= cfg.vocab_size) {
             return Err(Error::invalid_argument(format!(
                 "generate: prompt token {t} >= vocab_size {}",
                 cfg.vocab_size
@@ -119,7 +119,7 @@ impl Generator {
                 break;
             }
             let next = self.next_token(graph, be, lm, &tokens, sampler)?;
-            tokens.push(next as usize);
+            tokens.push(next);
             if config.stop_on_eos && config.eos_token == Some(next) {
                 break;
             }
@@ -167,7 +167,7 @@ mod tests {
         .unwrap()
     }
 
-    fn run(max_new: usize, eos: Option<u32>, stop: bool, mut s: Sampler) -> Vec<usize> {
+    fn run(max_new: usize, eos: Option<u32>, stop: bool, mut s: Sampler) -> Vec<u32> {
         let (mut g, be, lm, mut gen) = setup(64);
         let cfg = GenerateConfig {
             max_new_tokens: max_new,
@@ -183,7 +183,7 @@ mod tests {
         let out = run(5, None, true, greedy_s());
         assert_eq!(out.len(), 8);
         assert_eq!(&out[..3], &[1, 2, 3]);
-        assert!(out.iter().all(|&t| t < V));
+        assert!(out.iter().all(|&t| (t as usize) < V));
     }
 
     #[test]
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn eos_stops_early_and_is_included() {
         let full = run(5, None, true, greedy_s());
-        let first = full[3] as u32;
+        let first = full[3];
         let out = run(5, Some(first), true, greedy_s());
         assert_eq!(out, full[..4].to_vec());
     }
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn eos_without_stop_continues() {
         let full = run(5, None, true, greedy_s());
-        let out = run(5, Some(full[3] as u32), false, greedy_s());
+        let out = run(5, Some(full[3]), false, greedy_s());
         assert_eq!(out, full);
     }
 
@@ -238,7 +238,9 @@ mod tests {
         let c = GenerateConfig::new(2);
         assert!(gen.generate(&mut g, &be, &lm, &[], &mut s, &c).is_err());
         assert!(gen.generate(&mut g, &be, &lm, &[0; 6], &mut s, &c).is_err());
-        assert!(gen.generate(&mut g, &be, &lm, &[V], &mut s, &c).is_err());
+        assert!(gen
+            .generate(&mut g, &be, &lm, &[V as u32], &mut s, &c)
+            .is_err());
         assert!(gen
             .generate(&mut g, &be, &lm, &[1], &mut s, &GenerateConfig::new(0))
             .is_err());

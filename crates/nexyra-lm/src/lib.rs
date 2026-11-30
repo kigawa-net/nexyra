@@ -145,13 +145,9 @@ impl TransformerLm {
 
     /// `tokens` → logits `[tokens.len(), vocab_size]`。
     ///
-    /// 長さは `1..=max_seq_len`、各 token は `< vocab_size`（違反は `Error`）。
-    pub fn forward(
-        &self,
-        graph: &mut Graph,
-        be: &impl Backend,
-        tokens: &[usize],
-    ) -> Result<NodeId> {
+    /// 長さは `1..=max_seq_len`、各 token ID（`u32`）は `< vocab_size`（違反は `Error`）。
+    /// 語彙サイズは `u32` に収まる前提。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, tokens: &[u32]) -> Result<NodeId> {
         if tokens.is_empty() || tokens.len() > self.config.max_seq_len {
             return Err(Error::invalid_argument(format!(
                 "TransformerLm: sequence length {} must be in 1..={}",
@@ -159,9 +155,12 @@ impl TransformerLm {
                 self.config.max_seq_len
             )));
         }
-        if let Some(&t) = tokens.iter().find(|&&t| t >= self.config.vocab_size) {
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
             return Err(Error::IndexOutOfBounds {
-                index: t,
+                index: t as usize,
                 len: self.config.vocab_size,
             });
         }

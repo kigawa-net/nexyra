@@ -69,7 +69,7 @@ fn batches_shape_and_remainder_dropped() {
     assert!(ds(41).batches(4, 11, 1, 0).unwrap().is_empty());
     assert!(ds(41).batches(4, 0, 1, 0).is_err());
     // no window repeated within an epoch
-    let mut starts: Vec<usize> = b.iter().flatten().map(|(i, _)| i[0]).collect();
+    let mut starts: Vec<u32> = b.iter().flatten().map(|(i, _)| i[0]).collect();
     starts.sort();
     starts.dedup();
     assert_eq!(starts.len(), 9);

@@ -4,7 +4,7 @@ use nexyra_core::{Error, Result};
 use nexyra_tokenizer::BpeTokenizer;
 
 /// 1 サンプル: `(入力 token 列, 次トークン教師列)`。長さは同じ。
-pub type Sample = (Vec<usize>, Vec<usize>);
+pub type Sample = (Vec<u32>, Vec<u32>);
 
 /// 1 バッチ分のサンプル。
 pub type Batch = Vec<Sample>;
@@ -55,8 +55,8 @@ impl TokenDataset {
         let mut start = 0;
         while start + seq_len < self.tokens.len() {
             let w = &self.tokens[start..start + seq_len + 1];
-            let input = w[..seq_len].iter().map(|&t| t as usize).collect();
-            let target = w[1..].iter().map(|&t| t as usize).collect();
+            let input = w[..seq_len].to_vec();
+            let target = w[1..].to_vec();
             out.push((input, target));
             start += seq_len;
         }

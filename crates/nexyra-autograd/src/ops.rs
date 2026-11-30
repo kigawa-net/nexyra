@@ -136,12 +136,13 @@ impl Graph {
 
     /// `table[vocab, hidden]` から `indices` の行を集め、`[indices.len(), hidden]` を返す。
     ///
-    /// 範囲外の添字は `Error::IndexOutOfBounds`。逆伝播は各行への scatter-add。
+    /// `indices` は token ID（`u32`、語彙は `u32` に収まる前提）。範囲外の添字は
+    /// `Error::IndexOutOfBounds`（`index` は `u32 as usize`）。逆伝播は各行への scatter-add。
     pub fn gather_rows(
         &mut self,
         _backend: &impl Backend,
         table: NodeId,
-        indices: &[usize],
+        indices: &[u32],
     ) -> Result<NodeId> {
         let vt = &self.node(table)?.value;
         let (vocab, hidden) = require_rank2("gather_rows table", vt)?;
@@ -150,7 +151,9 @@ impl Graph {
         }
         let data = vt.to_vec();
         let mut out = Vec::with_capacity(indices.len() * hidden);
+        let mut idx = Vec::with_capacity(indices.len());
         for &i in indices {
+            let i = i as usize;
             if i >= vocab {
                 return Err(Error::IndexOutOfBounds {
                     index: i,
@@ -158,11 +161,12 @@ impl Graph {
                 });
             }
             out.extend_from_slice(&data[i * hidden..(i + 1) * hidden]);
+            idx.push(i);
         }
         let value = make(&[indices.len(), hidden], out)?;
         let rg = self.any_grad(&[table]);
         let id = self.push(Op::GatherRows, vec![table], value, rg);
-        self.aux.insert(id, Aux::Indices(indices.to_vec()));
+        self.aux.insert(id, Aux::Indices(idx));
         Ok(id)
     }
 

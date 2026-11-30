@@ -210,7 +210,7 @@ impl Embedding {
     }
 
     /// トークン ID 列 → `[ids.len(), hidden]`。範囲外は `Error::IndexOutOfBounds`。
-    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, ids: &[usize]) -> Result<NodeId> {
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, ids: &[u32]) -> Result<NodeId> {
         graph.gather_rows(be, self.table, ids)
     }
 }
