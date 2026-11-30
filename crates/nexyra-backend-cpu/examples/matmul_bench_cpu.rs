@@ -1,6 +1,6 @@
 //! matmul の簡易ベンチマーク。
 //!
-//! 実行: `cargo run --release -p nexyra-backend-cpu --example matmul_bench`
+//! 実行: `cargo run --release -p nexyra-backend-cpu --example matmul_bench_cpu`
 
 use nexyra_backend_cpu::CpuBackend;
 use nexyra_compute::Backend;

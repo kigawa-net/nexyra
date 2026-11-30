@@ -116,13 +116,15 @@
 - Vulkan ローダ（libvulkan.so.1 を dlopen）・インスタンス/デバイス/キューの初期化
 - HOST_VISIBLE バッファ、descriptor set、compute pipeline、command buffer、fence
 - FP32 add カーネル（`VulkanBackend::add`）。Intel Arc A750 と lavapipe で CPU と完全一致
+- FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 スレッド・ループ実装）。
+  16³〜64×32×48 で CPU と一致。256³ で Arc 約 32–34 GFLOP/s、lavapipe 約 10 GFLOP/s
 
 未着手:
 
-- matmul・その他の演算カーネル
-- バッファの再利用・メモリプール
+- 共有メモリを使ったタイル化・レジスタブロッキング
+- バッファ・descriptor・コマンドバッファの再利用（現在は呼び出しごとに作成）
 - Kernel Fusion
-- CPU/GPU のベンチマーク比較
+- CPU/GPU の詳細なベンチマーク比較
 
 **成果物**
 
@@ -189,6 +191,12 @@
 - 異種バックエンド間で数値結果が一致する
 
 ## Phase 8 — Large Language Model
+
+前倒しで実装済み:
+
+- OpenAI 互換 API サーバーの最小実装（`nexyra-api`）: `/v1/models`、`/v1/completions`、
+  `/health`。HTTP/1.1 と JSON は自前実装。`Completer` トレイトでモデルを差し替える
+- ストリーミング・認証・モデル接続（CLI から API への配線）は未実装
 
 **成果物**
 

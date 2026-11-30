@@ -11,9 +11,10 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 
 > **現在の状態: Phase 4（GPU Compute）進行中**
 > Phase 0–3 は完了し、Tokenizer → LM → 学習 → CLI → 生成（KV cache）が動きます。
-> Vulkan Compute はデバイス初期化・バッファ・パイプライン・FP32 add まで実装し、
-> Intel Arc A750 と lavapipe の両方で CPU と一致することを確認しました。
-> matmul・カーネル融合・ベンチマークは未着手です（テスト 202 件）。
+> Vulkan Compute は add と FP32 matmul まで実装し、Intel Arc A750 と lavapipe で
+> CPU と一致することを確認しました（256³ で Arc 約 32–34 GFLOP/s）。
+> OpenAI 互換 API サーバーの最小実装（`/v1/completions`）も先行して入っています。
+> カーネルのタイル化・Kernel Fusion は未着手です（テスト 237 件）。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
