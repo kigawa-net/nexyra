@@ -9,3 +9,7 @@
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-infer";
+
+mod sampler;
+
+pub use sampler::{greedy, Sampler, SamplingConfig};
