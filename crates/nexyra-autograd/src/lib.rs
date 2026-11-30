@@ -12,6 +12,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::HashMap;
+
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_tensor::{Shape, Tensor};
@@ -51,6 +53,30 @@ pub enum Op {
     SumAll,
     /// 平均二乗誤差（スカラー形状 `[]`）。入力は `[pred, target]`。
     MseLoss,
+    /// 全要素の定数倍。
+    Scale,
+    /// 末尾次元へのブロードキャスト加算。入力は `[a, bias]`。
+    BroadcastAdd,
+    /// 行ごとの softmax。
+    Softmax,
+    /// RMSNorm。入力は `[x, weight]`。
+    RmsNorm,
+    /// LayerNorm。入力は `[x, weight, bias]`。
+    LayerNorm,
+    /// 行の収集（埋め込み引き）。
+    GatherRows,
+    /// SiLU（`x * sigmoid(x)`）。
+    Silu,
+    /// 平均交差エントロピー（スカラー形状 `[]`）。
+    CrossEntropy,
+}
+
+/// 演算ごとの補助パラメータ（`Op` を `Copy + Eq` に保つため別管理）。
+#[derive(Debug, Clone)]
+enum Aux {
+    Scalar(f32),
+    Cols(usize),
+    Indices(Vec<usize>),
 }
 
 /// 計算グラフのノード。
@@ -175,6 +201,7 @@ fn t_scale(a: &Tensor, s: f32) -> Result<Tensor> {
 #[derive(Debug, Clone, Default)]
 pub struct Graph {
     nodes: Vec<Node>,
+    aux: HashMap<NodeId, Aux>,
 }
 
 impl Graph {
@@ -345,6 +372,7 @@ impl Graph {
     /// `len` がノード数以上なら勾配を消すだけ。
     pub fn truncate(&mut self, len: usize) {
         self.nodes.truncate(len);
+        self.aux.retain(|id, _| id.0 < len);
         self.zero_grad();
     }
 
@@ -458,9 +486,14 @@ impl Graph {
                 let dt = t_scale(&dp, -1.0)?;
                 vec![(inp(0), dp), (inp(1), dt)]
             }
+            op => self.transformer_grads(op, id, g)?,
         })
     }
 }
 
+mod ops;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ops;

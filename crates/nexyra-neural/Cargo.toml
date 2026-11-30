@@ -16,3 +16,8 @@ nexyra-core.workspace = true
 nexyra-tensor.workspace = true
 nexyra-graph.workspace = true
 nexyra-memory.workspace = true
+nexyra-compute.workspace = true
+nexyra-autograd.workspace = true
+
+[dev-dependencies]
+nexyra-backend-cpu.workspace = true

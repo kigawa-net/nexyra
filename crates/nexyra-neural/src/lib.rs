@@ -1,11 +1,426 @@
 //! # nexyra-neural
 //!
-//! ニューラルモジュール（Attention・SSM・FFN・Expert 等）。
+//! ニューラルモジュール（Attention・FFN・RMSNorm・Embedding・TransformerBlock）。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
+//! 各モジュールは [`Graph`] 上のパラメータ葉ノード（[`NodeId`]）を保持し、
+//! `forward` で演算ノードを追加して出力ノードを返す。パラメータの初期化は
+//! 外部 crate を使わない決定的な線形合同法（[`Lcg`]）で行うため、同じ seed なら
+//! 常に同じ値になる。入力は rank-2 `[seq, hidden]` を想定する。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use nexyra_autograd::{Graph, NodeId};
+use nexyra_compute::Backend;
+use nexyra_core::{Error, Result};
+use nexyra_tensor::{Shape, Tensor};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-neural";
+
+/// 正規化の `eps`。
+const NORM_EPS: f32 = 1e-5;
+/// 因果マスクに使う大きな負値。
+const MASK_VALUE: f32 = -1e9;
+
+/// 決定的な線形合同法による乱数生成器（初期化専用。暗号用途ではない）。
+#[derive(Debug, Clone)]
+pub struct Lcg {
+    state: u64,
+}
+
+impl Lcg {
+    /// seed から生成する。seed は一度混ぜられるので、小さな値でも偏らない。
+    pub fn new(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Self {
+            state: z ^ (z >> 31),
+        }
+    }
+
+    /// 次の値を `[-1, 1)` の一様乱数として返す。
+    pub fn next_f32(&mut self) -> f32 {
+        self.state = self
+            .state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        // 上位 24 bit を使う。
+        let bits = (self.state >> 40) as f32;
+        bits / (1u32 << 23) as f32 - 1.0
+    }
+}
+
+/// 親の seed と通し番号から子の seed を作る。
+fn sub_seed(seed: u64, k: u64) -> u64 {
+    Lcg::new(seed ^ k.wrapping_mul(0xD6E8_FEB8_6659_FD93)).state
+}
+
+fn tensor(dims: &[usize], data: Vec<f32>) -> Result<Tensor> {
+    Tensor::from_vec(Shape::new(dims.to_vec())?, data)
+}
+
+/// `[-scale, scale)` の一様乱数で埋めたパラメータ葉を作る。
+fn random_param(graph: &mut Graph, dims: &[usize], scale: f32, seed: u64) -> Result<NodeId> {
+    let n: usize = dims.iter().product();
+    let mut rng = Lcg::new(seed);
+    let data = (0..n).map(|_| rng.next_f32() * scale).collect();
+    Ok(graph.leaf(tensor(dims, data)?, true))
+}
+
+fn constant_param(graph: &mut Graph, dims: &[usize], value: f32) -> Result<NodeId> {
+    let n: usize = dims.iter().product();
+    Ok(graph.leaf(tensor(dims, vec![value; n])?, true))
+}
+
+/// 全結合層 `y = x W (+ b)`。`weight` は `[in, out]`、`bias` は `[out]`。
+#[derive(Debug, Clone)]
+pub struct Linear {
+    weight: NodeId,
+    bias: Option<NodeId>,
+    in_features: usize,
+    out_features: usize,
+}
+
+impl Linear {
+    /// バイアス付きで初期化する。重みは `±1/sqrt(in)` の一様乱数、バイアスは 0。
+    pub fn init(
+        graph: &mut Graph,
+        in_features: usize,
+        out_features: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        let mut l = Self::init_no_bias(graph, in_features, out_features, seed)?;
+        l.bias = Some(constant_param(graph, &[out_features], 0.0)?);
+        Ok(l)
+    }
+
+    /// バイアスなしで初期化する（Attention のヘッド射影が使う）。
+    pub fn init_no_bias(
+        graph: &mut Graph,
+        in_features: usize,
+        out_features: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        if in_features == 0 || out_features == 0 {
+            return Err(Error::invalid_argument(
+                "Linear: dimensions must be non-zero",
+            ));
+        }
+        let scale = 1.0 / (in_features as f32).sqrt();
+        let weight = random_param(graph, &[in_features, out_features], scale, seed)?;
+        Ok(Self {
+            weight,
+            bias: None,
+            in_features,
+            out_features,
+        })
+    }
+
+    /// 入力次元。
+    pub fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    /// 出力次元。
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
+
+    /// 重みノード `[in, out]`。
+    pub fn weight(&self) -> NodeId {
+        self.weight
+    }
+
+    /// バイアスノード `[out]`（なしなら `None`）。
+    pub fn bias(&self) -> Option<NodeId> {
+        self.bias
+    }
+
+    /// 学習対象のパラメータノード。
+    pub fn params(&self) -> Vec<NodeId> {
+        std::iter::once(self.weight).chain(self.bias).collect()
+    }
+
+    /// `x[seq, in]` → `[seq, out]`。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        let y = graph.matmul(be, x, self.weight)?;
+        match self.bias {
+            Some(b) => graph.broadcast_add(be, y, b),
+            None => Ok(y),
+        }
+    }
+}
+
+/// RMSNorm。`weight` は `[hidden]`（初期値 1）。
+#[derive(Debug, Clone)]
+pub struct RmsNorm {
+    weight: NodeId,
+    eps: f32,
+}
+
+impl RmsNorm {
+    /// 重み 1 で初期化する。`seed` は他モジュールと init の形を揃えるためのもので使わない。
+    pub fn init(graph: &mut Graph, hidden: usize, _seed: u64) -> Result<Self> {
+        if hidden == 0 {
+            return Err(Error::invalid_argument("RmsNorm: hidden must be non-zero"));
+        }
+        Ok(Self {
+            weight: constant_param(graph, &[hidden], 1.0)?,
+            eps: NORM_EPS,
+        })
+    }
+
+    /// 学習対象のパラメータノード。
+    pub fn params(&self) -> Vec<NodeId> {
+        vec![self.weight]
+    }
+
+    /// `x[seq, hidden]` → 同形状。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        graph.rms_norm(be, x, self.weight, self.eps)
+    }
+}
+
+/// 埋め込み表 `table[vocab, hidden]`。
+#[derive(Debug, Clone)]
+pub struct Embedding {
+    table: NodeId,
+}
+
+impl Embedding {
+    /// `±1/sqrt(hidden)` の一様乱数で初期化する。
+    pub fn init(graph: &mut Graph, vocab: usize, hidden: usize, seed: u64) -> Result<Self> {
+        if vocab == 0 || hidden == 0 {
+            return Err(Error::invalid_argument(
+                "Embedding: dimensions must be non-zero",
+            ));
+        }
+        let scale = 1.0 / (hidden as f32).sqrt();
+        Ok(Self {
+            table: random_param(graph, &[vocab, hidden], scale, seed)?,
+        })
+    }
+
+    /// 学習対象のパラメータノード。
+    pub fn params(&self) -> Vec<NodeId> {
+        vec![self.table]
+    }
+
+    /// トークン ID 列 → `[ids.len(), hidden]`。範囲外は `Error::IndexOutOfBounds`。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, ids: &[usize]) -> Result<NodeId> {
+        graph.gather_rows(be, self.table, ids)
+    }
+}
+
+/// 2 層 FFN `down(silu(up(x)))`。中間次元は `4 * hidden`。
+#[derive(Debug, Clone)]
+pub struct FeedForward {
+    up: Linear,
+    down: Linear,
+}
+
+impl FeedForward {
+    /// 初期化する。
+    pub fn init(graph: &mut Graph, hidden: usize, seed: u64) -> Result<Self> {
+        let inner = hidden
+            .checked_mul(4)
+            .ok_or_else(|| Error::invalid_argument("FeedForward: hidden too large"))?;
+        Ok(Self {
+            up: Linear::init(graph, hidden, inner, sub_seed(seed, 1))?,
+            down: Linear::init(graph, inner, hidden, sub_seed(seed, 2))?,
+        })
+    }
+
+    /// 学習対象のパラメータノード。
+    pub fn params(&self) -> Vec<NodeId> {
+        let mut p = self.up.params();
+        p.extend(self.down.params());
+        p
+    }
+
+    /// `x[seq, hidden]` → 同形状。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        let h = self.up.forward(graph, be, x)?;
+        let h = graph.silu(be, h)?;
+        self.down.forward(graph, be, h)
+    }
+}
+
+/// 1 ヘッド分の射影。
+#[derive(Debug, Clone)]
+struct Head {
+    wq: Linear,
+    wk: Linear,
+    wv: Linear,
+    wo: Linear,
+}
+
+/// マルチヘッド自己注意。ヘッドごとに `Wq/Wk/Wv/Wo` を別々に持つ（concat を使わない）。
+///
+/// 各ヘッドの出力 `ctx_h Wo_h`（`[seq, hidden]`）を加算し、最後に出力バイアスを足す。
+#[derive(Debug, Clone)]
+pub struct Attention {
+    heads: Vec<Head>,
+    out_bias: NodeId,
+    num_heads: usize,
+    head_dim: usize,
+    causal: bool,
+}
+
+impl Attention {
+    /// 初期化する。`hidden` は `num_heads` で割り切れること。
+    ///
+    /// `causal` が真なら未来のトークンを見ない（上三角に `-1e9` のマスクを足す）。
+    pub fn init(
+        graph: &mut Graph,
+        hidden: usize,
+        num_heads: usize,
+        causal: bool,
+        seed: u64,
+    ) -> Result<Self> {
+        if hidden == 0 || num_heads == 0 || hidden % num_heads != 0 {
+            return Err(Error::invalid_argument(format!(
+                "Attention: hidden {hidden} must be a non-zero multiple of num_heads {num_heads}"
+            )));
+        }
+        let head_dim = hidden / num_heads;
+        let mut heads = Vec::with_capacity(num_heads);
+        for h in 0..num_heads as u64 {
+            let s = sub_seed(seed, 10 + h);
+            heads.push(Head {
+                wq: Linear::init_no_bias(graph, hidden, head_dim, sub_seed(s, 1))?,
+                wk: Linear::init_no_bias(graph, hidden, head_dim, sub_seed(s, 2))?,
+                wv: Linear::init_no_bias(graph, hidden, head_dim, sub_seed(s, 3))?,
+                wo: Linear::init_no_bias(graph, head_dim, hidden, sub_seed(s, 4))?,
+            });
+        }
+        Ok(Self {
+            heads,
+            out_bias: constant_param(graph, &[hidden], 0.0)?,
+            num_heads,
+            head_dim,
+            causal,
+        })
+    }
+
+    /// ヘッド数。
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
+    /// 1 ヘッドの次元。
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    /// 学習対象のパラメータノード。
+    pub fn params(&self) -> Vec<NodeId> {
+        let mut p: Vec<NodeId> = self
+            .heads
+            .iter()
+            .flat_map(|h| [&h.wq, &h.wk, &h.wv, &h.wo])
+            .flat_map(Linear::params)
+            .collect();
+        p.push(self.out_bias);
+        p
+    }
+
+    /// `x[seq, hidden]` → 同形状。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        let seq = match graph.value(x)?.shape().dims() {
+            &[s, _] => s,
+            d => {
+                return Err(Error::shape(format!(
+                    "Attention: expected [seq, hidden], got {d:?}"
+                )))
+            }
+        };
+        let mask = if self.causal {
+            let mut m = vec![0.0; seq * seq];
+            for i in 0..seq {
+                for j in i + 1..seq {
+                    m[i * seq + j] = MASK_VALUE;
+                }
+            }
+            Some(graph.leaf(tensor(&[seq, seq], m)?, false))
+        } else {
+            None
+        };
+        let inv_sqrt = 1.0 / (self.head_dim as f32).sqrt();
+        let mut acc: Option<NodeId> = None;
+        for head in &self.heads {
+            let q = head.wq.forward(graph, be, x)?;
+            let k = head.wk.forward(graph, be, x)?;
+            let v = head.wv.forward(graph, be, x)?;
+            let kt = graph.transpose(be, k)?;
+            let scores = graph.matmul(be, q, kt)?;
+            let mut scores = graph.scale(be, scores, inv_sqrt)?;
+            if let Some(m) = mask {
+                scores = graph.add(be, scores, m)?;
+            }
+            let probs = graph.softmax(be, scores, seq, seq)?;
+            let ctx = graph.matmul(be, probs, v)?;
+            let out = head.wo.forward(graph, be, ctx)?;
+            acc = Some(match acc {
+                None => out,
+                Some(prev) => graph.add(be, prev, out)?,
+            });
+        }
+        let sum = acc.ok_or_else(|| Error::invalid_argument("Attention: no heads"))?;
+        graph.broadcast_add(be, sum, self.out_bias)
+    }
+}
+
+/// pre-norm の Transformer ブロック。
+///
+/// `x = x + attn(norm1(x))`、続いて `x = x + ff(norm2(x))`。
+#[derive(Debug, Clone)]
+pub struct TransformerBlock {
+    norm1: RmsNorm,
+    attn: Attention,
+    norm2: RmsNorm,
+    ff: FeedForward,
+}
+
+impl TransformerBlock {
+    /// 初期化する。`hidden` は `num_heads` で割り切れること。
+    pub fn init(
+        graph: &mut Graph,
+        hidden: usize,
+        num_heads: usize,
+        causal: bool,
+        seed: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            norm1: RmsNorm::init(graph, hidden, sub_seed(seed, 1))?,
+            attn: Attention::init(graph, hidden, num_heads, causal, sub_seed(seed, 2))?,
+            norm2: RmsNorm::init(graph, hidden, sub_seed(seed, 3))?,
+            ff: FeedForward::init(graph, hidden, sub_seed(seed, 4))?,
+        })
+    }
+
+    /// 学習対象のパラメータノード。
+    pub fn params(&self) -> Vec<NodeId> {
+        let mut p = self.norm1.params();
+        p.extend(self.attn.params());
+        p.extend(self.norm2.params());
+        p.extend(self.ff.params());
+        p
+    }
+
+    /// `x[seq, hidden]` → 同形状。
+    pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        let n1 = self.norm1.forward(graph, be, x)?;
+        let a = self.attn.forward(graph, be, n1)?;
+        let x = graph.add(be, x, a)?;
+        let n2 = self.norm2.forward(graph, be, x)?;
+        let f = self.ff.forward(graph, be, n2)?;
+        graph.add(be, x, f)
+    }
+}
+
+#[cfg(test)]
+mod tests;
