@@ -1,13 +1,15 @@
 # examples
 
-実行可能なサンプルを置きます。各サンプルは `cargo run -p <crate> --example <name>` で動く形にします。
+実行可能なサンプルは各クレートの `examples/` に置きます。
+`cargo run -p <crate> --example <name>` で実行できます。
 
-| サンプル | 内容 | フェーズ |
-| --- | --- | --- |
-| `tensor_basics.rs` | テンソルの生成と基本演算 | 1 |
-| `autograd_mlp.rs` | 小さな MLP の学習 | 2 |
-| `train_tiny_lm.rs` | 小規模 LM の事前学習 | 3 |
-| `generate.rs` | 自己回帰生成 | 3 |
-| `distributed_train.rs` | 2 ノードでの分散学習 | 5 |
+| サンプル | クレート | 内容 | フェーズ |
+| --- | --- | --- | --- |
+| `tensor_basics` | `nexyra-tensor` | テンソルの生成・転置・整形 | 1 |
+| `matmul` | `nexyra-backend-cpu` | 行列積・ReLU・softmax | 1 |
+| `xor` | `nexyra-optimizer` | 2 層 MLP を AdamW で XOR 学習 | 2 |
+| `train_tiny_lm` | `nexyra-train` | 小規模 LM の事前学習（予定） | 3 |
+| `generate` | `nexyra-infer` | 自己回帰生成（予定） | 3 |
+| `distributed_train` | `nexyra-train` | 2 ノードでの分散学習（予定） | 5 |
 
-サンプルはテストとしても実行できるようにし、CI では短時間で終わるものだけを回します。
+このディレクトリ自体にはコードを置かず、サンプルの一覧と方針だけを管理します。

@@ -9,9 +9,10 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 複数のコンピューターがニューラルネットワークの一部を担当し、協調して 1 つの大規模言語モデルとして
 振る舞うことを目指します。名称は Nexus（接続・結合）と Neural（神経回路）に由来します。
 
-> **現在の状態: Phase 1（Core / Tensor）進行中**
-> 骨格（Phase 0）は完了し、FP32 のテンソル表現・ホストアロケータ・CPU スカラーバックエンドの
-> 基本演算まで実装済みです。GPU バックエンドと学習は未着手です。
+> **現在の状態: Phase 3（Language Model）進行中**
+> Phase 0–2 は完了し、FP32 テンソル・CPU スカラーバックエンド・自動微分・
+> SGD/AdamW・バイト単位 BPE まで実装済みです（テスト 81 件）。
+> Transformer backbone と実際の学習は未着手です。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
@@ -171,9 +172,9 @@ GPU バックエンドは対象ドライバと SDK がある環境でのみ有�
 | Phase | 内容 | 状態 |
 | --- | --- | --- |
 | 0 | 骨格・設計・CI | 完了 |
-| 1 | Core / Tensor（CPU 演算・メモリ・dtype） | 進行中 |
-| 2 | Autograd（逆伝播・Optimizer・数値検証） | 未着手 |
-| 3 | Language Model（Tokenizer・Transformer・小規模学習） | 未着手 |
+| 1 | Core / Tensor（CPU 演算・メモリ・dtype） | 完了 |
+| 2 | Autograd（逆伝播・Optimizer・数値検証） | 完了 |
+| 3 | Language Model（Tokenizer・Transformer・小規模学習） | 進行中 |
 | 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 未着手 |
 | 5 | Distributed Runtime（プロトコル・P2P・分散学習） | 未着手 |
 | 6 | Dynamic Neural Graph（Router・動的経路） | 未着手 |

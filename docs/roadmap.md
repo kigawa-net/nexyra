@@ -17,7 +17,7 @@
 - CI が main への push と PR で green
 - `scripts/check-no-external-deps.sh` が `Cargo.lock` に外部依存を検出しない
 
-## Phase 1 — Core / Tensor（進行中）
+## Phase 1 — Core / Tensor（完了）
 
 実装済み:
 
@@ -26,12 +26,12 @@
 - `CpuBackend`（要素演算・matmul・転置・リダクション・活性化・softmax・RMSNorm・LayerNorm）
 - 単体テスト 48 件
 
-未着手:
+未着手（完了条件の外のフォローアップ）:
 
 - CPU SIMD カーネル
 - 量子化（INT8 / INT4）
 - Kernel Fusion
-- ベンチマーク
+- ベンチマークの自動化
 
 **成果物**
 
@@ -48,7 +48,16 @@
 - `cargo test --workspace` と `cargo bench` が通る
 - メモリリーク・二重解放が無いことをテストで確認する
 
-## Phase 2 — Autograd
+## Phase 2 — Autograd（完了）
+
+実装済み:
+
+- `Graph`（define-by-run のノードアリーナ）と `NodeId`
+- 演算: add / sub / mul / matmul / transpose / relu / sum_all / mse_loss
+- 逆伝播（トポロジカル順・勾配の加算）、`zero_grad`、`truncate`
+- `ExecutionPlan`（nexyra-graph）
+- SGD（momentum 対応）と AdamW（bias correction・weight decay）
+- 中心差分による勾配チェック、XOR を学習する統合テスト
 
 **成果物**
 
@@ -62,7 +71,18 @@
 - 小さな MLP が XOR を学習できる
 - 勾配チェックを CI で実行する
 
-## Phase 3 — Language Model
+## Phase 3 — Language Model（進行中）
+
+実装済み:
+
+- バイト単位 BPE トークナイザ（学習・encode/decode・特殊トークン・保存/読み込み）
+
+未着手:
+
+- Attention / FFN / RMSNorm を用いた Transformer backbone
+- LM head と自己回帰生成
+- 小規模モデルの事前学習
+- KV cache
 
 **成果物**
 
