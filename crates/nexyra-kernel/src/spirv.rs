@@ -28,6 +28,7 @@ mod op {
     pub const TYPE_INT: u32 = 21;
     pub const TYPE_FLOAT: u32 = 22;
     pub const TYPE_VECTOR: u32 = 23;
+    pub const TYPE_ARRAY: u32 = 28;
     pub const TYPE_RUNTIME_ARRAY: u32 = 29;
     pub const TYPE_STRUCT: u32 = 30;
     pub const TYPE_POINTER: u32 = 32;
@@ -50,6 +51,7 @@ mod op {
     pub const FMUL: u32 = 133;
     pub const FDIV: u32 = 136;
     pub const LOGICAL_AND: u32 = 167;
+    pub const CONTROL_BARRIER: u32 = 224;
     pub const PHI: u32 = 245;
     pub const LOOP_MERGE: u32 = 246;
     pub const SELECTION_MERGE: u32 = 247;
@@ -81,6 +83,8 @@ pub enum StorageClass {
     Private = 6,
     /// 関数ローカル（ポインタ型のみ。モジュールスコープの変数には使えない）。
     Function = 7,
+    /// ワークグループ内共有メモリ。
+    Workgroup = 4,
     /// Push constant。
     PushConstant = 9,
     /// Storage buffer（SPIR-V 1.3 以降）。
@@ -90,6 +94,8 @@ pub enum StorageClass {
 /// 組み込み変数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltIn {
+    /// `LocalInvocationId`。
+    LocalInvocationId = 27,
     /// `WorkgroupSize`。
     WorkgroupSize = 25,
     /// `GlobalInvocationId`。
@@ -253,6 +259,11 @@ impl SpirvBuilder {
     pub fn type_vec4(&mut self) -> Id {
         let f = self.type_f32();
         self.type_vector(f, 4)
+    }
+
+    /// 固定長配列型。`length` は `u32` 定数の ID。
+    pub fn type_array(&mut self, element: Id, length: Id) -> Id {
+        self.dedup_global(op::TYPE_ARRAY, &[element.0, length.0])
     }
 
     /// 実行時配列型。
@@ -590,6 +601,13 @@ impl SpirvBuilder {
     /// `OpReturn`（ブロック終端）。
     pub fn ret(&mut self) {
         self.terminate(op::RETURN, &[]);
+    }
+
+    /// `OpControlBarrier`。`execution` / `memory` / `semantics` は `u32` 定数の ID。
+    ///
+    /// ワークグループ内の全呼び出しが一様な制御フローで到達すること。
+    pub fn control_barrier(&mut self, execution: Id, memory: Id, semantics: Id) {
+        self.body(op::CONTROL_BARRIER, &[execution.0, memory.0, semantics.0]);
     }
 
     // ---- 出力 ----

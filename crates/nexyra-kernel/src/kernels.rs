@@ -131,6 +131,7 @@ fn build(kind: Kind) -> Vec<u32> {
 }
 
 fn build_matmul() -> Vec<u32> {
+    const T: u32 = MATMUL_LOCAL_X; // タイル幅（16 x 16 正方）
     let mut b = SpirvBuilder::new(VERSION_1_3);
 
     let void = b.type_void();
@@ -161,13 +162,25 @@ fn build_matmul() -> Vec<u32> {
     let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
     let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
 
+    // 共有メモリ: float tile[T * T] を A 用・B 用に 1 つずつ（行優先 [ly * T + lx]）。
     let c0 = b.const_u32(0);
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
+    let c_t = b.const_u32(T);
+    let c_tt = b.const_u32(T * T);
+    let c_scope_wg = b.const_u32(2); // Scope::Workgroup
+    let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
     let zero_f = b.const_f32(0.0);
+    let tile_ty = b.type_array(f32t, c_tt);
+    let tile_ptr = b.type_pointer(StorageClass::Workgroup, tile_ty);
+    let tile_f32_ptr = b.type_pointer(StorageClass::Workgroup, f32t);
+    let tile_a = b.variable(tile_ptr, StorageClass::Workgroup);
+    let tile_b = b.variable(tile_ptr, StorageClass::Workgroup);
 
     let gid_var = b.variable(gid_ptr, StorageClass::Input);
     b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
+    let lid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(lid_var, BuiltIn::LocalInvocationId);
     let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
     let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
         let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
@@ -181,22 +194,26 @@ fn build_matmul() -> Vec<u32> {
 
     let main = b.begin_function(void, fn_void);
     let entry = b.new_label();
-    let pre = b.new_label();
     let header = b.new_label();
     let loop_body = b.new_label();
     let cont = b.new_label();
     let after = b.new_label();
+    let store_l = b.new_label();
     let merge_l = b.new_label();
     // ループ搬送値（Phi から前方参照する）。
-    let i_next = b.reserve_value_id();
+    let kb_next = b.reserve_value_id();
     let sum_next = b.reserve_value_id();
 
-    // entry: col = gid.x, row = gid.y, (m, k, n) を読み、row < m && col < n を判定。
+    // entry: 全呼び出しがバリアに到達する必要があるため、範囲外でも早期終了しない。
     b.place_label(entry);
     let gx_p = b.access_chain(gid_u32_ptr, gid_var, &[c0]);
     let col = b.load(u32t, gx_p);
     let gy_p = b.access_chain(gid_u32_ptr, gid_var, &[c1]);
     let row = b.load(u32t, gy_p);
+    let lx_p = b.access_chain(gid_u32_ptr, lid_var, &[c0]);
+    let lx = b.load(u32t, lx_p);
+    let ly_p = b.access_chain(gid_u32_ptr, lid_var, &[c1]);
+    let ly = b.load(u32t, ly_p);
     let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
     let m = b.load(u32t, m_p);
     let k_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
@@ -205,43 +222,81 @@ fn build_matmul() -> Vec<u32> {
     let n = b.load(u32t, n_p);
     let row_ok = b.ult(boolean, row, m);
     let col_ok = b.ult(boolean, col, n);
-    let in_range = b.logical_and(boolean, row_ok, col_ok);
-    b.selection_merge(merge_l);
-    b.branch_conditional(in_range, pre, merge_l);
-
-    // pre: ループ前（ループ不変の row * k を計算）。
-    b.place_label(pre);
     let row_k = b.imul(u32t, row, k);
+    let ly_t = b.imul(u32t, ly, c_t);
+    let my_slot = b.iadd(u32t, ly_t, lx); // ly * T + lx
     b.branch(header);
 
-    // header: i と sum の Phi、i < k で継続判定。
+    // header: kb（k 方向のタイル先頭）と sum の Phi、kb < k で継続。
     b.place_label(header);
-    let i = b.phi(u32t, &[(c0, pre), (i_next, cont)]);
-    let sum = b.phi(f32t, &[(zero_f, pre), (sum_next, cont)]);
-    let more = b.ult(boolean, i, k);
+    let kb = b.phi(u32t, &[(c0, entry), (kb_next, cont)]);
+    let sum = b.phi(f32t, &[(zero_f, entry), (sum_next, cont)]);
+    let more = b.ult(boolean, kb, k);
     b.loop_merge(after, cont);
     b.branch_conditional(more, loop_body, after);
 
-    // body: sum += A[row*K + i] * B[i*N + col]。
+    // body: タイルを共有メモリへ。範囲外は index 0 を読んで 0 に置換する。
     b.place_label(loop_body);
-    let a_idx = b.iadd(u32t, row_k, i);
-    let a_p = b.access_chain(sb_f32_ptr, buf_a, &[c0, a_idx]);
-    let a_v = b.load(f32t, a_p);
-    let i_n = b.imul(u32t, i, n);
-    let b_idx = b.iadd(u32t, i_n, col);
-    let b_p = b.access_chain(sb_f32_ptr, buf_b, &[c0, b_idx]);
-    let b_v = b.load(f32t, b_p);
-    let prod = b.fmul(f32t, a_v, b_v);
-    b.fadd_into(sum_next, f32t, sum, prod);
+    let a_col = b.iadd(u32t, kb, lx);
+    let a_col_ok = b.ult(boolean, a_col, k);
+    let a_ok = b.logical_and(boolean, row_ok, a_col_ok);
+    let a_idx = b.iadd(u32t, row_k, a_col);
+    let a_safe = b.select(u32t, a_ok, a_idx, c0);
+    let a_p = b.access_chain(sb_f32_ptr, buf_a, &[c0, a_safe]);
+    let a_raw = b.load(f32t, a_p);
+    let a_v = b.select(f32t, a_ok, a_raw, zero_f);
+    let sa_p = b.access_chain(tile_f32_ptr, tile_a, &[my_slot]);
+    b.store(sa_p, a_v);
+
+    let b_row = b.iadd(u32t, kb, ly);
+    let b_row_ok = b.ult(boolean, b_row, k);
+    let b_ok = b.logical_and(boolean, b_row_ok, col_ok);
+    let b_rn = b.imul(u32t, b_row, n);
+    let b_idx = b.iadd(u32t, b_rn, col);
+    let b_safe = b.select(u32t, b_ok, b_idx, c0);
+    let b_p = b.access_chain(sb_f32_ptr, buf_b, &[c0, b_safe]);
+    let b_raw = b.load(f32t, b_p);
+    let b_v = b.select(f32t, b_ok, b_raw, zero_f);
+    let sb_p = b.access_chain(tile_f32_ptr, tile_b, &[my_slot]);
+    b.store(sb_p, b_v);
+
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+
+    // タイル内の積和を完全展開（k 昇順）: sum += tileA[ly*T + j] * tileB[j*T + lx]。
+    let mut acc = sum;
+    for j in 0..T {
+        let cj = b.const_u32(j);
+        let a_off = b.iadd(u32t, ly_t, cj);
+        let ap = b.access_chain(tile_f32_ptr, tile_a, &[a_off]);
+        let av = b.load(f32t, ap);
+        let cjt = b.const_u32(j * T);
+        let b_off = b.iadd(u32t, cjt, lx);
+        let bp = b.access_chain(tile_f32_ptr, tile_b, &[b_off]);
+        let bv = b.load(f32t, bp);
+        let prod = b.fmul(f32t, av, bv);
+        acc = if j + 1 == T {
+            b.fadd_into(sum_next, f32t, acc, prod);
+            sum_next
+        } else {
+            b.fadd(f32t, acc, prod)
+        };
+    }
+    // 次のタイルを書く前に、全員が読み終えるまで待つ。
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
     b.branch(cont);
 
-    // continue: i += 1。
+    // continue: kb += T。
     b.place_label(cont);
-    b.iadd_into(i_next, u32t, i, c1);
+    b.iadd_into(kb_next, u32t, kb, c_t);
     b.branch(header);
 
-    // after: C[row*N + col] = sum。
+    // after: 範囲内のスレッドだけ C[row*N + col] = sum。
     b.place_label(after);
+    let in_range = b.logical_and(boolean, row_ok, col_ok);
+    b.selection_merge(merge_l);
+    b.branch_conditional(in_range, store_l, merge_l);
+
+    b.place_label(store_l);
     let row_n = b.imul(u32t, row, n);
     let c_idx = b.iadd(u32t, row_n, col);
     let c_p = b.access_chain(sb_f32_ptr, buf_c, &[c0, c_idx]);
@@ -252,7 +307,7 @@ fn build_matmul() -> Vec<u32> {
     b.ret();
     b.end_function();
 
-    b.entry_point(main, "main", &[gid_var]);
+    b.entry_point(main, "main", &[gid_var, lid_var]);
     b.execution_mode_local_size(main, MATMUL_LOCAL_X, MATMUL_LOCAL_Y, 1);
     b.finish()
 }
@@ -264,7 +319,9 @@ fn build_matmul() -> Vec<u32> {
 /// - `LocalSize = 16, 16, 1`。`GlobalInvocationId.x` = 列、`.y` = 行。
 ///   ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。
 /// - `row < m && col < n` のときだけ `C[row*N + col] = Σ_k A[row*K + k] * B[k*N + col]`
-///   を書く（k 昇順の単純ループ、タイル化なし）。
+///   を書く。16x16 の A/B タイルを Workgroup 共有メモリへ読み込み、
+///   `OpControlBarrier` で同期しながら k 方向に 16 ずつ積和する（k 昇順）。
+///   m/k/n が 16 の倍数でない端数は、共有メモリへ 0 を詰めて扱う。
 pub fn matmul_f32() -> Vec<u32> {
     build_matmul()
 }
@@ -520,8 +577,8 @@ mod tests {
 
         // 許可された opcode のみ。
         let allowed: HashSet<u32> = [
-            14, 15, 16, 17, 19, 20, 21, 22, 23, 29, 30, 32, 33, 43, 54, 56, 59, 61, 62, 65, 71, 72,
-            128, 129, 132, 133, 167, 176, 245, 246, 247, 248, 249, 250, 253,
+            14, 15, 16, 17, 19, 20, 21, 22, 23, 28, 29, 30, 32, 33, 43, 54, 56, 59, 61, 62, 65, 71,
+            72, 128, 129, 132, 133, 167, 169, 176, 224, 245, 246, 247, 248, 249, 250, 253,
         ]
         .into();
         for (op, _) in &insts {
