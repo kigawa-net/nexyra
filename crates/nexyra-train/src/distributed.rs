@@ -5,9 +5,94 @@
 //! パラメータの総要素数がワールドサイズで割り切れない場合は 0 でパディングする。
 
 use nexyra_autograd::{Graph, NodeId};
-use nexyra_collective::{all_reduce_sum, RingLink};
+use nexyra_collective::{all_reduce_sum, broadcast, RingLink};
 use nexyra_core::{Error, Result};
 use nexyra_tensor::Tensor;
+
+/// チェックポイントのバイト列として許す上限（64 MiB）。
+pub const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+
+fn bytes_to_words(bytes: &[u8]) -> Vec<f32> {
+    let mut padded = bytes.to_vec();
+    while padded.len() % 4 != 0 {
+        padded.push(0);
+    }
+    padded
+        .chunks_exact(4)
+        .map(|c| f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect()
+}
+
+fn words_to_bytes(words: &[f32], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for word in words {
+        out.extend_from_slice(&word.to_bits().to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// rank 0 が持つチェックポイントのバイト列を、全ランクへブロードキャストする。
+///
+/// 共有ストレージが無い構成で、各ランクが自分のストアへ同じチェックポイントを
+/// 書けるようにする。rank 0 以外は `bytes` に `None` を渡す。rank 0 が `None` を
+/// 渡した場合は 0 バイトとして扱う（呼び出し側が失敗を別途処理する）。
+/// `world == 0` / `rank >= world` / 64 MiB 超はエラー。
+pub fn broadcast_checkpoint_bytes(
+    link: &mut impl RingLink,
+    rank: usize,
+    world: usize,
+    bytes: Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if world == 0 {
+        return Err(Error::invalid_argument(
+            "broadcast_checkpoint_bytes: world must be > 0",
+        ));
+    }
+    if rank >= world {
+        return Err(Error::invalid_argument(format!(
+            "broadcast_checkpoint_bytes: rank {rank} is outside world {world}"
+        )));
+    }
+    let payload = if rank == 0 {
+        bytes.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if payload.len() > MAX_CHECKPOINT_BYTES {
+        return Err(Error::invalid_argument(
+            "broadcast_checkpoint_bytes: checkpoint is too large",
+        ));
+    }
+
+    // 1 回目: バイト長（f32 で正確に表せる範囲に限る）。
+    let mut meta = [payload.len() as f32];
+    broadcast(link, rank, world, 0, &mut meta)?;
+    let len_f = meta[0];
+    if !len_f.is_finite() || len_f < 0.0 || len_f.fract() != 0.0 {
+        return Err(Error::invalid_argument(
+            "broadcast_checkpoint_bytes: invalid length",
+        ));
+    }
+    let len = len_f as usize;
+    if len > MAX_CHECKPOINT_BYTES {
+        return Err(Error::invalid_argument(
+            "broadcast_checkpoint_bytes: checkpoint is too large",
+        ));
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // 2 回目: 4 バイトを f32 のビット列として運ぶ。
+    let words_len = len.div_ceil(4);
+    let mut words = vec![0.0f32; words_len];
+    if rank == 0 {
+        words = bytes_to_words(&payload);
+    }
+    broadcast(link, rank, world, 0, &mut words)?;
+    Ok(words_to_bytes(&words, len))
+}
 
 /// `params` の勾配を全ランクで平均し、各ランクの `graph` に書き戻す。
 ///
@@ -283,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn distributed_checkpoint_is_saved_by_rank_zero() {
+    fn distributed_checkpoint_is_written_by_all_ranks() {
         let (out0, in1) = pair();
         let (out1, in0) = pair();
         let base = std::env::temp_dir().join(format!("nexyra-dist-ckpt-{}", std::process::id()));
@@ -341,8 +426,7 @@ mod tests {
                     .map(|&p| graph.value(p).unwrap().to_vec())
                     .collect();
                 let saved = store.get("dist.ckpt").unwrap().is_some();
-                let mut reloaded = Vec::new();
-                if rank == 0 {
+                let reloaded: Vec<Vec<f32>> = {
                     let mut g2 = Graph::new();
                     let cfg2 = LmConfig {
                         vocab_size: 32,
@@ -355,24 +439,24 @@ mod tests {
                     };
                     let lm2 = TransformerLm::init(&mut g2, cfg2, 7).unwrap();
                     Trainer::load(&mut g2, &lm2, &store, "dist.ckpt", true).unwrap();
-                    reloaded = lm2
-                        .params()
+                    lm2.params()
                         .iter()
                         .map(|&p| g2.value(p).unwrap().to_vec())
-                        .collect();
-                }
+                        .collect()
+                };
                 (report, trained, saved, reloaded)
             })
         };
         let h0 = run(0, out0, in0, d0);
         let h1 = run(1, out1, in1, d1);
         let (r0, t0, s0, re0) = h0.join().unwrap();
-        let (r1, t1, s1, _) = h1.join().unwrap();
+        let (r1, t1, s1, re1) = h1.join().unwrap();
         assert_eq!(r0.steps, 2);
         assert_eq!(r1.steps, 2);
-        assert!(s0, "rank 0 must save");
-        assert!(!s1, "rank 1 must not save");
+        assert!(s0, "rank 0 must write");
+        assert!(s1, "rank 1 must write the broadcast checkpoint");
         assert_eq!(t0, re0, "checkpoint must round-trip rank 0 params");
+        assert_eq!(t1, re1, "checkpoint must round-trip rank 1 params");
         assert_eq!(t0.len(), t1.len());
         for (a, b) in t0.iter().zip(&t1) {
             for (x, y) in a.iter().zip(b) {
@@ -525,8 +609,8 @@ mod tests {
                 (report, params)
             })
         };
-        let h0 = run(0, out0, in0, base.join("shared"));
-        let h1 = run(1, out1, in1, base.join("shared"));
+        let h0 = run(0, out0, in0, base.join("r0"));
+        let h1 = run(1, out1, in1, base.join("r1"));
         let (r0, p0) = h0.join().unwrap();
         let (r1, p1) = h1.join().unwrap();
         assert_eq!(r0.steps, 1);
@@ -539,5 +623,23 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_bytes_are_broadcast_over_tcp() {
+        let (out0, in1) = pair();
+        let (out1, in0) = pair();
+        let payload: Vec<u8> = (0..1000).map(|i| (i * 37 % 251) as u8).collect();
+
+        let run = |rank: usize, out: Connection, inc: Connection, bytes: Option<Vec<u8>>| {
+            thread::spawn(move || {
+                let mut link = FrameLink::new(out, inc);
+                broadcast_checkpoint_bytes(&mut link, rank, 2, bytes).unwrap()
+            })
+        };
+        let h0 = run(0, out0, in0, Some(payload.clone()));
+        let h1 = run(1, out1, in1, None);
+        assert_eq!(h0.join().unwrap(), payload);
+        assert_eq!(h1.join().unwrap(), payload);
     }
 }

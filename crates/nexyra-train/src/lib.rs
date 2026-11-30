@@ -18,7 +18,7 @@ mod distributed;
 mod trainer;
 
 pub use dataset::{Batch, Sample, TokenDataset};
-pub use distributed::all_reduce_gradients;
+pub use distributed::{all_reduce_gradients, broadcast_checkpoint_bytes};
 pub use nexyra_core::{Error, Result};
 pub use nexyra_optimizer::LrSchedule;
 pub use trainer::{EvalReport, TrainConfig, TrainReport, Trainer, ValidationConfig};

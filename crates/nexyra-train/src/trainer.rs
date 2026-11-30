@@ -10,7 +10,7 @@ use nexyra_optimizer::{clip_grad_norm, AdamW, LrSchedule, Optimizer};
 use nexyra_storage::Store;
 
 use crate::dataset::TokenDataset;
-use crate::distributed::all_reduce_gradients;
+use crate::distributed::{all_reduce_gradients, broadcast_checkpoint_bytes};
 
 /// 学習設定。
 #[derive(Debug, Clone)]
@@ -347,12 +347,12 @@ impl Trainer {
         self.run_distributed_inner(graph, be, lm, dataset, fixed_len, link, rank, world, None)
     }
 
-    /// [`Self::run_distributed`] に加え、**rank 0 だけ**が `checkpoint_every` ごと
-    /// （と最終ステップ後）に `target` へ保存する。
+    /// [`Self::run_distributed`] に加え、**rank 0 の**チェックポイントを全ランクへ配り、
+    /// 各ランクが自分の `target` へ `checkpoint_every` ごと（と最終ステップ後）に保存する。
     ///
-    /// 全ランクのパラメータは勾配平均により一致しているため、rank 0 の保存で足りる。
-    /// 保存後は小さな AllReduce を行い、rank 0 の保存完了（または失敗）を全ランクで
-    /// 同期する。保存先は rank 0 から見える共有ストレージを想定する。
+    /// 全ランクのパラメータは勾配平均により一致しているため、rank 0 が作ったものを
+    /// ネットワークで配ればよい。共有ストレージは不要で、各ランクのストアは
+    /// ローカルで構わない。保存後は全ランクの書き込み成否を AllReduce で確認する。
     #[allow(clippy::too_many_arguments)]
     pub fn run_distributed_with_checkpoint(
         &mut self,
@@ -446,21 +446,41 @@ impl Trainer {
             if let Some((store, key)) = ckpt {
                 let due = c.checkpoint_every.is_some_and(|n| step % n == 0) || step == c.steps;
                 if due {
-                    let mut save_result: Result<()> = Ok(());
+                    let mut root_bytes = None;
+                    let mut build_err = None;
                     if rank == 0 {
                         graph.truncate(fixed_len);
-                        save_result = self.save(graph, lm, store, key);
+                        let built = (|| {
+                            let mut checkpoint = Checkpoint::new();
+                            for (name, id) in lm.named_params(graph) {
+                                checkpoint.insert(name, graph.value(id)?.clone())?;
+                            }
+                            checkpoint.to_bytes()
+                        })();
+                        match built {
+                            Ok(bytes) => root_bytes = Some(bytes),
+                            Err(e) => build_err = Some(e),
+                        }
                     }
-                    // rank 0 の保存完了を全ランクで同期する（失敗も共有する）。
-                    // 長さ 1 の allreduce は world>1 で分割できないため、world 要素にする。
-                    let mut saved = vec![0.0f32; world];
-                    if rank == 0 && save_result.is_ok() {
-                        saved[rank] = 1.0;
+                    // 共有ストレージが無くても、rank 0 のチェックポイントを全ランクへ配る。
+                    let bytes = broadcast_checkpoint_bytes(link, rank, world, root_bytes)?;
+                    if bytes.is_empty() {
+                        return Err(build_err
+                            .unwrap_or_else(|| Error::io("distributed checkpoint is empty")));
                     }
-                    all_reduce_sum(link, rank, world, &mut saved)?;
-                    save_result?;
-                    if saved[0] < 1.0 {
-                        return Err(Error::io("distributed checkpoint was not saved by rank 0"));
+                    // 各ランクが自分のストアへ書く（rank 0 も含む）。
+                    let mut written = vec![0.0f32; world];
+                    let put = store.put(key, &bytes);
+                    if put.is_ok() {
+                        written[rank] = 1.0;
+                    }
+                    all_reduce_sum(link, rank, world, &mut written)?;
+                    put?;
+                    let written_total: f32 = written.iter().sum();
+                    if written_total < world as f32 {
+                        return Err(Error::io(
+                            "distributed checkpoint was not written by all ranks",
+                        ));
                     }
                 }
             }
