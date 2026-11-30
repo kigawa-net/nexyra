@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
 use nexyra_core::Error;
-use nexyra_infer::{GenerateConfig, Generator, Sampler, SamplingConfig};
+use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
 use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
@@ -172,7 +172,7 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
         seed: args.seed,
     })?;
     let prompt = tokenizer.encode(&args.prompt)?;
-    let mut generator = Generator::new(&graph);
+    let mut generator = CachedGenerator::new(&graph, &lm);
     let tokens = generator.generate(
         &mut graph,
         &CpuBackend::new(),

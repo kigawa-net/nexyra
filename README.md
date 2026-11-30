@@ -9,11 +9,11 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 複数のコンピューターがニューラルネットワークの一部を担当し、協調して 1 つの大規模言語モデルとして
 振る舞うことを目指します。名称は Nexus（接続・結合）と Neural（神経回路）に由来します。
 
-> **現在の状態: Phase 3（Language Model）進行中（KV cache 以外は実装）**
-> Tokenizer → Transformer LM → 学習 → チェックポイント → 自己回帰生成までが
-> 一通り動きます（テスト 165 件）。CPU は AVX2/FMA カーネルで高速化しています。
-> `cargo run -p nexyra-cli --example tiny_lm` で小さなコーパスの学習と生成を
-> 実行できます。残りは KV cache・生成の高速化・batch 次元の導入です。
+> **現在の状態: Phase 3（Language Model）完了**
+> Tokenizer → Transformer LM → 学習 → チェックポイント → 自己回帰生成（KV cache 対応）まで
+> 一通り動き、`nexyra train` / `nexyra generate` の CLI サブコマンドで実行できます
+> （テスト 182 件）。CPU は AVX2/FMA カーネルで高速化しています。
+> 次は Phase 4（GPU Compute）です。batch 次元の導入は残課題です。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
@@ -22,6 +22,7 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 - [アーキテクチャ](#アーキテクチャ)
 - [クレート構成](#クレート構成)
 - [リポジトリ構成](#リポジトリ構成)
+- [クイックスタート](#クイックスタート)
 - [ビルドとテスト](#ビルドとテスト)
 - [依存ポリシー](#依存ポリシー)
 - [ロードマップ](#ロードマップ)
@@ -143,6 +144,21 @@ nexyra/
 └── tests/              ワークスペース横断の統合テスト
 ```
 
+## クイックスタート
+
+```bash
+# 学習: BPE・LM・重みを model/ に保存
+cargo run --release -p nexyra-cli -- train \
+  --corpus corpus.txt --out model --steps 200
+
+# 生成: 保存したモデルからテキストを生成
+cargo run --release -p nexyra-cli -- generate \
+  --model model --prompt "nexyra " --max-new 32
+```
+
+`nexyra --help` で全オプションを表示します。学習と生成の一連の流れだけを
+試すなら `cargo run -p nexyra-cli --example tiny_lm` も使えます。
+
 ## ビルドとテスト
 
 Rust stable（1.75 以上）を想定しています。外部 crate を使わないため、
@@ -180,7 +196,7 @@ GPU バックエンドは対象ドライバと SDK がある環境でのみ有�
 | 0 | 骨格・設計・CI | 完了 |
 | 1 | Core / Tensor（CPU 演算・メモリ・dtype） | 完了 |
 | 2 | Autograd（逆伝播・Optimizer・数値検証） | 完了 |
-| 3 | Language Model（Tokenizer・Transformer・小規模学習） | 進行中 |
+| 3 | Language Model（Tokenizer・Transformer・小規模学習） | 完了 |
 | 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 未着手 |
 | 5 | Distributed Runtime（プロトコル・P2P・分散学習） | 未着手 |
 | 6 | Dynamic Neural Graph（Router・動的経路） | 未着手 |

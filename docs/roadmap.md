@@ -71,7 +71,7 @@
 - 小さな MLP が XOR を学習できる
 - 勾配チェックを CI で実行する
 
-## Phase 3 — Language Model（進行中）
+## Phase 3 — Language Model（完了）
 
 実装済み:
 
@@ -85,13 +85,14 @@
 - `TransformerLm`（Embedding → N×Block → final RMSNorm → LM head、tie embeddings 対応）
 - `TokenDataset` / `Trainer`（決定的なバッチ化、AdamW、損失平均、チェックポイント連携）
 - `Generator`（自己回帰生成、greedy/サンプリング、eos と最大長の制御）
+- KV cache（`TransformerLm::forward_step` / `CachedGenerator`。キャッシュありとなしの生成が一致）
+- CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
-残り:
+残り（完了条件の外のフォローアップ）:
 
-- KV cache（現在は毎ステップ系列全体を再計算）
 - batch 次元を持つ forward（現在は 1 系列ずつ）
-- CLI のサブコマンド化（現状は example で実行）
+- 生成時のキャッシュ組み立てコピーの削減
 
 **成果物**
 

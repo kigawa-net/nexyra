@@ -8,7 +8,7 @@
 
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
-use nexyra_infer::{GenerateConfig, Generator, Sampler, SamplingConfig};
+use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
 use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     trainer.save(&graph, &lm, &store, "tiny-lm.ckpt")?;
     println!("checkpoint saved");
 
-    let mut generator = Generator::new(&graph);
+    let mut generator = CachedGenerator::new(&graph, &lm);
     let mut sampler = Sampler::new(SamplingConfig {
         temperature: 0.0,
         ..SamplingConfig::default()
