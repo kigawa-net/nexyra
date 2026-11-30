@@ -1,0 +1,170 @@
+//! train → serve → HTTP の統合テスト。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nexyra_api::json::Json;
+use nexyra_cli::{run_train, start_server, ServeDefaults, TrainArgs};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// 衝突しない一時ディレクトリ。Drop で削除する。
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!("nexyra-serve-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn train_small(tmp: &TempDir) -> PathBuf {
+    let corpus = tmp.path().join("corpus.txt");
+    std::fs::write(
+        &corpus,
+        "nexyra learns to predict the next token. ".repeat(50),
+    )
+    .unwrap();
+    let out = tmp.path().join("model");
+    let mut a = TrainArgs::new(&corpus, &out);
+    a.vocab = 256;
+    a.hidden = 16;
+    a.layers = 1;
+    a.heads = 2;
+    a.seq_len = 8;
+    a.batch = 1;
+    a.steps = 3;
+    run_train(&a).unwrap();
+    out
+}
+
+/// `(status, body)` を返す。接続を閉じるまで読む。
+fn http(addr: std::net::SocketAddr, request: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let status = raw.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_string();
+    (status, body)
+}
+
+fn post(addr: std::net::SocketAddr, json: &str) -> (u16, String) {
+    http(
+        addr,
+        &format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        ),
+    )
+}
+
+fn text_of(body: &str) -> String {
+    let j = Json::parse(body).unwrap();
+    assert_eq!(
+        j.get("object").and_then(Json::as_str),
+        Some("text_completion")
+    );
+    let Some(Json::Array(choices)) = j.get("choices") else {
+        panic!("no choices: {body}")
+    };
+    choices[0]
+        .get("text")
+        .and_then(Json::as_str)
+        .expect("text is a string")
+        .to_string()
+}
+
+#[test]
+fn train_serve_http() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 4,
+        temperature: 0.0,
+        seed: 1,
+    };
+    let server = start_server(&model, "127.0.0.1:0", &defaults).unwrap();
+    let addr = server.addr();
+
+    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+    assert_eq!(st, 200, "{body}");
+    let first = text_of(&body);
+
+    // max_tokens がサーバー既定（4）より大きくても 400 にならず、返る。
+    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":100}"#);
+    assert_eq!(st, 200, "{body}");
+    let long = text_of(&body);
+    // greedy なので短い方は長い方の先頭と一致する（バイト列の切れ目の lossy 変換を除く）。
+    assert!(long.len() >= first.len() || long.contains('\u{FFFD}'));
+
+    // greedy は決定的。
+    let (_, again) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+    assert_eq!(text_of(&again), first);
+
+    // サンプリングと、max_seq_len(8) を超えるプロンプト（末尾に切り詰め）。
+    let (st, body) = post(
+        addr,
+        r#"{"prompt":"nexyra","max_tokens":3,"temperature":0.8}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    text_of(&body);
+    let (st, body) = post(
+        addr,
+        r#"{"prompt":"a much longer prompt than eight tokens"}"#,
+    );
+    assert_eq!(st, 200, "{body}");
+    text_of(&body);
+
+    // max_tokens 0 は生成せず空。
+    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":0}"#);
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(text_of(&body), "");
+
+    // 空プロンプトは生成側のエラー → 500。
+    let (st, _) = post(addr, r#"{"prompt":""}"#);
+    assert_eq!(st, 500);
+
+    let (st, body) = http(
+        addr,
+        "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("nexyra-lm"));
+
+    server.shutdown();
+}
+
+#[test]
+fn start_server_errors() {
+    let tmp = TempDir::new();
+    let defaults = ServeDefaults::default();
+    // モデルが無い。
+    assert!(start_server(tmp.path(), "127.0.0.1:0", &defaults).is_err());
+    let model = train_small(&tmp);
+    // 不正な既定値と bind 失敗。
+    let zero = ServeDefaults {
+        max_tokens: 0,
+        ..ServeDefaults::default()
+    };
+    assert!(start_server(&model, "127.0.0.1:0", &zero).is_err());
+    assert!(start_server(&model, "not-an-addr", &defaults).is_err());
+}

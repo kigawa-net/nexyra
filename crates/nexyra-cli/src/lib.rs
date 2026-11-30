@@ -1,7 +1,8 @@
 //! # nexyra-cli
 //!
 //! `nexyra` コマンドの実装。`main` は [`run`] を呼ぶだけの薄い入口で、
-//! 学習は [`run_train`]、生成は [`run_generate`] としてライブラリから直接呼べる。
+//! 学習は [`run_train`]、生成は [`run_generate`]、API 配信は [`run_serve`] /
+//! [`start_server`] としてライブラリから直接呼べる。
 //!
 //! ## モデルディレクトリ
 //!
@@ -21,6 +22,7 @@
 pub mod args;
 pub mod config;
 pub mod error;
+pub mod serve;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,8 +36,9 @@ use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
 use nexyra_train::{TokenDataset, TrainConfig, Trainer};
 
-pub use args::{parse_args, Command, GenerateArgs, TrainArgs, USAGE};
+pub use args::{parse_args, Command, GenerateArgs, ServeArgs, TrainArgs, USAGE};
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
+pub use serve::{run_serve, start_server, ServeDefaults};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-cli";
@@ -131,6 +134,54 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
     })
 }
 
+/// [`load_model`] が返すモデル一式。
+pub(crate) struct LoadedModel {
+    pub(crate) graph: Graph,
+    pub(crate) lm: TransformerLm,
+    pub(crate) tokenizer: BpeTokenizer,
+    pub(crate) fixed_len: usize,
+    pub(crate) num_parameters: usize,
+}
+
+/// モデルディレクトリの config / tokenizer / checkpoint を読み込む。
+pub(crate) fn load_model(dir: &Path) -> Result<LoadedModel, Error> {
+    let config_path = dir.join(CONFIG_FILE);
+    let config_text =
+        std::fs::read_to_string(&config_path).map_err(|e| io_err("read", &config_path, &e))?;
+    let config = config::config_from_text(&config_text)?;
+    let tokenizer = BpeTokenizer::load(dir.join(TOKENIZER_FILE))?;
+    if tokenizer.vocab_size() != config.vocab_size {
+        return Err(Error::invalid_argument(format!(
+            "tokenizer vocab {} does not match config vocab_size {}",
+            tokenizer.vocab_size(),
+            config.vocab_size
+        )));
+    }
+
+    let mut graph = Graph::new();
+    // 初期値は直後の load で全パラメータが置き換わるので seed は何でもよい。
+    let lm = TransformerLm::init(&mut graph, config, 0)?;
+    let fixed_len = graph.len();
+    Trainer::load(
+        &mut graph,
+        &lm,
+        &LocalStore::new(dir),
+        CHECKPOINT_FILE,
+        true,
+    )?;
+    let mut num_parameters = 0;
+    for (_, id) in lm.named_params(&graph) {
+        num_parameters += graph.value(id)?.numel();
+    }
+    Ok(LoadedModel {
+        graph,
+        lm,
+        tokenizer,
+        fixed_len,
+        num_parameters,
+    })
+}
+
 /// `args.model` のモデルを読み込み、プロンプトの続きを生成する。
 ///
 /// `temperature == 0` のときは greedy。
@@ -140,30 +191,12 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
 /// ファイルの欠落・破損、config とトークナイザの語彙サイズ不一致、
 /// 空プロンプトや `max_seq_len` 超過などは [`CliError::Runtime`]。
 pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
-    let config_path = args.model.join(CONFIG_FILE);
-    let config_text =
-        std::fs::read_to_string(&config_path).map_err(|e| io_err("read", &config_path, &e))?;
-    let config = config::config_from_text(&config_text)?;
-    let tokenizer = BpeTokenizer::load(args.model.join(TOKENIZER_FILE))?;
-    if tokenizer.vocab_size() != config.vocab_size {
-        return Err(Error::invalid_argument(format!(
-            "tokenizer vocab {} does not match config vocab_size {}",
-            tokenizer.vocab_size(),
-            config.vocab_size
-        ))
-        .into());
-    }
-
-    let mut graph = Graph::new();
-    // 初期値は直後の load で全パラメータが置き換わるので seed は何でもよい。
-    let lm = TransformerLm::init(&mut graph, config, 0)?;
-    Trainer::load(
-        &mut graph,
-        &lm,
-        &LocalStore::new(&args.model),
-        CHECKPOINT_FILE,
-        true,
-    )?;
+    let LoadedModel {
+        mut graph,
+        lm,
+        tokenizer,
+        ..
+    } = load_model(&args.model)?;
 
     let mut sampler = Sampler::new(SamplingConfig {
         temperature: args.temperature,
@@ -208,6 +241,7 @@ fn execute(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
             let g = run_generate(&a)?;
             writeln!(out, "{}", g.text).map_err(write_err)
         }
+        Command::Serve(a) => serve::run_serve(&a, out),
     }
 }
 

@@ -17,6 +17,7 @@ USAGE:
     nexyra --help | --version
     nexyra train --corpus <path> --out <dir> [OPTIONS]
     nexyra generate --model <dir> --prompt <text> [OPTIONS]
+    nexyra serve --model <dir> [OPTIONS]
 
 TRAIN OPTIONS:
     --corpus <path>     UTF-8 text corpus (required)
@@ -39,6 +40,13 @@ GENERATE OPTIONS:
     --top-k <N>         top-k filter              [default: off]
     --top-p <F>         nucleus threshold (0,1]   [default: 1.0]
     --seed <N>          sampling seed             [default: 0]
+
+SERVE OPTIONS:
+    --model <dir>       model directory written by `train` (required)
+    --addr <host:port>  listen address            [default: 127.0.0.1:8080]
+    --max-tokens <N>    max tokens per request    [default: 16]
+    --temperature <F>   default temperature       [default: 0.0]
+    --seed <N>          base sampling seed        [default: 0]
 
 EXIT CODES:
     0 success, 1 runtime error, 2 usage error
@@ -124,6 +132,34 @@ impl GenerateArgs {
     }
 }
 
+/// `serve` の引数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServeArgs {
+    /// `train` が書いたモデルディレクトリ。
+    pub model: PathBuf,
+    /// 待ち受けアドレス（`host:port`）。
+    pub addr: String,
+    /// 1 リクエストで生成するトークン数の上限（リクエスト値との小さい方を採用）。
+    pub max_tokens: usize,
+    /// 温度の既定値（サーバー側の設定。リクエストの `temperature` が優先される）。
+    pub temperature: f32,
+    /// サンプリングの基準シード（リクエストごとに連番を加える）。
+    pub seed: u64,
+}
+
+impl ServeArgs {
+    /// 必須引数を与え、残りを既定値にする。
+    pub fn new(model: impl Into<PathBuf>) -> Self {
+        Self {
+            model: model.into(),
+            addr: "127.0.0.1:8080".to_string(),
+            max_tokens: 16,
+            temperature: 0.0,
+            seed: 0,
+        }
+    }
+}
+
 /// 解析済みのコマンド。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -135,6 +171,8 @@ pub enum Command {
     Train(TrainArgs),
     /// 生成。
     Generate(GenerateArgs),
+    /// OpenAI 互換 API の配信。
+    Serve(ServeArgs),
 }
 
 /// `--key value` / `--key=value` の組を集めたもの。
@@ -263,6 +301,30 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
     Ok(a)
 }
 
+fn parse_serve(args: &[String]) -> Result<ServeArgs, CliError> {
+    const KEYS: [&str; 5] = ["model", "addr", "max-tokens", "temperature", "seed"];
+    let mut o = Opts::parse(args, &KEYS)?;
+    let d = ServeArgs::new("");
+    let model = o.required("model")?;
+    let a = ServeArgs {
+        model: model.into(),
+        addr: o.value("addr", d.addr)?,
+        max_tokens: o.positive("max-tokens", d.max_tokens)?,
+        temperature: o.value("temperature", d.temperature)?,
+        seed: o.value("seed", d.seed)?,
+    };
+    if a.addr.parse::<std::net::SocketAddr>().is_err() {
+        return Err(usage(format!(
+            "invalid --addr {:?} (expected <ip>:<port>)",
+            a.addr
+        )));
+    }
+    if !a.temperature.is_finite() || a.temperature < 0.0 {
+        return Err(usage("--temperature must be finite and >= 0"));
+    }
+    Ok(a)
+}
+
 /// `argv`（プログラム名を除く）を解析する。
 ///
 /// # Errors
@@ -276,11 +338,12 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     match cmd.as_str() {
         "--help" | "-h" | "help" => Ok(Command::Help),
         "--version" | "-V" => Ok(Command::Version),
-        "train" | "generate" if rest.iter().any(|a| a == "--help" || a == "-h") => {
+        "train" | "generate" | "serve" if rest.iter().any(|a| a == "--help" || a == "-h") => {
             Ok(Command::Help)
         }
         "train" => parse_train(rest).map(Command::Train),
         "generate" => parse_generate(rest).map(Command::Generate),
+        "serve" => parse_serve(rest).map(Command::Serve),
         other => Err(usage(format!("unknown command {other:?} (try --help)"))),
     }
 }
@@ -417,6 +480,51 @@ mod tests {
         assert!(is_usage(parse_args(&with(&["--top-k", "0"]))));
         assert!(is_usage(parse_args(&with(&["--top-p", "0"]))));
         assert!(is_usage(parse_args(&with(&["--top-p", "1.5"]))));
+        assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
+    }
+
+    #[test]
+    fn serve_defaults_and_overrides() {
+        let c = parse_args(&v(&["serve", "--model", "m"])).unwrap();
+        assert_eq!(c, Command::Serve(ServeArgs::new("m")));
+        let Command::Serve(a) = c else { panic!() };
+        assert_eq!(
+            (a.addr.as_str(), a.max_tokens, a.temperature, a.seed),
+            ("127.0.0.1:8080", 16, 0.0, 0)
+        );
+        let Command::Serve(a) = parse_args(&v(&[
+            "serve",
+            "--model=m",
+            "--addr",
+            "0.0.0.0:9000",
+            "--max-tokens=4",
+            "--temperature",
+            "0.5",
+            "--seed",
+            "7",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (a.addr.as_str(), a.max_tokens, a.temperature, a.seed),
+            ("0.0.0.0:9000", 4, 0.5, 7)
+        );
+        assert_eq!(parse_args(&v(&["serve", "-h"])).unwrap(), Command::Help);
+    }
+
+    #[test]
+    fn serve_errors() {
+        let with = |extra: &[&str]| v(&[&["serve", "--model", "m"][..], extra].concat());
+        assert!(is_usage(parse_args(&v(&["serve"]))));
+        assert!(is_usage(parse_args(&with(&["--addr", "nonsense"]))));
+        assert!(is_usage(parse_args(&with(&["--addr", "127.0.0.1"]))));
+        assert!(is_usage(parse_args(&with(&["--addr", "127.0.0.1:99999"]))));
+        assert!(is_usage(parse_args(&with(&["--max-tokens", "0"]))));
+        assert!(is_usage(parse_args(&with(&["--max-tokens", "x"]))));
+        assert!(is_usage(parse_args(&with(&["--temperature", "-1"]))));
+        assert!(is_usage(parse_args(&with(&["--temperature", "NaN"]))));
+        assert!(is_usage(parse_args(&with(&["--bogus", "1"]))));
         assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
     }
 }
