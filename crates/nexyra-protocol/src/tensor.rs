@@ -218,6 +218,136 @@ pub fn recv_tensor(mux: &mut MuxConnection, stream: u32) -> Result<(TensorMeta, 
     Ok((meta, out))
 }
 
+/// ACK を待つウィンドウ付きでテンソルを送る。`window` は 1 以上。
+///
+/// 各チャンク送信後、受信側は `TensorAck`（受信した index）を返す。送信側は
+/// 未 ACK のチャンクが `window` 個に達したら ACK を待つ。`recv_tensor_acked` と対で使う。
+pub fn send_tensor_acked(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+    window: usize,
+) -> Result<()> {
+    if window == 0 {
+        return Err(Error::invalid_argument(
+            "tensor: window must be greater than 0",
+        ));
+    }
+    if data.len() as u64 != meta.data_len {
+        return Err(Error::shape(format!(
+            "tensor: meta says {} bytes, got {}",
+            meta.data_len,
+            data.len()
+        )));
+    }
+    mux.send(stream, MessageType::TensorMeta, meta.encode()?)?;
+
+    let chunks = if data.is_empty() {
+        1
+    } else {
+        data.len().div_ceil(meta.chunk_size as usize)
+    };
+    let mut sent = 0usize;
+    let mut acked = 0usize;
+    while acked < chunks {
+        while sent < chunks && sent - acked < window {
+            let start = sent * meta.chunk_size as usize;
+            let end = (start + meta.chunk_size as usize).min(data.len());
+            let chunk = if data.is_empty() {
+                &[][..]
+            } else {
+                &data[start..end]
+            };
+            let flags = if sent + 1 == chunks {
+                FLAG_FINAL_CHUNK
+            } else {
+                0
+            };
+            mux.send_with_flags(
+                stream,
+                MessageType::TensorChunk,
+                flags,
+                chunk_payload(sent as u32, chunk),
+            )?;
+            sent += 1;
+        }
+        let frame = mux.recv(stream)?;
+        if frame.kind != MessageType::TensorAck {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected ack, got {:?}",
+                frame.kind
+            )));
+        }
+        let mut pos = 0;
+        let ack = get_u32(&frame.payload, &mut pos)? as usize;
+        if pos != frame.payload.len() {
+            return Err(Error::invalid_argument("tensor: trailing bytes in ack"));
+        }
+        if ack >= chunks || ack < acked {
+            return Err(Error::invalid_argument(format!(
+                "tensor: invalid ack {ack} (acked {acked})"
+            )));
+        }
+        acked = ack + 1;
+    }
+    Ok(())
+}
+
+/// `send_tensor_acked` の受信側。各チャンクを受けたら `TensorAck` を返す。
+pub fn recv_tensor_acked(mux: &mut MuxConnection, stream: u32) -> Result<(TensorMeta, Vec<u8>)> {
+    let frame: Frame = mux.recv(stream)?;
+    if frame.kind != MessageType::TensorMeta {
+        return Err(Error::invalid_argument(format!(
+            "tensor: expected meta, got {:?}",
+            frame.kind
+        )));
+    }
+    let meta = TensorMeta::decode(&frame.payload)?;
+    let capacity = usize::try_from(meta.data_len.min(MAX_PAYLOAD as u64)).unwrap_or(0);
+    let mut out = Vec::with_capacity(capacity);
+    let mut expected = 0u32;
+    loop {
+        let frame = mux.recv(stream)?;
+        if frame.kind != MessageType::TensorChunk {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected chunk, got {:?}",
+                frame.kind
+            )));
+        }
+        let mut pos = 0;
+        let index = get_u32(&frame.payload, &mut pos)?;
+        if index != expected {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected chunk {expected}, got {index}"
+            )));
+        }
+        let chunk = &frame.payload[pos..];
+        if chunk.len() > meta.chunk_size as usize {
+            return Err(Error::invalid_argument("tensor: chunk is too large"));
+        }
+        if out.len() as u64 + chunk.len() as u64 > meta.data_len {
+            return Err(Error::invalid_argument("tensor: data exceeds meta length"));
+        }
+        out.extend_from_slice(chunk);
+        let mut ack = Vec::new();
+        put_u32(&mut ack, index);
+        mux.send(stream, MessageType::TensorAck, ack)?;
+        expected = expected.saturating_add(1);
+        if frame.flags & FLAG_FINAL_CHUNK != 0 {
+            break;
+        }
+    }
+    if out.len() as u64 != meta.data_len {
+        return Err(Error::invalid_argument(format!(
+            "tensor: expected {} bytes, got {}",
+            meta.data_len,
+            out.len()
+        )));
+    }
+    Ok((meta, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +444,29 @@ mod tests {
         )
         .unwrap();
         assert!(recv_tensor(&mut b, 1).is_err());
+    }
+
+    #[test]
+    fn acked_transfer_respects_window_and_completes() {
+        let (mut a, mut b) = pair();
+        let data: Vec<u8> = (0..2500).map(|i| (i * 7 % 253) as u8).collect();
+        let m = meta(data.len() as u64, 1000);
+        let handle = thread::spawn(move || {
+            send_tensor_acked(&mut a, 2, &m, &data, 2).unwrap();
+        });
+        let (got_meta, got) = recv_tensor_acked(&mut b, 2).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got_meta.num_chunks(), 3);
+        assert_eq!(
+            got,
+            (0..2500).map(|i| (i * 7 % 253) as u8).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn acked_transfer_rejects_zero_window() {
+        let (mut a, _b) = pair();
+        let m = meta(1, 1);
+        assert!(send_tensor_acked(&mut a, 1, &m, &[1], 0).is_err());
     }
 }
