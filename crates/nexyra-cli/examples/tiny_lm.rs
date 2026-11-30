@@ -12,7 +12,7 @@ use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
 use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
-use nexyra_train::{TokenDataset, TrainConfig, Trainer};
+use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let corpus = "nexyra learns to predict the next token. ".repeat(200);
@@ -48,6 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         learning_rate: 0.02,
         seed: 42,
         checkpoint_every: None,
+        schedule: LrSchedule::Constant,
+        max_grad_norm: None,
     };
     let mut trainer = Trainer::new(train_config)?;
     let report = trainer.run(&mut graph, &backend, &lm, &dataset, fixed_len)?;

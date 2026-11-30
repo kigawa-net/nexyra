@@ -57,6 +57,7 @@
 - 逆伝播（トポロジカル順・勾配の加算）、`zero_grad`、`truncate`
 - `ExecutionPlan`（nexyra-graph）
 - SGD（momentum 対応）と AdamW（bias correction・weight decay）
+- 勾配クリップ（global norm / value）と学習率スケジュール（constant / warmup / cosine）
 - 中心差分による勾配チェック、XOR を学習する統合テスト
 
 **成果物**
@@ -125,6 +126,8 @@
   Trainer のバッチ学習（損失は全トークン平均）
 - バッファ・descriptor set・command buffer・fence のプール（1000 回の add で
   バッファ確保は 3 本のみ。Arc は submit/fence のレイテンシが支配的で速度は横ばい）
+- `add_batch`（最大 256 件ずつ 1 submit にまとめる）と device-local + staging。
+  Arc A750 で 1024 要素の add 1000 回が 154 µs/回 → 24 µs/回（6.3 倍）
 
 未着手:
 

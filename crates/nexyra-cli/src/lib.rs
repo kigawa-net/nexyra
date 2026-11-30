@@ -34,7 +34,7 @@ use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
 use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
-use nexyra_train::{TokenDataset, TrainConfig, Trainer};
+use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer};
 
 pub use args::{parse_args, Command, GenerateArgs, ServeArgs, TrainArgs, USAGE};
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
@@ -115,6 +115,8 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
         learning_rate: args.lr,
         seed: args.seed,
         checkpoint_every: None,
+        schedule: LrSchedule::Constant,
+        max_grad_norm: None,
     })?;
     let report = trainer.run(&mut graph, &CpuBackend::new(), &lm, &dataset, fixed_len)?;
 

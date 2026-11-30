@@ -12,6 +12,7 @@
 | `add` | `nexyra-backend-vulkan` | Vulkan Compute で a+b を実行（デバイス一覧付き） | 4 |
 | `matmul_bench` | `nexyra-backend-vulkan` | Vulkan matmul の時間と GFLOP/s | 4 |
 | `add_bench` | `nexyra-backend-vulkan` | Vulkan add の呼び出しあたり時間とプール統計 | 4 |
+| `add_batch_bench` | `nexyra-backend-vulkan` | 単発 vs 一括 submit の比較 | 4 |
 | `serve_echo` | `nexyra-api` | OpenAI 互換サーバー（固定応答） | 8 |
 | `distributed_train` | `nexyra-train` | 2 ノードでの分散学習（予定） | 5 |
 

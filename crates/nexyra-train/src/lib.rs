@@ -18,6 +18,7 @@ mod trainer;
 
 pub use dataset::{Batch, Sample, TokenDataset};
 pub use nexyra_core::{Error, Result};
+pub use nexyra_optimizer::LrSchedule;
 pub use trainer::{TrainConfig, TrainReport, Trainer};
 
 /// クレート名。
