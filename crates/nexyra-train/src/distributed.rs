@@ -85,6 +85,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use crate::{LrSchedule, TokenDataset, TrainConfig, Trainer};
+    use nexyra_lm::{LmConfig, TransformerLm};
+
     struct NoopLink;
 
     impl RingLink for NoopLink {
@@ -161,5 +164,66 @@ mod tests {
         let x = graph.leaf(tensor(&[1], vec![1.0]), true);
         assert!(all_reduce_gradients(&mut graph, &[x], &mut NoopLink, 0, 0).is_err());
         assert!(all_reduce_gradients(&mut graph, &[x], &mut NoopLink, 1, 1).is_err());
+    }
+
+    #[test]
+    fn two_ranks_train_identical_models_over_tcp() {
+        let (out0, in1) = pair();
+        let (out1, in0) = pair();
+
+        let run = |rank: usize, out: Connection, inc: Connection| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let mut graph = Graph::new();
+                let cfg = LmConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    num_layers: 1,
+                    num_heads: 2,
+                    max_seq_len: 16,
+                    rms_eps: 1e-5,
+                    tie_embeddings: false,
+                };
+                let lm = TransformerLm::init(&mut graph, cfg, 7).unwrap();
+                let fixed = graph.len();
+                let tokens: Vec<u32> = (0..64).map(|i| ((i * 7 + rank) % 30) as u32).collect();
+                let dataset = TokenDataset::from_tokens(tokens);
+                let config = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 2,
+                    learning_rate: 0.01,
+                    seed: 1,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer = Trainer::new(config).unwrap();
+                let mut link = FrameLink::new(out, inc);
+                let report = trainer
+                    .run_distributed(&mut graph, &be, &lm, &dataset, fixed, &mut link, rank, 2)
+                    .unwrap();
+                let params: Vec<Vec<f32>> = lm
+                    .params()
+                    .iter()
+                    .map(|&p| graph.value(p).unwrap().to_vec())
+                    .collect();
+                (report, params)
+            })
+        };
+        let h0 = run(0, out0, in0);
+        let h1 = run(1, out1, in1);
+        let (r0, p0) = h0.join().unwrap();
+        let (r1, p1) = h1.join().unwrap();
+        assert_eq!(r0.steps, 2);
+        assert_eq!(r1.steps, 2);
+        assert!(r0.final_loss.is_finite());
+        assert_eq!(p0.len(), p1.len());
+        for (a, b) in p0.iter().zip(&p1) {
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+            }
+        }
     }
 }

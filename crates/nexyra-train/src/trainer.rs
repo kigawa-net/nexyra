@@ -2,6 +2,7 @@
 
 use nexyra_autograd::Graph;
 use nexyra_checkpoint::Checkpoint;
+use nexyra_collective::RingLink;
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_lm::TransformerLm;
@@ -9,6 +10,7 @@ use nexyra_optimizer::{clip_grad_norm, AdamW, LrSchedule, Optimizer};
 use nexyra_storage::Store;
 
 use crate::dataset::TokenDataset;
+use crate::distributed::all_reduce_gradients;
 
 /// 学習設定。
 #[derive(Debug, Clone)]
@@ -282,6 +284,88 @@ impl Trainer {
             None,
             &mut |_, _, _| Ok(()),
         )
+    }
+
+    /// データ並列で `config.steps` ステップ学習する。
+    ///
+    /// 各ランクは自分の `dataset` で forward/backward し、勾配を
+    /// [`all_reduce_gradients`](crate::all_reduce_gradients) で全ランク平均してから
+    /// optimizer を進める。`link` は前後のランクと接続された [`RingLink`]。
+    /// 全ランクで同じ LM 構成・同じパラメータ順・同じ `config` を渡すこと
+    /// （`dataset` だけがデータシャードとして異なってよい）。検証とチェックポイントは
+    /// 扱わない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_distributed(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+        link: &mut impl RingLink,
+        rank: usize,
+        world: usize,
+    ) -> Result<TrainReport> {
+        if world == 0 {
+            return Err(Error::invalid_argument("Trainer: world must be > 0"));
+        }
+        if rank >= world {
+            return Err(Error::invalid_argument(format!(
+                "Trainer: rank {rank} is outside world {world}"
+            )));
+        }
+        let c = self.config.clone();
+        let params = lm.params();
+        let mut losses = Vec::with_capacity(c.steps);
+        let mut learning_rates = Vec::with_capacity(c.steps);
+        let mut epoch = 0u64;
+        let mut batches = c_batches(&c, dataset, epoch)?;
+        let mut idx = 0;
+        for step in 1..=c.steps {
+            if idx >= batches.len() {
+                epoch += 1;
+                batches = c_batches(&c, dataset, epoch)?;
+                idx = 0;
+            }
+            let batch = &batches[idx];
+            idx += 1;
+
+            graph.truncate(fixed_len);
+            let seq = batch[0].0.len();
+            let mut tokens = Vec::with_capacity(batch.len() * seq);
+            let mut targets = Vec::with_capacity(batch.len() * seq);
+            for (input, target) in batch {
+                tokens.extend_from_slice(input);
+                targets.extend_from_slice(target);
+            }
+            let logits = lm.forward_batch(graph, be, &tokens, batch.len(), seq)?;
+            let mean = graph.cross_entropy(be, logits, &targets)?;
+            let value = graph.value(mean)?.to_vec()[0];
+            if !value.is_finite() {
+                return Err(Error::invalid_argument(format!(
+                    "loss became non-finite at step {step}"
+                )));
+            }
+            losses.push(value);
+            graph.backward(be, mean)?;
+            all_reduce_gradients(graph, &params, link, rank, world)?;
+            if let Some(max_norm) = c.max_grad_norm {
+                clip_grad_norm(graph, &params, max_norm)?;
+            }
+            let lr = c.schedule.learning_rate(c.learning_rate, step - 1, c.steps);
+            self.optimizer.set_lr(lr)?;
+            learning_rates.push(lr);
+            self.optimizer.step(graph, &params)?;
+        }
+        graph.truncate(fixed_len);
+        Ok(TrainReport {
+            steps: c.steps,
+            initial_loss: losses[0],
+            final_loss: losses[losses.len() - 1],
+            losses,
+            learning_rates,
+            val_losses: Vec::new(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
