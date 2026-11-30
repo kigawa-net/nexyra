@@ -9,11 +9,11 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 複数のコンピューターがニューラルネットワークの一部を担当し、協調して 1 つの大規模言語モデルとして
 振る舞うことを目指します。名称は Nexus（接続・結合）と Neural（神経回路）に由来します。
 
-> **現在の状態: Phase 3（Language Model）完了**
-> Tokenizer → Transformer LM → 学習 → チェックポイント → 自己回帰生成（KV cache 対応）まで
-> 一通り動き、`nexyra train` / `nexyra generate` の CLI サブコマンドで実行できます
-> （テスト 182 件）。CPU は AVX2/FMA カーネルで高速化しています。
-> 次は Phase 4（GPU Compute）です。batch 次元の導入は残課題です。
+> **現在の状態: Phase 4（GPU Compute）進行中**
+> Phase 0–3 は完了し、Tokenizer → LM → 学習 → CLI → 生成（KV cache）が動きます。
+> Vulkan Compute はデバイス初期化・バッファ・パイプライン・FP32 add まで実装し、
+> Intel Arc A750 と lavapipe の両方で CPU と一致することを確認しました。
+> matmul・カーネル融合・ベンチマークは未着手です（テスト 202 件）。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
@@ -179,6 +179,7 @@ GitHub Actions は kigawa-net org のリポジトリで無効化されている�
 `.github/workflows/ci.yml` は有効化された場合に備えて残しています。
 
 GPU バックエンドは対象ドライバと SDK がある環境でのみ有効化する予定です（Phase 4）。
+Vulkan のテストはデバイスが無い環境では自動的にスキップされます。
 
 ## 依存ポリシー
 
@@ -197,7 +198,7 @@ GPU バックエンドは対象ドライバと SDK がある環境でのみ有�
 | 1 | Core / Tensor（CPU 演算・メモリ・dtype） | 完了 |
 | 2 | Autograd（逆伝播・Optimizer・数値検証） | 完了 |
 | 3 | Language Model（Tokenizer・Transformer・小規模学習） | 完了 |
-| 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 未着手 |
+| 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 進行中 |
 | 5 | Distributed Runtime（プロトコル・P2P・分散学習） | 未着手 |
 | 6 | Dynamic Neural Graph（Router・動的経路） | 未着手 |
 | 7 | WAN Optimization（圧縮・地理分散・障害復旧） | 未着手 |

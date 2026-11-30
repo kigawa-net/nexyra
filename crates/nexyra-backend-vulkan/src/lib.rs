@@ -4,7 +4,7 @@
 //!
 //! 外部 crate を使わず、`libvulkan.so.1` を `dlopen` して Vulkan を直接呼ぶ。
 //! 現時点で実装している演算は FP32 の要素加算 [`VulkanBackend::add`] のみで、
-//! シェーダは [`spirv`] モジュールが SPIR-V バイナリとして組み立てる。
+//! シェーダは [`nexyra_kernel::kernels`] が SPIR-V バイナリとして組み立てる。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 //!
 //! unsafe は Vulkan への FFI 呼び出しに限定している。各ブロックの `SAFETY`
@@ -13,7 +13,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod ffi;
-pub mod spirv;
 
 use core::ffi::c_void;
 use core::ptr;
@@ -375,7 +374,7 @@ impl VulkanBackend {
         check(r, "vkCreatePipelineLayout")?;
 
         // シェーダモジュールとコンピュートパイプライン。
-        let code = spirv::build_add_f32();
+        let code = nexyra_kernel::kernels::elementwise_add();
         let module_info = ffi::ShaderModuleCreateInfo {
             s_type: ffi::ST_SHADER_MODULE_CREATE_INFO,
             p_next: ptr::null(),
@@ -446,7 +445,7 @@ impl VulkanBackend {
         }
         let count = u32::try_from(n).map_err(|_| Error::Overflow)?;
         let bytes = n.checked_mul(4).ok_or(Error::Overflow)?;
-        let groups = count.div_ceil(spirv::LOCAL_SIZE_X);
+        let groups = count.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X);
         if groups > MAX_GROUPS {
             return Err(Error::Unsupported(
                 "add: too many elements for one dispatch",

@@ -108,7 +108,21 @@
 - 生成結果がトークナイザの往復変換と一致する
 - `nexyra-cli` から学習と生成を実行できる
 
-## Phase 4 — GPU Compute
+## Phase 4 — GPU Compute（進行中）
+
+実装済み:
+
+- SPIR-V ビルダー（nexyra-kernel）: add / mul / relu / scale のモジュールを Rust だけから生成
+- Vulkan ローダ（libvulkan.so.1 を dlopen）・インスタンス/デバイス/キューの初期化
+- HOST_VISIBLE バッファ、descriptor set、compute pipeline、command buffer、fence
+- FP32 add カーネル（`VulkanBackend::add`）。Intel Arc A750 と lavapipe で CPU と完全一致
+
+未着手:
+
+- matmul・その他の演算カーネル
+- バッファの再利用・メモリプール
+- Kernel Fusion
+- CPU/GPU のベンチマーク比較
 
 **成果物**
 
