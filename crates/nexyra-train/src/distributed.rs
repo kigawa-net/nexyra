@@ -89,7 +89,6 @@ mod tests {
     use nexyra_lm::{LmConfig, TransformerLm};
     use nexyra_storage::{LocalStore, Store};
     use std::path::PathBuf;
-    use std::sync::{Arc, Barrier};
 
     struct NoopLink;
 
@@ -451,13 +450,8 @@ mod tests {
         let (out1, in0) = pair();
         let base = std::env::temp_dir().join(format!("nexyra-dist-resume-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        let barrier = Arc::new(Barrier::new(2));
 
-        let run = |rank: usize,
-                   out: Connection,
-                   inc: Connection,
-                   dir: PathBuf,
-                   gate: Arc<Barrier>| {
+        let run = |rank: usize, out: Connection, inc: Connection, dir: PathBuf| {
             thread::spawn(move || {
                 let be = CpuBackend::new();
                 let cfg = LmConfig {
@@ -503,8 +497,7 @@ mod tests {
                     )
                     .unwrap();
 
-                // rank 0 の保存が終わるのを待ってから、全ランクが読み込む。
-                gate.wait();
+                // run_distributed_with_checkpoint が保存完了を全ランクで同期済み。
                 let mut graph2 = Graph::new();
                 let lm2 = TransformerLm::init(&mut graph2, cfg, 7).unwrap();
                 let fixed2 = graph2.len();
@@ -532,8 +525,8 @@ mod tests {
                 (report, params)
             })
         };
-        let h0 = run(0, out0, in0, base.join("shared"), Arc::clone(&barrier));
-        let h1 = run(1, out1, in1, base.join("shared"), Arc::clone(&barrier));
+        let h0 = run(0, out0, in0, base.join("shared"));
+        let h1 = run(1, out1, in1, base.join("shared"));
         let (r0, p0) = h0.join().unwrap();
         let (r1, p1) = h1.join().unwrap();
         assert_eq!(r0.steps, 1);

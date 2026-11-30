@@ -351,7 +351,8 @@ impl Trainer {
     /// （と最終ステップ後）に `target` へ保存する。
     ///
     /// 全ランクのパラメータは勾配平均により一致しているため、rank 0 の保存で足りる。
-    /// 保存先は rank 0 から見える共有ストレージを想定する。
+    /// 保存後は小さな AllReduce を行い、rank 0 の保存完了（または失敗）を全ランクで
+    /// 同期する。保存先は rank 0 から見える共有ストレージを想定する。
     #[allow(clippy::too_many_arguments)]
     pub fn run_distributed_with_checkpoint(
         &mut self,
@@ -443,10 +444,24 @@ impl Trainer {
             self.optimizer.step(graph, &params)?;
 
             if let Some((store, key)) = ckpt {
-                let due = c.checkpoint_every.is_some_and(|n| step % n == 0);
-                if rank == 0 && (due || step == c.steps) {
-                    graph.truncate(fixed_len);
-                    self.save(graph, lm, store, key)?;
+                let due = c.checkpoint_every.is_some_and(|n| step % n == 0) || step == c.steps;
+                if due {
+                    let mut save_result: Result<()> = Ok(());
+                    if rank == 0 {
+                        graph.truncate(fixed_len);
+                        save_result = self.save(graph, lm, store, key);
+                    }
+                    // rank 0 の保存完了を全ランクで同期する（失敗も共有する）。
+                    // 長さ 1 の allreduce は world>1 で分割できないため、world 要素にする。
+                    let mut saved = vec![0.0f32; world];
+                    if rank == 0 && save_result.is_ok() {
+                        saved[rank] = 1.0;
+                    }
+                    all_reduce_sum(link, rank, world, &mut saved)?;
+                    save_result?;
+                    if saved[0] < 1.0 {
+                        return Err(Error::io("distributed checkpoint was not saved by rank 0"));
+                    }
                 }
             }
         }
