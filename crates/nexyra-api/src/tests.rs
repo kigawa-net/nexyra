@@ -401,3 +401,134 @@ fn shutdown_method_works() {
 fn bind_error_is_reported() {
     assert!(Server::bind("not an address", Fixed("a".into())).is_err());
 }
+
+struct Streamer;
+
+impl Completer for Streamer {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        Ok(CompletionResponse {
+            text: "ab".into(),
+            model: "x".into(),
+        })
+    }
+
+    fn complete_stream(
+        &self,
+        _req: &CompletionRequest,
+        sink: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        sink("a")?;
+        sink("b")?;
+        Ok(())
+    }
+}
+
+struct StreamFail;
+
+impl Completer for StreamFail {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        Err(Error::invalid_argument("nope"))
+    }
+}
+
+struct StreamMidFail;
+
+impl Completer for StreamMidFail {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        Ok(CompletionResponse {
+            text: "a".into(),
+            model: "x".into(),
+        })
+    }
+
+    fn complete_stream(
+        &self,
+        _req: &CompletionRequest,
+        sink: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        sink("a")?;
+        Err(Error::invalid_argument("mid"))
+    }
+}
+
+/// chunked のボディを復号する（テスト用）。
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let (line, rest) = s.split_once("\r\n").expect("chunk size line");
+        let n = usize::from_str_radix(line.trim(), 16).expect("hex chunk size");
+        if n == 0 {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        s = &rest[n + 2..];
+    }
+    out
+}
+
+#[test]
+fn stream_sends_sse_events() {
+    let s = start(Streamer);
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"x","stream":true}"#,
+    );
+    assert_eq!(r.status, 200);
+    assert!(r.head.contains("Content-Type: text/event-stream"));
+    assert!(r.head.contains("Transfer-Encoding: chunked"));
+    let body = dechunk(&r.body);
+    assert_eq!(body.matches("data: {").count(), 3, "{body}");
+    assert!(body.contains("\"text\":\"a\""), "{body}");
+    assert!(body.contains("\"text\":\"b\""), "{body}");
+    assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+}
+
+#[test]
+fn stream_uses_default_complete_stream_once() {
+    let s = start(Fixed("hello".into()));
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"x","stream":true}"#,
+    );
+    assert_eq!(r.status, 200);
+    let body = dechunk(&r.body);
+    assert_eq!(body.matches("\"text\":\"hello\"").count(), 1, "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+}
+
+#[test]
+fn stream_error_before_first_chunk_is_500_json() {
+    let s = start(StreamFail);
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"x","stream":true}"#,
+    );
+    assert_eq!(r.status, 500);
+    is_error_json(&r);
+}
+
+#[test]
+fn stream_error_after_start_is_error_event() {
+    let s = start(StreamMidFail);
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"x","stream":true}"#,
+    );
+    assert_eq!(r.status, 200);
+    let body = dechunk(&r.body);
+    assert!(body.contains("\"error\""), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+}
+
+#[test]
+fn stream_field_must_be_boolean() {
+    let s = start(Fixed("a".into()));
+    let r = post(s.addr(), "/v1/completions", r#"{"prompt":"x","stream":1}"#);
+    assert_eq!(r.status, 400);
+    is_error_json(&r);
+}

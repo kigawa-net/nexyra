@@ -196,3 +196,27 @@ pub fn write_response(
     let _ = stream.write_all(out.as_bytes());
     let _ = stream.flush();
 }
+
+/// `200 OK` の chunked ストリーミングレスポンスを開始する。
+pub fn start_chunked(stream: &mut TcpStream, content_type: &str) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}
+
+/// chunked の 1 チャンクを書く。
+pub fn write_chunk(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
+    stream.write_all(format!("{:x}\r\n", data.len()).as_bytes())?;
+    stream.write_all(data.as_bytes())?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+/// chunked の終端（0 長チャンク）を書く。
+pub fn end_chunks(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b"0\r\n\r\n")?;
+    stream.flush()
+}

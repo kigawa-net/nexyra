@@ -168,3 +168,39 @@ fn start_server_errors() {
     assert!(start_server(&model, "127.0.0.1:0", &zero).is_err());
     assert!(start_server(&model, "not-an-addr", &defaults).is_err());
 }
+
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let (line, rest) = s.split_once("\r\n").expect("chunk size line");
+        let n = usize::from_str_radix(line.trim(), 16).expect("hex chunk size");
+        if n == 0 {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        s = &rest[n + 2..];
+    }
+    out
+}
+
+#[test]
+fn serve_streams_sse() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 4,
+        temperature: 0.0,
+        seed: 1,
+    };
+    let server = start_server(&model, "127.0.0.1:0", &defaults).unwrap();
+    let (status, body) = post(
+        server.addr(),
+        r#"{"prompt":"nexyra","max_tokens":3,"stream":true}"#,
+    );
+    assert_eq!(status, 200);
+    let text = dechunk(&body);
+    assert!(text.contains("data: {"), "{text}");
+    assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    server.shutdown();
+}

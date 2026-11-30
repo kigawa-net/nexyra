@@ -138,6 +138,105 @@ impl Completer for ModelCompleter {
         let text = st.tokenizer.decode(&tokens[prompt.len()..])?;
         Ok(CompletionResponse { text, model })
     }
+
+    fn complete_stream(
+        &self,
+        req: &CompletionRequest,
+        sink: &mut dyn FnMut(&str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let max_new = req.max_tokens.min(self.defaults.max_tokens);
+        let temperature = if req.temperature > 0.0 {
+            req.temperature
+        } else {
+            self.defaults.temperature
+        };
+        let seed = self
+            .defaults
+            .seed
+            .wrapping_add(self.counter.fetch_add(1, Ordering::Relaxed));
+        if max_new == 0 {
+            return Ok(());
+        }
+        let mut sampler = Sampler::new(SamplingConfig {
+            temperature,
+            top_k: None,
+            top_p: 1.0,
+            seed,
+        })?;
+
+        let mut guard = self.lock();
+        let State {
+            graph,
+            lm,
+            tokenizer,
+            fixed_len,
+        } = &mut *guard;
+        let mut prompt = tokenizer.encode(&req.prompt)?;
+        let max_seq = lm.config().max_seq_len;
+        if prompt.len() > max_seq {
+            prompt.drain(..prompt.len() - max_seq);
+        }
+        graph.truncate(*fixed_len);
+        let mut generator = CachedGenerator::new(graph, lm);
+        let mut pending: Vec<u8> = Vec::new();
+        let result = generator.generate_stream(
+            graph,
+            &CpuBackend::new(),
+            lm,
+            &prompt,
+            &mut sampler,
+            &GenerateConfig::new(max_new),
+            |token| {
+                if let Some(bytes) = tokenizer.token_bytes(token) {
+                    pending.extend_from_slice(bytes);
+                }
+                flush_utf8(&mut pending, &mut *sink)
+            },
+        );
+        graph.truncate(*fixed_len);
+        result?;
+        if !pending.is_empty() {
+            sink(&String::from_utf8_lossy(&pending))?;
+        }
+        Ok(())
+    }
+}
+
+/// `pending` のうち有効な UTF-8 の接頭辞を `sink` へ流し、未完の末尾は残す。
+///
+/// 不完全な末尾（文字の途中）は次のトークンに持ち越す。不正なバイト列は
+/// U+FFFD に置き換えて進める（デコードが止まらないようにする）。
+fn flush_utf8(
+    pending: &mut Vec<u8>,
+    sink: &mut dyn FnMut(&str) -> Result<(), Error>,
+) -> Result<(), Error> {
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                if !s.is_empty() {
+                    sink(s)?;
+                }
+                pending.clear();
+                return Ok(());
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                let invalid = e.error_len();
+                if valid > 0 {
+                    let s = std::str::from_utf8(&pending[..valid]).expect("valid prefix");
+                    sink(s)?;
+                    pending.drain(..valid);
+                    continue;
+                }
+                if invalid.is_some() {
+                    sink("\u{FFFD}")?;
+                    pending.remove(0);
+                    continue;
+                }
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// 起動したモデルの概要。

@@ -166,6 +166,25 @@ impl CachedGenerator {
         sampler: &mut Sampler,
         config: &GenerateConfig,
     ) -> Result<Vec<u32>> {
+        self.generate_stream(graph, be, lm, prompt, sampler, config, |_| Ok(()))
+    }
+
+    /// [`CachedGenerator::generate`] と同じ生成を行い、生成した各トークン（eos を含む）を
+    /// 列へ追加した直後に `on_token` へ渡す。戻り値は `generate` と同じ全トークン列。
+    ///
+    /// `on_token` が `Err` を返すとそこで生成を打ち切り、そのエラーを返す
+    /// （この場合 `graph` は巻き戻されないので、呼び出し側で `truncate(fixed_len)` すること）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        prompt: &[u32],
+        sampler: &mut Sampler,
+        config: &GenerateConfig,
+        mut on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Vec<u32>> {
         config.validate()?;
         let cfg = lm.config();
         if prompt.is_empty() || prompt.len() > cfg.max_seq_len {
@@ -202,6 +221,7 @@ impl CachedGenerator {
             })?;
             let next = sampler.sample(last)?;
             tokens.push(next);
+            on_token(next)?;
             if config.stop_on_eos && config.eos_token == Some(next) {
                 break;
             }
@@ -400,5 +420,59 @@ mod tests {
         assert!(cg
             .generate(&mut g, &be, &lm, &[], &mut greedy_s(), &c)
             .is_err());
+    }
+
+    #[test]
+    fn stream_callback_matches_generate() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut cg = CachedGenerator::new(&g, &lm);
+        let c = GenerateConfig::new(5);
+        let plain = cg
+            .generate(&mut g, &be, &lm, &[1, 2, 3], &mut greedy_s(), &c)
+            .unwrap();
+        let mut seen = Vec::new();
+        let out = cg
+            .generate_stream(&mut g, &be, &lm, &[1, 2, 3], &mut greedy_s(), &c, |t| {
+                seen.push(t);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen, plain[3..].to_vec());
+        // eos は含めて 1 回通知され、そこで止まる。
+        let e = GenerateConfig {
+            eos_token: Some(plain[4]),
+            ..GenerateConfig::new(5)
+        };
+        let mut seen = Vec::new();
+        cg.generate_stream(&mut g, &be, &lm, &[1, 2, 3], &mut greedy_s(), &e, |t| {
+            seen.push(t);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.last(), Some(&plain[4]));
+        assert!(seen.len() <= 2);
+    }
+
+    #[test]
+    fn stream_callback_error_aborts() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut cg = CachedGenerator::new(&g, &lm);
+        let mut n = 0;
+        let r = cg.generate_stream(
+            &mut g,
+            &be,
+            &lm,
+            &[1, 2, 3],
+            &mut greedy_s(),
+            &GenerateConfig::new(5),
+            |_| {
+                n += 1;
+                Err(Error::invalid_argument("stop"))
+            },
+        );
+        assert!(r.is_err());
+        assert_eq!(n, 1);
     }
 }

@@ -44,6 +44,8 @@ pub struct CompletionRequest {
     pub max_tokens: usize,
     /// サンプリング温度（0.0 は貪欲）。
     pub temperature: f32,
+    /// SSE でストリーミングするか。
+    pub stream: bool,
 }
 
 /// テキスト補完レスポンス。
@@ -59,6 +61,22 @@ pub struct CompletionResponse {
 pub trait Completer: Send + Sync {
     /// プロンプトを補完する。エラーは HTTP 500 として返される。
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse>;
+
+    /// プロンプトを補完し、生成されたテキストを断片ごとに `sink` へ渡す。
+    ///
+    /// 既定実装は [`Completer::complete`] を呼び、結果を 1 回だけ `sink` に渡す。
+    /// トークン単位で配信したい実装はこれを上書きする。
+    fn complete_stream(
+        &self,
+        req: &CompletionRequest,
+        sink: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let resp = self.complete(req)?;
+        if !resp.text.is_empty() {
+            sink(&resp.text)?;
+        }
+        Ok(())
+    }
 }
 
 /// HTTP サーバー。[`Server::bind`] で起動する。
@@ -198,7 +216,18 @@ fn handle_connection(
             return;
         }
     };
-    let (status, headers, body) = route(&req, completer);
+    let (status, headers, body) = if req.path == "/v1/completions" && req.method == "POST" {
+        match parse_completion_request(&req) {
+            Err(m) => (400, Vec::new(), error_body(&m, "invalid_request_error")),
+            Ok(creq) if creq.stream => {
+                stream_completions(stream, completer, &creq);
+                return;
+            }
+            Ok(creq) => completions_reply(completer, &creq),
+        }
+    } else {
+        route(&req, completer)
+    };
     http::write_response(stream, status, &headers, &body);
 }
 
@@ -273,10 +302,16 @@ fn parse_completion_request(req: &http::Request) -> std::result::Result<Completi
         }
         Some(_) => return Err("'temperature' must be a number".into()),
     };
+    let stream = match json.get("stream") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err("'stream' must be a boolean".into()),
+    };
     Ok(CompletionRequest {
         prompt,
         max_tokens,
         temperature,
+        stream,
     })
 }
 
@@ -290,11 +325,14 @@ fn next_id() -> String {
 }
 
 fn completions(req: &http::Request, completer: &dyn Completer) -> Reply {
-    let creq = match parse_completion_request(req) {
-        Ok(r) => r,
-        Err(m) => return bad(400, &m),
-    };
-    let resp = match catch_unwind(AssertUnwindSafe(|| completer.complete(&creq))) {
+    match parse_completion_request(req) {
+        Ok(creq) => completions_reply(completer, &creq),
+        Err(m) => bad(400, &m),
+    }
+}
+
+fn completions_reply(completer: &dyn Completer, creq: &CompletionRequest) -> Reply {
+    let resp = match catch_unwind(AssertUnwindSafe(|| completer.complete(creq))) {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return bad(500, &format!("completion failed: {e}")),
         Err(_) => return bad(500, "completion failed: internal error"),
@@ -309,6 +347,77 @@ fn completions(req: &http::Request, completer: &dyn Completer) -> Reply {
         escape(&resp.text)
     );
     (200, Vec::new(), body)
+}
+
+/// SSE の 1 イベント（`data: {...}\n\n`）。
+fn sse_event(id: &str, created: u64, text: &str, finish_reason: Option<&str>) -> String {
+    let finish = match finish_reason {
+        Some(f) => escape(f),
+        None => "null".to_string(),
+    };
+    format!(
+        "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":{finish}}}]}}\n\n",
+        escape(id),
+        escape(MODEL_ID),
+        escape(text)
+    )
+}
+
+/// `stream: true` のときの chunked SSE 応答。
+///
+/// 最初の断片を送る前にエラーになった場合は通常の JSON 500 を返す。
+/// 送信開始後のエラーは `data: {"error":...}` を送って終了する（HTTP ステータスは 200 のまま）。
+fn stream_completions(
+    stream: &mut std::net::TcpStream,
+    completer: &dyn Completer,
+    creq: &CompletionRequest,
+) {
+    let id = next_id();
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let started = std::cell::Cell::new(false);
+
+    let outcome = {
+        let mut sink = |delta: &str| -> Result<()> {
+            if !started.get() {
+                http::start_chunked(stream, "text/event-stream")
+                    .map_err(|e| Error::io(format!("sse start: {e}")))?;
+                started.set(true);
+            }
+            http::write_chunk(stream, &sse_event(&id, created, delta, None))
+                .map_err(|e| Error::io(format!("sse write: {e}")))
+        };
+        catch_unwind(AssertUnwindSafe(|| {
+            completer.complete_stream(creq, &mut sink)
+        }))
+    };
+
+    match outcome {
+        Ok(Ok(())) => {
+            if !started.get() {
+                let _ = http::start_chunked(stream, "text/event-stream");
+            }
+            let _ = http::write_chunk(stream, &sse_event(&id, created, "", Some("stop")));
+            let _ = http::write_chunk(stream, "data: [DONE]\n\n");
+            let _ = http::end_chunks(stream);
+        }
+        Ok(Err(e)) => stream_error(stream, started.get(), &format!("completion failed: {e}")),
+        Err(_) => stream_error(stream, started.get(), "completion failed: internal error"),
+    }
+}
+
+fn stream_error(stream: &mut std::net::TcpStream, started: bool, message: &str) {
+    if !started {
+        http::write_response(stream, 500, &[], &error_body(message, "server_error"));
+        return;
+    }
+    let _ = http::write_chunk(
+        stream,
+        &format!("data: {}\n\n", error_body(message, "server_error")),
+    );
+    let _ = http::write_chunk(stream, "data: [DONE]\n\n");
+    let _ = http::end_chunks(stream);
 }
 
 #[cfg(test)]

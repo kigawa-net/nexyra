@@ -267,6 +267,14 @@ impl BpeTokenizer {
             .map(String::as_str)
     }
 
+    /// `id` が byte / merge トークンなら、そのバイト列を返す。
+    ///
+    /// special token と語彙外の ID は `None`（[`BpeTokenizer::decode`] が special を
+    /// 読み飛ばすのと整合する）。ストリーミングで UTF-8 の文字境界を扱うために使う。
+    pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
+        self.tokens.get(id as usize).map(Vec::as_slice)
+    }
+
     /// テキストを ID 列へ変換する。
     ///
     /// 事前分割 → チャンクごとにバイト列へ → 併合規則を学習順（頻度順）に適用する。
@@ -453,6 +461,25 @@ mod tests {
 
     fn trained() -> BpeTokenizer {
         BpeTokenizer::train(CORPUS, 300).unwrap()
+    }
+
+    #[test]
+    fn token_bytes_for_bytes_merges_and_specials() {
+        let mut t = trained();
+        assert_eq!(t.token_bytes(0x41), Some(&b"A"[..]));
+        assert_eq!(t.token_bytes(0xE3), Some(&[0xE3u8][..]));
+        let merged = t.token_bytes(256).unwrap();
+        assert!(merged.len() >= 2);
+        let sp = t.add_special_token("<eos>").unwrap();
+        assert_eq!(t.token_bytes(sp), None);
+        assert_eq!(t.token_bytes(sp + 1), None);
+        // 連結すると decode と一致する。
+        let ids = t.encode("吾輩は猫").unwrap();
+        let cat: Vec<u8> = ids
+            .iter()
+            .flat_map(|&i| t.token_bytes(i).unwrap().to_vec())
+            .collect();
+        assert_eq!(String::from_utf8(cat).unwrap(), t.decode(&ids).unwrap());
     }
 
     #[test]
