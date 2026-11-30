@@ -31,6 +31,20 @@ const MAX_GROUPS: u32 = 65_535;
 /// バッファプールのサイズクラス（バイト）。要求サイズはこの倍数に切り上げる。
 const SIZE_CLASS: usize = 4096;
 
+/// `add_batch` が 1 回の submit にまとめる呼び出し数の上限。
+/// 1 呼び出しあたり 6 本（staging 3 + device-local 3）のバッファを使うため、
+/// `maxMemoryAllocationCount`（実装により 4096）を超えないように 256 件で区切る。
+const MAX_BATCH_CALLS: usize = 256;
+
+/// バッファの置き場所。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `HOST_VISIBLE | HOST_COHERENT`、常時マップ。staging と単発 `add` / `matmul` で使う。
+    Host,
+    /// `DEVICE_LOCAL`（無ければ host-visible で代用）。マップしない。`add_batch` で使う。
+    Device,
+}
+
 /// 待機中バッファの合計容量の上限。超える分は返却時に破棄する。
 const MAX_IDLE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -429,7 +443,39 @@ impl VulkanBackend {
         };
         // SAFETY: fence_info は有効。
         let r = unsafe { (fns.create_fence)(dev, &fence_info, ptr::null(), &mut st.fence) };
-        check(r, "vkCreateFence")
+        check(r, "vkCreateFence")?;
+
+        // add_batch 用: 1 submit 内の dispatch ごとに 1 set 必要なので MAX_BATCH_CALLS 個確保する。
+        let pool_size = ffi::DescriptorPoolSize {
+            descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 3 * MAX_BATCH_CALLS as u32,
+        };
+        let pool_info = ffi::DescriptorPoolCreateInfo {
+            s_type: ffi::ST_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: MAX_BATCH_CALLS as u32,
+            pool_size_count: 1,
+            p_pool_sizes: &pool_size,
+        };
+        // SAFETY: pool_info と pool_size は呼び出し中生存。
+        let r = unsafe {
+            (fns.create_descriptor_pool)(dev, &pool_info, ptr::null(), &mut st.batch_pool)
+        };
+        check(r, "vkCreateDescriptorPool(batch)")?;
+        let layouts = vec![set_layout; MAX_BATCH_CALLS];
+        let alloc = ffi::DescriptorSetAllocateInfo {
+            s_type: ffi::ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: st.batch_pool,
+            descriptor_set_count: MAX_BATCH_CALLS as u32,
+            p_set_layouts: layouts.as_ptr(),
+        };
+        st.batch_sets = vec![0; MAX_BATCH_CALLS];
+        // SAFETY: layouts は MAX_BATCH_CALLS 個、batch_sets も同数の出力領域を持つ。
+        // pool は MAX_BATCH_CALLS set・3 倍の storage buffer 分の容量で作成済み。
+        let r = unsafe { (fns.allocate_descriptor_sets)(dev, &alloc, st.batch_sets.as_mut_ptr()) };
+        check(r, "vkAllocateDescriptorSets(batch)")
     }
 
     /// 呼び出しを直列化するロックを取る（poison は無視）。
@@ -441,54 +487,74 @@ impl VulkanBackend {
     ///
     /// 実行中の呼び出しがあれば完了を待ってから返す。
     pub fn pool_stats(&self) -> PoolStats {
-        self.lock_state().stats
+        let st = self.lock_state();
+        let d = st.dstats;
+        PoolStats {
+            device_buffers_created: d.buffers_created,
+            device_buffers_reused: d.buffers_reused,
+            device_buffers_destroyed: d.buffers_destroyed,
+            device_buffers_live: d.buffers_live,
+            device_buffers_idle: d.buffers_idle,
+            device_bytes_allocated: d.bytes_allocated,
+            device_bytes_idle: d.bytes_idle,
+            ..st.stats
+        }
     }
 
-    /// `bytes`（> 0）以上の容量を持つバッファを取る。同じサイズクラスの待機中バッファが
+    /// `bytes`（> 0）以上の容量を持つ `kind` のバッファを取る。同じサイズクラスの待機中バッファが
     /// あれば再利用し、なければ新規作成する。作成が OOM で失敗したら待機中を全部破棄して 1 回だけ再試行する。
-    fn acquire(&self, st: &mut State, bytes: usize) -> Result<PooledBuffer> {
+    fn acquire(&self, st: &mut State, bytes: usize, kind: Kind) -> Result<PooledBuffer> {
         let capacity = bytes
             .div_ceil(SIZE_CLASS)
             .checked_mul(SIZE_CLASS)
             .ok_or(Error::Overflow)?;
-        if let Some(pos) = st.idle.iter().position(|b| b.capacity == capacity) {
-            let buf = st.idle.swap_remove(pos);
-            st.stats.buffers_reused += 1;
-            st.stats.buffers_idle -= 1;
-            st.stats.bytes_idle -= capacity as u64;
-            return Ok(buf);
+        {
+            let (idle, stats) = st.pool(kind);
+            if let Some(pos) = idle.iter().position(|b| b.capacity == capacity) {
+                let buf = idle.swap_remove(pos);
+                stats.buffers_reused += 1;
+                stats.buffers_idle -= 1;
+                stats.bytes_idle -= capacity as u64;
+                return Ok(buf);
+            }
         }
-        let created = match self.create_buffer(capacity) {
-            Err(Error::OutOfMemory { .. }) if !st.idle.is_empty() => {
+        let created = match self.create_buffer(capacity, kind) {
+            Err(Error::OutOfMemory { .. }) if !st.idle.is_empty() || !st.idle_dev.is_empty() => {
                 self.trim_idle(st);
-                self.create_buffer(capacity)?
+                self.create_buffer(capacity, kind)?
             }
             other => other?,
         };
-        st.stats.buffers_created += 1;
-        st.stats.buffers_live += 1;
-        st.stats.bytes_allocated += capacity as u64;
+        let (_, stats) = st.pool(kind);
+        stats.buffers_created += 1;
+        stats.buffers_live += 1;
+        stats.bytes_allocated += capacity as u64;
         Ok(created)
     }
 
     /// バッファをプールへ返す。待機容量が上限を超える場合は破棄する。
     fn release(&self, st: &mut State, buf: PooledBuffer) {
         let cap = buf.capacity as u64;
-        if st.stats.bytes_idle + cap > MAX_IDLE_BYTES {
+        let (idle, stats) = st.pool(buf.kind);
+        if stats.bytes_idle + cap > MAX_IDLE_BYTES {
             self.destroy_buffer(st, buf);
             return;
         }
-        st.stats.buffers_idle += 1;
-        st.stats.bytes_idle += cap;
-        st.idle.push(buf);
+        stats.buffers_idle += 1;
+        stats.bytes_idle += cap;
+        idle.push(buf);
     }
 
-    /// 待機中のバッファをすべて破棄する。
+    /// 待機中のバッファ（両方の種類）をすべて破棄する。
     fn trim_idle(&self, st: &mut State) {
-        for buf in std::mem::take(&mut st.idle) {
-            st.stats.buffers_idle -= 1;
-            st.stats.bytes_idle -= buf.capacity as u64;
-            self.destroy_buffer(st, buf);
+        for kind in [Kind::Host, Kind::Device] {
+            let taken = std::mem::take(st.pool(kind).0);
+            for buf in taken {
+                let (_, stats) = st.pool(kind);
+                stats.buffers_idle -= 1;
+                stats.bytes_idle -= buf.capacity as u64;
+                self.destroy_buffer(st, buf);
+            }
         }
     }
 
@@ -496,9 +562,10 @@ impl VulkanBackend {
     /// （idle 統計は呼び出し側が処理済みの前提）。
     fn destroy_buffer(&self, st: &mut State, buf: PooledBuffer) {
         self.free_buffer(&buf);
-        st.stats.buffers_destroyed += 1;
-        st.stats.buffers_live -= 1;
-        st.stats.bytes_allocated -= buf.capacity as u64;
+        let (_, stats) = st.pool(buf.kind);
+        stats.buffers_destroyed += 1;
+        stats.buffers_live -= 1;
+        stats.bytes_allocated -= buf.capacity as u64;
     }
 
     /// Vulkan オブジェクトを解放する（統計は触らない）。
@@ -518,8 +585,9 @@ impl VulkanBackend {
         }
     }
 
-    /// `capacity` バイトの storage buffer を作り、HOST_VISIBLE|HOST_COHERENT メモリを束縛してマップする。
-    fn create_buffer(&self, capacity: usize) -> Result<PooledBuffer> {
+    /// `capacity` バイトの storage buffer（転送の src/dst 兼用）を作り、メモリを束縛する。
+    /// `Kind::Host` は HOST_VISIBLE|HOST_COHERENT でマップ、`Kind::Device` は DEVICE_LOCAL（無ければ host-visible）でマップしない。
+    fn create_buffer(&self, capacity: usize, kind: Kind) -> Result<PooledBuffer> {
         let f = &self.ctx.fns;
         let dev = self.device;
         let info = ffi::BufferCreateInfo {
@@ -527,7 +595,9 @@ impl VulkanBackend {
             p_next: ptr::null(),
             flags: 0,
             size: capacity as u64,
-            usage: ffi::BUFFER_USAGE_STORAGE,
+            usage: ffi::BUFFER_USAGE_STORAGE
+                | ffi::BUFFER_USAGE_TRANSFER_SRC
+                | ffi::BUFFER_USAGE_TRANSFER_DST,
             sharing_mode: 0,
             queue_family_index_count: 0,
             p_queue_family_indices: ptr::null(),
@@ -537,6 +607,7 @@ impl VulkanBackend {
             memory: 0,
             capacity,
             mapped: ptr::null_mut(),
+            kind,
         };
         // SAFETY: dev は有効、info は有効なスタック上の構造体。
         let r = unsafe { (f.create_buffer)(dev, &info, ptr::null(), &mut out.buffer) };
@@ -555,9 +626,11 @@ impl VulkanBackend {
         let mut req = ffi::MemoryRequirements::default();
         // SAFETY: buffer は作成したばかりの有効なバッファ。
         unsafe { (f.get_buffer_memory_requirements)(dev, out.buffer, &mut req) };
-        let type_index = self
-            .find_memory_type(req.memory_type_bits)
-            .ok_or(Error::Unsupported("no host-visible coherent memory type"))?;
+        let type_index = match out.kind {
+            Kind::Host => self.find_memory_type(req.memory_type_bits),
+            Kind::Device => self.find_device_memory_type(req.memory_type_bits),
+        }
+        .ok_or(Error::Unsupported("no suitable memory type"))?;
         let alloc = ffi::MemoryAllocateInfo {
             s_type: ffi::ST_MEMORY_ALLOCATE_INFO,
             p_next: ptr::null(),
@@ -576,6 +649,9 @@ impl VulkanBackend {
         let r = unsafe { (f.bind_buffer_memory)(dev, out.buffer, out.memory, 0) };
         check(r, "vkBindBufferMemory")?;
         let mut p: *mut c_void = ptr::null_mut();
+        if out.kind == Kind::Device {
+            return Ok(());
+        }
         // SAFETY: memory は HOST_VISIBLE で未マップ。範囲は全体。
         let r = unsafe { (f.map_memory)(dev, out.memory, 0, ffi::WHOLE_SIZE, 0, &mut p) };
         check(r, "vkMapMemory")?;
@@ -664,6 +740,22 @@ impl VulkanBackend {
         })
     }
 
+    /// device-local バッファ用のメモリタイプを選ぶ。
+    ///
+    /// 優先順: `DEVICE_LOCAL` かつ host 非可視（専用 VRAM）→ `DEVICE_LOCAL`（統合 GPU・BAR）→
+    /// `HOST_VISIBLE | HOST_COHERENT`（device-local が無い場合のフォールバック）。
+    fn find_device_memory_type(&self, type_bits: u32) -> Option<u32> {
+        let props = |i: u32| self.mem_props.memory_types[i as usize].property_flags;
+        let candidates =
+            || (0..self.mem_props.memory_type_count).filter(|&i| type_bits & (1 << i) != 0);
+        candidates()
+            .find(|&i| {
+                props(i) & ffi::MEMORY_DEVICE_LOCAL != 0 && props(i) & ffi::MEMORY_HOST_VISIBLE == 0
+            })
+            .or_else(|| candidates().find(|&i| props(i) & ffi::MEMORY_DEVICE_LOCAL != 0))
+            .or_else(|| self.find_memory_type(type_bits))
+    }
+
     /// GPU 上で `out[i] = a[i] + b[i]` を計算して返す。
     ///
     /// `a` と `b` の長さが違う場合は `Error::Shape`。長さ 0 は GPU を使わず空の結果を返す。
@@ -697,6 +789,45 @@ impl VulkanBackend {
             [groups, 1, 1],
         )?;
         Ok(call.read(2, n))
+    }
+
+    /// 複数の要素加算を 1 本の command buffer に記録し、1 回の submit・1 回の fence 待ちで実行する。
+    ///
+    /// - 各 `(a, b)` の長さが一致しなければ、何も実行せず `Error::Shape`（部分実行なし）。
+    /// - dispatch グループ数の合計が 65535 を超える場合は `Error::Unsupported`（検証は実行前）。
+    /// - 結果は入力順。長さ 0 の組は空の `Vec`、`calls` が空なら空を返す。
+    /// - 入力は host-visible の staging へ書き、device-local バッファへ `vkCmdCopyBuffer` で
+    ///   コピーしてから計算し、結果は device-local から staging へコピーして読む。
+    /// - command buffer が長くなりすぎないよう、256 件ごとに submit を分ける（それ以下なら 1 submit）。
+    pub fn add_batch(&self, calls: &[(&[f32], &[f32])]) -> Result<Vec<Vec<f32>>> {
+        let mut total_groups = 0u64;
+        for &(a, b) in calls {
+            if a.len() != b.len() {
+                return Err(Error::Shape {
+                    message: format!("add_batch: length mismatch ({} vs {})", a.len(), b.len()),
+                });
+            }
+            let count = u32::try_from(a.len()).map_err(|_| Error::Overflow)?;
+            a.len().checked_mul(4).ok_or(Error::Overflow)?;
+            total_groups += u64::from(count.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X));
+        }
+        if total_groups > u64::from(MAX_GROUPS) {
+            return Err(Error::Unsupported(
+                "add_batch: too many dispatch groups in total",
+            ));
+        }
+        let mut results: Vec<Vec<f32>> = vec![Vec::new(); calls.len()];
+        let active: Vec<usize> = (0..calls.len())
+            .filter(|&i| !calls[i].0.is_empty())
+            .collect();
+        if active.is_empty() {
+            return Ok(results);
+        }
+        let mut call = Call::new(self, self.lock_state());
+        for chunk in active.chunks(MAX_BATCH_CALLS) {
+            call.add_chunk(chunk, calls, &mut results)?;
+        }
+        Ok(results)
     }
 
     /// GPU 上で行優先 f32 の行列積 `C[m,n] = A[m,k] * B[k,n]` を計算して返す。
@@ -773,8 +904,9 @@ impl Drop for VulkanBackend {
         }
         // 待機中バッファはデバイスより先に破棄する（呼び出し中のバッファは Call が返却済み）。
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        let idle = std::mem::take(&mut st.idle);
-        let (fence, descriptor_pool) = (st.fence, st.descriptor_pool);
+        let mut idle = std::mem::take(&mut st.idle);
+        idle.append(&mut st.idle_dev);
+        let (fence, descriptor_pool, batch_pool) = (st.fence, st.descriptor_pool, st.batch_pool);
         for buf in &idle {
             self.free_buffer(buf);
         }
@@ -785,8 +917,10 @@ impl Drop for VulkanBackend {
                 (f.destroy_fence)(d, fence, ptr::null());
             }
             // set は pool と一緒に、command buffer は command pool と一緒に解放される。
-            if descriptor_pool != 0 {
-                (f.destroy_descriptor_pool)(d, descriptor_pool, ptr::null());
+            for pool in [descriptor_pool, batch_pool] {
+                if pool != 0 {
+                    (f.destroy_descriptor_pool)(d, pool, ptr::null());
+                }
             }
             for pipeline in [self.pipeline, self.matmul_pipeline] {
                 if pipeline != 0 {
@@ -810,7 +944,7 @@ impl Drop for VulkanBackend {
 }
 
 /// プールが保持するバッファ 1 本。`VkBuffer` と `VkDeviceMemory` と容量（サイズクラス）を持ち、
-/// 作成時から `HOST_VISIBLE | HOST_COHERENT` のメモリを常時マップしている。
+/// `Kind::Host` は `HOST_VISIBLE | HOST_COHERENT` のメモリを常時マップし、`Kind::Device` はマップしない。
 struct PooledBuffer {
     buffer: Handle,
     memory: Handle,
@@ -818,6 +952,8 @@ struct PooledBuffer {
     capacity: usize,
     /// マップ済みホストポインタ（`capacity` バイト有効）。
     mapped: *mut u8,
+    /// 置き場所。`Device` は `mapped` がヌル。
+    kind: Kind,
 }
 
 /// プールの統計。`buffers_created` / `buffers_reused` / `buffers_destroyed` は累計、
@@ -838,6 +974,21 @@ pub struct PoolStats {
     pub bytes_allocated: u64,
     /// そのうち待機中のバッファの合計バイト数。
     pub bytes_idle: u64,
+    /// device-local プールの `buffers_created`（累計）。上の無印フィールドは host-visible
+    /// プール（単発 `add` / `matmul` のバッファと `add_batch` の staging）の値。
+    pub device_buffers_created: u64,
+    /// device-local プールの `buffers_reused`（累計）。
+    pub device_buffers_reused: u64,
+    /// device-local プールの `buffers_destroyed`（累計）。
+    pub device_buffers_destroyed: u64,
+    /// device-local バッファの現在数（使用中 + 待機中）。
+    pub device_buffers_live: u64,
+    /// device-local の待機中バッファ数。
+    pub device_buffers_idle: u64,
+    /// device-local バッファの合計バイト数。
+    pub device_bytes_allocated: u64,
+    /// device-local の待機中バッファの合計バイト数。
+    pub device_bytes_idle: u64,
 }
 
 /// 呼び出しを直列化する Mutex の中身。キュー・コマンドプールと、再利用する
@@ -846,11 +997,29 @@ pub struct PoolStats {
 struct State {
     /// サイズクラスごとに区別せず保持する待機中バッファ（容量一致で検索する）。
     idle: Vec<PooledBuffer>,
+    /// device-local の待機中バッファ。
+    idle_dev: Vec<PooledBuffer>,
+    /// host-visible プールの統計。
     stats: PoolStats,
+    /// device-local プールの統計（無印フィールドだけ使う。公開時に `device_*` へ移す）。
+    dstats: PoolStats,
+    /// `add_batch` 用の descriptor pool と、確保済みの set（`MAX_BATCH_CALLS` 個）。
+    batch_pool: Handle,
+    batch_sets: Vec<Handle>,
     descriptor_pool: Handle,
     descriptor_set: Handle,
     cmd: ffi::CommandBuffer,
     fence: Handle,
+}
+
+impl State {
+    /// `kind` に対応する待機リストと統計。
+    fn pool(&mut self, kind: Kind) -> (&mut Vec<PooledBuffer>, &mut PoolStats) {
+        match kind {
+            Kind::Host => (&mut self.idle, &mut self.stats),
+            Kind::Device => (&mut self.idle_dev, &mut self.dstats),
+        }
+    }
 }
 
 impl Default for ffi::CommandBuffer {
@@ -883,7 +1052,7 @@ impl<'a> Call<'a> {
     fn acquire_buffers(&mut self, sizes: [usize; 3]) -> Result<()> {
         self.sizes = sizes;
         for &bytes in &sizes {
-            let buf = self.be.acquire(&mut self.st, bytes)?;
+            let buf = self.be.acquire(&mut self.st, bytes, Kind::Host)?;
             self.bufs.push(buf);
         }
         Ok(())
@@ -1028,13 +1197,262 @@ impl<'a> Call<'a> {
     }
 }
 
-impl Drop for Call<'_> {
-    fn drop(&mut self) {
-        // 呼び出しの成否に関わらず、取得したバッファをプールへ返す。
-        // 返却時点で GPU は使用中でない（fence 待ちの後、または未投入）。
+impl Call<'_> {
+    /// 取得中のバッファをすべてプールへ返す。
+    /// 呼び出し時点で GPU は使用中でない（fence 待ちの後、または未投入）こと。
+    fn release_all(&mut self) {
         for buf in self.bufs.drain(..) {
             self.be.release(&mut self.st, buf);
         }
+    }
+
+    /// `idx` の各呼び出し（最大 `MAX_BATCH_CALLS` 件）を 1 submit で加算し、`results` に書く。
+    ///
+    /// 呼び出し `j` のバッファは `bufs[6j..6j+6]` = staging(a, b, out) + device-local(a, b, out)。
+    fn add_chunk(
+        &mut self,
+        idx: &[usize],
+        calls: &[(&[f32], &[f32])],
+        results: &mut [Vec<f32>],
+    ) -> Result<()> {
+        let be = self.be;
+        for &i in idx {
+            let bytes = calls[i].0.len() * 4;
+            for kind in [
+                Kind::Host,
+                Kind::Host,
+                Kind::Host,
+                Kind::Device,
+                Kind::Device,
+                Kind::Device,
+            ] {
+                let buf = be.acquire(&mut self.st, bytes, kind)?;
+                self.bufs.push(buf);
+            }
+        }
+        for (j, &i) in idx.iter().enumerate() {
+            self.write(6 * j, calls[i].0);
+            self.write(6 * j + 1, calls[i].1);
+        }
+        let lens: Vec<usize> = idx.iter().map(|&i| calls[i].0.len()).collect();
+        self.record_batch(&lens)?;
+        for (j, &i) in idx.iter().enumerate() {
+            results[i] = self.read(6 * j + 2, lens[j]);
+        }
+        self.release_all();
+        Ok(())
+    }
+
+    /// `lens[j]` 要素の加算 `j` について、host→device コピー、dispatch、device→host コピーを
+    /// 1 本の command buffer に記録して 1 回 submit し、完了を待つ。
+    fn record_batch(&mut self, lens: &[usize]) -> Result<()> {
+        let be = self.be;
+        let f = &be.ctx.fns;
+        let dev = be.device;
+        let cmd = self.st.cmd;
+        let fence = self.st.fence;
+        let m = lens.len();
+        debug_assert!(m <= self.st.batch_sets.len());
+
+        let infos: Vec<ffi::DescriptorBufferInfo> = (0..m)
+            .flat_map(|j| {
+                let bytes = (lens[j] * 4) as u64;
+                (0..3).map(move |s| (j, s, bytes))
+            })
+            .map(|(j, s, bytes)| ffi::DescriptorBufferInfo {
+                buffer: self.bufs[6 * j + 3 + s].buffer,
+                offset: 0,
+                range: bytes,
+            })
+            .collect();
+        let writes: Vec<ffi::WriteDescriptorSet> = (0..3 * m)
+            .map(|k| ffi::WriteDescriptorSet {
+                s_type: ffi::ST_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: self.st.batch_sets[k / 3],
+                dst_binding: (k % 3) as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &infos[k],
+                p_texel_buffer_view: ptr::null(),
+            })
+            .collect();
+        // SAFETY: batch_sets の先頭 m 個は有効な set で、前回の submit は fence 待ちで完了済み
+        // （lock 下で直列）なので GPU は使っていない。writes は 3m 要素で、参照する infos は
+        // 呼び出し中生存。
+        unsafe { (f.update_descriptor_sets)(dev, (3 * m) as u32, writes.as_ptr(), 0, ptr::null()) };
+
+        let begin = ffi::CommandBufferBeginInfo {
+            s_type: ffi::ST_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: ffi::COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            p_inheritance_info: ptr::null(),
+        };
+        // SAFETY: cmd は RESET_COMMAND_BUFFER フラグ付きプールの primary command buffer で、
+        // 前回の実行は完了済み。lock により外部同期済み。
+        unsafe {
+            check((f.reset_command_buffer)(cmd, 0), "vkResetCommandBuffer")?;
+            check(
+                (f.begin_command_buffer)(cmd, &begin),
+                "vkBeginCommandBuffer",
+            )?;
+        }
+        // ホスト書き込み → 転送読み取り。
+        // SAFETY: cmd は記録中。
+        unsafe {
+            barrier(
+                f,
+                cmd,
+                (ffi::PIPELINE_STAGE_HOST, ffi::ACCESS_HOST_WRITE),
+                (ffi::PIPELINE_STAGE_TRANSFER, ffi::ACCESS_TRANSFER_READ),
+            );
+        }
+        for (j, &n) in lens.iter().enumerate() {
+            for s in 0..2 {
+                let region = ffi::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (n * 4) as u64,
+                };
+                // SAFETY: staging（src）と device-local（dst）は同じ device のバッファで、
+                // どちらも n*4 バイト以上の容量と TRANSFER_SRC/DST usage を持つ。cmd は記録中で、
+                // render pass の外。
+                unsafe {
+                    (f.cmd_copy_buffer)(
+                        cmd,
+                        self.bufs[6 * j + s].buffer,
+                        self.bufs[6 * j + 3 + s].buffer,
+                        1,
+                        &region,
+                    );
+                }
+            }
+        }
+        // 転送書き込み → シェーダ読み取り。
+        // SAFETY: cmd は記録中。
+        unsafe {
+            barrier(
+                f,
+                cmd,
+                (ffi::PIPELINE_STAGE_TRANSFER, ffi::ACCESS_TRANSFER_WRITE),
+                (ffi::PIPELINE_STAGE_COMPUTE, ffi::ACCESS_SHADER_READ),
+            );
+            (f.cmd_bind_pipeline)(cmd, ffi::PIPELINE_BIND_POINT_COMPUTE, be.pipeline);
+        }
+        for (j, &n) in lens.iter().enumerate() {
+            let count = n as u32; // add_batch が u32 に収まることを検証済み
+            let groups = count.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X);
+            let set = self.st.batch_sets[j];
+            // SAFETY: pipeline / layout / set は有効で、push constant は layout の range
+            // （offset 0、size 4）に一致する。cmd は記録中。
+            unsafe {
+                (f.cmd_bind_descriptor_sets)(
+                    cmd,
+                    ffi::PIPELINE_BIND_POINT_COMPUTE,
+                    be.pipeline_layout,
+                    0,
+                    1,
+                    &set,
+                    0,
+                    ptr::null(),
+                );
+                (f.cmd_push_constants)(
+                    cmd,
+                    be.pipeline_layout,
+                    ffi::SHADER_STAGE_COMPUTE,
+                    0,
+                    4,
+                    (&count as *const u32).cast::<c_void>(),
+                );
+                (f.cmd_dispatch)(cmd, groups, 1, 1);
+            }
+        }
+        // シェーダ書き込み → 転送読み取り。
+        // SAFETY: cmd は記録中。
+        unsafe {
+            barrier(
+                f,
+                cmd,
+                (ffi::PIPELINE_STAGE_COMPUTE, ffi::ACCESS_SHADER_WRITE),
+                (ffi::PIPELINE_STAGE_TRANSFER, ffi::ACCESS_TRANSFER_READ),
+            );
+        }
+        for (j, &n) in lens.iter().enumerate() {
+            let region = ffi::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: (n * 4) as u64,
+            };
+            // SAFETY: 上のコピーと同様。src は device-local out、dst は staging out。
+            unsafe {
+                (f.cmd_copy_buffer)(
+                    cmd,
+                    self.bufs[6 * j + 5].buffer,
+                    self.bufs[6 * j + 2].buffer,
+                    1,
+                    &region,
+                );
+            }
+        }
+        // 転送書き込み → ホスト読み取り。
+        // SAFETY: cmd は記録中。
+        let r = unsafe {
+            barrier(
+                f,
+                cmd,
+                (ffi::PIPELINE_STAGE_TRANSFER, ffi::ACCESS_TRANSFER_WRITE),
+                (ffi::PIPELINE_STAGE_HOST, ffi::ACCESS_HOST_READ),
+            );
+            (f.end_command_buffer)(cmd)
+        };
+        check(r, "vkEndCommandBuffer")?;
+
+        // SAFETY: fence は有効で、前回の wait で完了済み（または未使用）。キューへ未投入。
+        let r = unsafe { (f.reset_fences)(dev, 1, &fence) };
+        check(r, "vkResetFences")?;
+        let submit = ffi::SubmitInfo {
+            s_type: ffi::ST_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cmd,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        // SAFETY: queue は有効で lock により外部同期済み。cmd は記録済み、fence は未シグナル。
+        let r = unsafe { (f.queue_submit)(be.queue, 1, &submit, fence) };
+        check(r, "vkQueueSubmit")?;
+        // SAFETY: fence は有効。無期限に待つ。
+        let r = unsafe { (f.wait_for_fences)(dev, 1, &fence, 1, u64::MAX) };
+        check(r, "vkWaitForFences")
+    }
+}
+
+/// グローバルなメモリバリアを 1 つ記録する。`(stage, access)` の組で src → dst を指定する。
+///
+/// # Safety
+/// `cmd` は記録中の command buffer で、`f` はそれを作った device の関数テーブルであること。
+unsafe fn barrier(f: &Fns, cmd: ffi::CommandBuffer, src: (u32, u32), dst: (u32, u32)) {
+    let b = ffi::MemoryBarrier {
+        s_type: ffi::ST_MEMORY_BARRIER,
+        p_next: ptr::null(),
+        src_access_mask: src.1,
+        dst_access_mask: dst.1,
+    };
+    // SAFETY: 呼び出し側が cmd の状態を保証。b は呼び出し中生存し、他の配列は個数 0。
+    unsafe {
+        (f.cmd_pipeline_barrier)(cmd, src.0, dst.0, 0, 1, &b, 0, ptr::null(), 0, ptr::null());
+    }
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        // 呼び出しの成否に関わらず、取得したバッファをプールへ返す。
+        self.release_all();
     }
 }
 
@@ -1376,6 +1794,130 @@ mod tests {
                 &want,
                 "matmul after add",
             );
+        });
+    }
+
+    fn batch_refs(inputs: &[(Vec<f32>, Vec<f32>)]) -> Vec<(&[f32], &[f32])> {
+        inputs.iter().map(|(a, b)| (&a[..], &b[..])).collect()
+    }
+
+    #[test]
+    fn add_batch_empty_and_single() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            assert!(be.add_batch(&[]).unwrap().is_empty());
+            assert_eq!(be.pool_stats(), PoolStats::default());
+            let (a, b) = data(1000, 0.5);
+            let got = be.add_batch(&[(&a, &b)]).unwrap();
+            assert_eq!(got, vec![cpu_add(&a, &b)]);
+            // 空の組は空の結果。
+            let got = be.add_batch(&[(&[], &[]), (&a, &b)]).unwrap();
+            assert_eq!(got, vec![Vec::new(), cpu_add(&a, &b)]);
+        });
+    }
+
+    #[test]
+    fn add_batch_three_different_sizes_keeps_order() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let inputs = [data(7, 1.0), data(5000, 2.0), data(65, 3.0)];
+            let got = be.add_batch(&batch_refs(&inputs)).unwrap();
+            assert_eq!(got.len(), 3);
+            for (g, (a, b)) in got.iter().zip(&inputs) {
+                assert_eq!(g, &cpu_add(a, b));
+            }
+        });
+    }
+
+    #[test]
+    fn add_batch_hundred_small_calls() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let inputs: Vec<_> = (0..100).map(|i| data(10 + i * 3, i as f32)).collect();
+            let got = be.add_batch(&batch_refs(&inputs)).unwrap();
+            assert_eq!(got.len(), 100);
+            for (i, (g, (a, b))) in got.iter().zip(&inputs).enumerate() {
+                assert_eq!(g, &cpu_add(a, b), "call {i}");
+            }
+            let s = be.pool_stats();
+            assert_eq!(s.device_buffers_live, s.device_buffers_idle);
+            assert_eq!(s.device_buffers_created, 300);
+            // 2 回目は device-local / staging とも再利用される。
+            be.add_batch(&batch_refs(&inputs)).unwrap();
+            let s2 = be.pool_stats();
+            assert_eq!(s2.device_buffers_created, 300);
+            assert_eq!(s2.device_buffers_reused, 300);
+            assert_eq!(s2.buffers_created, s.buffers_created);
+        });
+    }
+
+    #[test]
+    fn add_batch_more_than_chunk_size() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let n = MAX_BATCH_CALLS * 2 + 17;
+            let inputs: Vec<_> = (0..n).map(|i| data(1 + i % 50, i as f32)).collect();
+            let got = be.add_batch(&batch_refs(&inputs)).unwrap();
+            for (i, (g, (a, b))) in got.iter().zip(&inputs).enumerate() {
+                assert_eq!(g, &cpu_add(a, b), "call {i}");
+            }
+        });
+    }
+
+    #[test]
+    fn add_batch_mismatch_is_shape_error_and_recovers() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let (a, b) = data(100, 1.0);
+            let before = be.pool_stats();
+            let err = be
+                .add_batch(&[(&a, &b), (&a[..5], &b[..4]), (&a, &b)])
+                .unwrap_err();
+            assert!(matches!(err, Error::Shape { .. }), "{err:?}");
+            assert_eq!(be.pool_stats(), before, "nothing acquired or submitted");
+            let got = be.add_batch(&[(&a, &b), (&b, &a)]).unwrap();
+            assert_eq!(got, vec![cpu_add(&a, &b), cpu_add(&b, &a)]);
+            assert_eq!(be.add(&a, &b).unwrap(), cpu_add(&a, &b));
+        });
+    }
+
+    #[test]
+    fn add_batch_total_groups_limit() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let be = VulkanBackend::new().unwrap();
+        let local = nexyra_kernel::kernels::LOCAL_SIZE_X as usize;
+        // 合計グループ数が 65535 + 1 になるが、実行前に弾かれるのでメモリは使わない想定の小さな共有入力。
+        let half = local * 32_768;
+        let big = vec![0.0f32; half];
+        let err = be.add_batch(&[(&big, &big), (&big, &big)]).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        assert_eq!(be.pool_stats(), PoolStats::default());
+    }
+
+    #[test]
+    fn add_batch_device_local_large() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let (a, b) = data(100_003, 3.0);
+            let (c, d) = data(3, 1.0);
+            let got = be.add_batch(&[(&a, &b), (&c, &d)]).unwrap();
+            assert_eq!(got[0], cpu_add(&a, &b));
+            assert_eq!(got[1], cpu_add(&c, &d));
+            assert!(be.pool_stats().device_buffers_created >= 6);
         });
     }
 }

@@ -78,8 +78,11 @@ pub const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const ST_MEMORY_BARRIER: u32 = 46;
 
 pub const QUEUE_COMPUTE_BIT: u32 = 0x2;
+pub const MEMORY_DEVICE_LOCAL: u32 = 0x1;
 pub const MEMORY_HOST_VISIBLE: u32 = 0x2;
 pub const MEMORY_HOST_COHERENT: u32 = 0x4;
+pub const BUFFER_USAGE_TRANSFER_SRC: u32 = 0x1;
+pub const BUFFER_USAGE_TRANSFER_DST: u32 = 0x2;
 pub const BUFFER_USAGE_STORAGE: u32 = 0x20;
 pub const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub const SHADER_STAGE_COMPUTE: u32 = 0x20;
@@ -88,8 +91,13 @@ pub const COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const COMMAND_BUFFER_ONE_TIME_SUBMIT: u32 = 0x1;
 pub const COMMAND_POOL_RESET_COMMAND_BUFFER: u32 = 0x2;
 pub const PIPELINE_STAGE_COMPUTE: u32 = 0x800;
+pub const PIPELINE_STAGE_TRANSFER: u32 = 0x1000;
 pub const PIPELINE_STAGE_HOST: u32 = 0x4000;
+pub const ACCESS_SHADER_READ: u32 = 0x20;
 pub const ACCESS_SHADER_WRITE: u32 = 0x40;
+pub const ACCESS_TRANSFER_READ: u32 = 0x800;
+pub const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
+pub const ACCESS_HOST_WRITE: u32 = 0x4000;
 pub const ACCESS_HOST_READ: u32 = 0x2000;
 pub const WHOLE_SIZE: u64 = !0;
 
@@ -356,6 +364,13 @@ pub struct MemoryBarrier {
 }
 
 #[repr(C)]
+pub struct BufferCopy {
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
 pub struct SubmitInfo {
     pub s_type: u32,
     pub p_next: *const c_void,
@@ -465,6 +480,8 @@ pub struct Fns {
         u32,
         *const c_void,
     ),
+    pub cmd_copy_buffer:
+        unsafe extern "C" fn(CommandBuffer, Handle, Handle, u32, *const BufferCopy),
     pub queue_submit: unsafe extern "C" fn(Queue, u32, *const SubmitInfo, Handle) -> i32,
     pub create_fence:
         unsafe extern "C" fn(Device, *const FenceCreateInfo, Alloc, *mut Handle) -> i32,
@@ -568,6 +585,7 @@ impl Library {
             cmd_push_constants: f!("vkCmdPushConstants"),
             cmd_dispatch: f!("vkCmdDispatch"),
             cmd_pipeline_barrier: f!("vkCmdPipelineBarrier"),
+            cmd_copy_buffer: f!("vkCmdCopyBuffer"),
             queue_submit: f!("vkQueueSubmit"),
             create_fence: f!("vkCreateFence"),
             destroy_fence: f!("vkDestroyFence"),
