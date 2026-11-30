@@ -1,0 +1,18 @@
+[package]
+name = "nexyra-lm"
+description = "言語モデル本体（backbone・LM head）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-tensor.workspace = true
+nexyra-neural.workspace = true
+nexyra-tokenizer.workspace = true

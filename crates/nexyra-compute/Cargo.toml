@@ -1,0 +1,15 @@
+[package]
+name = "nexyra-compute"
+description = "計算バックエンドの抽象（Device・Buffer・Queue）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true

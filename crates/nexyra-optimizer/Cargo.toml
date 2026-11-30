@@ -1,0 +1,17 @@
+[package]
+name = "nexyra-optimizer"
+description = "SGD・AdamW などの最適化器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-tensor.workspace = true
+nexyra-autograd.workspace = true

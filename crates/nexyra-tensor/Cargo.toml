@@ -1,0 +1,17 @@
+[package]
+name = "nexyra-tensor"
+description = "テンソルの論理表現（shape・stride・dtype）と基本演算"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-memory.workspace = true
+nexyra-compute.workspace = true

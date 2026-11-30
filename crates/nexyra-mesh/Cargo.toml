@@ -1,0 +1,15 @@
+[package]
+name = "nexyra-mesh"
+description = "ノード管理・参加と離脱・トポロジ把握"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true

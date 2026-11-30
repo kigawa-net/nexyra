@@ -1,0 +1,20 @@
+# Nexyra LM v0 — 初期プロトタイプの暫定設定
+# 実装フェーズで読み込み仕様を確定させる。値は設計書の暫定仕様に基づく。
+
+name = "nexyra-lm-v0"
+hidden_size = 512
+num_layers = 12
+num_heads = 8
+context_length = 2048
+vocab_size = 32000
+
+# MoE
+experts = 4
+top_k_experts = 2
+
+# 演算
+dtype = "fp32"
+backend = "cpu"
+
+# Tokenizer
+tokenizer = "nexyra-bpe"

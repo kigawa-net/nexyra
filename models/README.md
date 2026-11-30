@@ -1,0 +1,20 @@
+# models
+
+モデル定義・設定・重みの配置ルールを置きます。重みそのものはリポジトリに含めません。
+
+```text
+models/
+├── nexyra-lm-v0.toml     初期プロトタイプの設定
+└── README.md
+```
+
+設定ファイルには少なくとも次を書きます。
+
+- hidden size / layers / heads
+- context length
+- Expert 数と routing（Top-k）
+- dtype と量子化
+- トークナイザの語彙サイズ
+
+重みは `models/weights/`（`.gitignore` 対象）か外部ストレージに置き、
+チェックポイントの形式は `nexyra-checkpoint` の仕様に従います。

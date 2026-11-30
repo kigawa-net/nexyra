@@ -1,0 +1,21 @@
+[package]
+name = "nexyra-runtime"
+description = "分散ランタイム（配置・障害検出・再スケジューリング）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-graph.workspace = true
+nexyra-scheduler.workspace = true
+nexyra-mesh.workspace = true
+nexyra-protocol.workspace = true
+nexyra-collective.workspace = true
+nexyra-checkpoint.workspace = true

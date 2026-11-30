@@ -1,0 +1,15 @@
+[package]
+name = "nexyra-core"
+description = "共通型・エラー・識別子・バージョン情報"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+

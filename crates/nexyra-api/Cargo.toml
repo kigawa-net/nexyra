@@ -1,0 +1,18 @@
+[package]
+name = "nexyra-api"
+description = "OpenAI 互換 API サーバー"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-infer.workspace = true
+nexyra-lm.workspace = true
+nexyra-tokenizer.workspace = true

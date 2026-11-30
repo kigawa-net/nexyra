@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nexyra-core",
+    "crates/nexyra-memory",
+    "crates/nexyra-compute",
+    "crates/nexyra-kernel",
+    "crates/nexyra-tensor",
+    "crates/nexyra-autograd",
+    "crates/nexyra-graph",
+    "crates/nexyra-neural",
+    "crates/nexyra-router",
+    "crates/nexyra-optimizer",
+    "crates/nexyra-tokenizer",
+    "crates/nexyra-lm",
+    "crates/nexyra-scheduler",
+    "crates/nexyra-mesh",
+    "crates/nexyra-protocol",
+    "crates/nexyra-collective",
+    "crates/nexyra-storage",
+    "crates/nexyra-checkpoint",
+    "crates/nexyra-train",
+    "crates/nexyra-infer",
+    "crates/nexyra-api",
+    "crates/nexyra-runtime",
+    "crates/nexyra-backend-cpu",
+    "crates/nexyra-backend-vulkan",
+    "crates/nexyra-backend-cuda",
+    "crates/nexyra-backend-levelzero",
+    "crates/nexyra-backend-hip",
+    "crates/nexyra-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+repository = "https://github.com/kigawa-net/nexyra"
+authors = ["kigawa-net"]
+
+[workspace.dependencies]
+nexyra-core = { path = "crates/nexyra-core" }
+nexyra-memory = { path = "crates/nexyra-memory" }
+nexyra-compute = { path = "crates/nexyra-compute" }
+nexyra-kernel = { path = "crates/nexyra-kernel" }
+nexyra-tensor = { path = "crates/nexyra-tensor" }
+nexyra-autograd = { path = "crates/nexyra-autograd" }
+nexyra-graph = { path = "crates/nexyra-graph" }
+nexyra-neural = { path = "crates/nexyra-neural" }
+nexyra-router = { path = "crates/nexyra-router" }
+nexyra-optimizer = { path = "crates/nexyra-optimizer" }
+nexyra-tokenizer = { path = "crates/nexyra-tokenizer" }
+nexyra-lm = { path = "crates/nexyra-lm" }
+nexyra-scheduler = { path = "crates/nexyra-scheduler" }
+nexyra-mesh = { path = "crates/nexyra-mesh" }
+nexyra-protocol = { path = "crates/nexyra-protocol" }
+nexyra-collective = { path = "crates/nexyra-collective" }
+nexyra-storage = { path = "crates/nexyra-storage" }
+nexyra-checkpoint = { path = "crates/nexyra-checkpoint" }
+nexyra-train = { path = "crates/nexyra-train" }
+nexyra-infer = { path = "crates/nexyra-infer" }
+nexyra-api = { path = "crates/nexyra-api" }
+nexyra-runtime = { path = "crates/nexyra-runtime" }
+nexyra-backend-cpu = { path = "crates/nexyra-backend-cpu" }
+nexyra-backend-vulkan = { path = "crates/nexyra-backend-vulkan" }
+nexyra-backend-cuda = { path = "crates/nexyra-backend-cuda" }
+nexyra-backend-levelzero = { path = "crates/nexyra-backend-levelzero" }
+nexyra-backend-hip = { path = "crates/nexyra-backend-hip" }
+nexyra-cli = { path = "crates/nexyra-cli" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+rust_2018_idioms = "warn"

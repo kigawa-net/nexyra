@@ -1,0 +1,17 @@
+[package]
+name = "nexyra-backend-hip"
+description = "HIP バックエンド（AMD）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-compute.workspace = true
+nexyra-kernel.workspace = true

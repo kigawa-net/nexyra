@@ -1,0 +1,148 @@
+# ロードマップ
+
+各フェーズは「成果物」と「完了条件」で定義します。完了条件を満たすまで次フェーズに進みません。
+進捗はこのファイルと README の表を更新して管理します。
+
+## Phase 0 — 骨格（進行中）
+
+**成果物**
+
+- Cargo ワークスペースと 28 クレートの雛形
+- 設計ドキュメント（アーキテクチャ・クレート・通信・検証）
+- CI（fmt / clippy / test / 依存ポリシー検査）
+
+**完了条件**
+
+- `cargo build --workspace` が外部 crate なしで成功する
+- CI が main への push と PR で green
+- `scripts/check-no-external-deps.sh` が `Cargo.lock` に外部依存を検出しない
+
+## Phase 1 — Core / Tensor
+
+**成果物**
+
+- `dtype`（FP64 / FP32 / FP16 / BF16 / INT8 / INT4）
+- `Shape` / `Stride` / `Tensor` の論理表現
+- CPU スカラーバックエンドの基本演算（add / sub / mul / div / matmul）
+- メモリアロケータとメモリプール
+- 要素演算・リダクション・活性化・正規化
+- ベンチマークの土台（`benchmarks/`）
+
+**完了条件**
+
+- 各演算の参照実装との誤差が許容範囲に収まる（FP32 で 1e-5 目安）
+- `cargo test --workspace` と `cargo bench` が通る
+- メモリリーク・二重解放が無いことをテストで確認する
+
+## Phase 2 — Autograd
+
+**成果物**
+
+- 計算グラフと逆伝播
+- SGD・AdamW
+- 数値微分との勾配一致テスト
+
+**完了条件**
+
+- 主要演算の解析的勾配が数値微分と一致する
+- 小さな MLP が XOR を学習できる
+- 勾配チェックを CI で実行する
+
+## Phase 3 — Language Model
+
+**成果物**
+
+- 独自 BPE トークナイザ（学習・encode/decode）
+- Attention・FFN・RMSNorm を用いた Transformer backbone
+- LM head と自己回帰生成
+- 小規模モデルの事前学習（`examples/`）
+- KV cache の基本実装
+
+**完了条件**
+
+- 小規模コーパスで loss が単調に低下する
+- 生成結果がトークナイザの往復変換と一致する
+- `nexyra-cli` から学習と生成を実行できる
+
+## Phase 4 — GPU Compute
+
+**成果物**
+
+- Vulkan Compute バックエンド（デバイス列挙・バッファ・パイプライン）
+- SPIR-V カーネル（`kernels/vulkan/`）
+- CPU バックエンドとの結果一致テスト
+- Kernel Fusion の初期実装
+
+**完了条件**
+
+- Vulkan と CPU の出力が許容誤差内で一致する
+- 同一演算で CPU より高速であることをベンチマークで示す
+- GPU 不在環境では CPU にフォールバックする
+
+## Phase 5 — Distributed Runtime
+
+**成果物**
+
+- Nexyra Protocol（フレーム・多重化・フロー制御・チャンク転送）
+- P2P の参加・離脱・トポロジ把握
+- 分散テンソルと集合通信（AllReduce / AllGather / Broadcast）
+- 2〜4 ノードでの分散学習
+- チェックポイントと障害復旧
+
+**完了条件**
+
+- 2 ノードで学習が完了し、単機と同等の loss 曲線になる
+- ノードを 1 台落としても学習が再開する
+- 通信量・RTT・待機時間を計測できる
+
+## Phase 6 — Dynamic Neural Graph
+
+**成果物**
+
+- Neural Router によるモジュール選択
+- 動的な計算深度（入力難易度・計算予算に応じた反復）
+- モジュールの分散配置と Expert Parallelism
+- モジュール単位の学習と整合性チェック
+
+**完了条件**
+
+- 難易度に応じて計算深度が変化することを計測で示す
+- モジュールを 1 つ追加しても既存の出力品質が劣化しない
+- Router の判断根拠をログから追跡できる
+
+## Phase 7 — WAN Optimization
+
+**成果物**
+
+- 潜在表現の圧縮・活性化量子化
+- 地理分散を想定した配置と経路選択
+- 異種 GPU バックエンド（Level Zero / HIP）
+- 障害復旧時間の短縮
+
+**完了条件**
+
+- WAN 相当の遅延・帯域でスループットが目標を満たす
+- ノード離脱から復旧までの時間を計測できる
+- 異種バックエンド間で数値結果が一致する
+
+## Phase 8 — Large Language Model
+
+**成果物**
+
+- 大規模事前学習
+- Expert 拡張と長期記憶
+- OpenAI 互換 API
+- 運用向けの CLI・監視
+
+**完了条件**
+
+- 目標パラメータ規模のモデルが学習できる
+- API 経由でストリーミング生成ができる
+- 検証マトリクス（[testing.md](testing.md)）の全項目を計測できる
+
+## 未解決の課題
+
+- モジュール間の潜在表現の互換性をどう保つか（Phase 6）
+- WAN での実用性（帯域・遅延・パケット損失）の検証（Phase 7）
+- 分散学習の収束性（Phase 5）
+- 独自アーキテクチャの有効性をどう比較評価するか（Phase 6 以降）

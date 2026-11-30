@@ -1,0 +1,22 @@
+[package]
+name = "nexyra-infer"
+description = "推論エンジン（KV cache・batching・投機的デコード）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-tensor.workspace = true
+nexyra-graph.workspace = true
+nexyra-neural.workspace = true
+nexyra-router.workspace = true
+nexyra-lm.workspace = true
+nexyra-memory.workspace = true
+nexyra-tokenizer.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "nexyra-train"
+description = "学習ループと分散学習"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nexyra-core.workspace = true
+nexyra-tensor.workspace = true
+nexyra-graph.workspace = true
+nexyra-neural.workspace = true
+nexyra-optimizer.workspace = true
+nexyra-checkpoint.workspace = true
+nexyra-collective.workspace = true
