@@ -156,6 +156,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 ./scripts/check-crate-layout.sh
 ```
 
+まとめて実行する場合は `./scripts/ci.sh` を使います。
+GitHub Actions は kigawa-net org のリポジトリで無効化されているため、
+マージ前の検査はこのスクリプトで手元（または自前のランナー）で行います。
+`.github/workflows/ci.yml` は有効化された場合に備えて残しています。
+
 GPU バックエンドは対象ドライバと SDK がある環境でのみ有効化する予定です（Phase 4）。
 
 ## 依存ポリシー
