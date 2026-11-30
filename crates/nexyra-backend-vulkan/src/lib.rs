@@ -180,6 +180,9 @@ pub struct VulkanBackend {
     pipeline: Handle,
     matmul_pipeline_layout: Handle,
     matmul_pipeline: Handle,
+    fused_set_layout: Handle,
+    fused_pipeline_layout: Handle,
+    fused_pipeline: Handle,
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     /// キューとコマンドプールは外部同期が必要なので、呼び出しを直列化する。
@@ -291,6 +294,9 @@ impl VulkanBackend {
             pipeline: 0,
             matmul_pipeline_layout: 0,
             matmul_pipeline: 0,
+            fused_set_layout: 0,
+            fused_pipeline_layout: 0,
+            fused_pipeline: 0,
             mem_props,
             info,
             state: Mutex::new(State::default()),
@@ -378,14 +384,45 @@ impl VulkanBackend {
         check(r, "vkCreateDescriptorSetLayout")?;
 
         let add_code = nexyra_kernel::kernels::elementwise_add();
-        let (layout, pipeline) = self.make_pipeline(&add_code, 4)?;
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &add_code, 4)?;
         self.pipeline_layout = layout;
         self.pipeline = pipeline;
         // 32x32 出力タイル（16x16 スレッド x 2x2 出力）。
         let mm_code = nexyra_kernel::kernels::matmul_f32_tile32();
-        let (layout, pipeline) = self.make_pipeline(&mm_code, 12)?;
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &mm_code, 12)?;
         self.matmul_pipeline_layout = layout;
         self.matmul_pipeline = pipeline;
+
+        // 融合カーネル用の 4 binding（A, B, bias, C）の set layout。
+        let fused_bindings: [ffi::DescriptorSetLayoutBinding; 4] =
+            core::array::from_fn(|i| ffi::DescriptorSetLayoutBinding {
+                binding: i as u32,
+                descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: ffi::SHADER_STAGE_COMPUTE,
+                p_immutable_samplers: ptr::null(),
+            });
+        let fused_layout_info = ffi::DescriptorSetLayoutCreateInfo {
+            s_type: ffi::ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: 4,
+            p_bindings: fused_bindings.as_ptr(),
+        };
+        // SAFETY: fused_bindings は 4 要素で、呼び出し中生存。
+        let r = unsafe {
+            (fns.create_descriptor_set_layout)(
+                device,
+                &fused_layout_info,
+                ptr::null(),
+                &mut self.fused_set_layout,
+            )
+        };
+        check(r, "vkCreateDescriptorSetLayout(fused)")?;
+        let fused_code = nexyra_kernel::kernels::matmul_bias_relu_f32();
+        let (layout, pipeline) = self.make_pipeline(self.fused_set_layout, &fused_code, 12)?;
+        self.fused_pipeline_layout = layout;
+        self.fused_pipeline = pipeline;
         self.init_reusables()
     }
 
@@ -394,6 +431,7 @@ impl VulkanBackend {
         let fns = self.ctx.fns;
         let dev = self.device;
         let set_layout = self.set_layout;
+        let fused_set_layout = self.fused_set_layout;
         let command_pool = self.command_pool;
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
 
@@ -424,6 +462,35 @@ impl VulkanBackend {
         // SAFETY: pool は 1 set・3 storage buffer 分の容量で作成済み。set は pool と同時に解放される。
         let r = unsafe { (fns.allocate_descriptor_sets)(dev, &alloc, &mut st.descriptor_set) };
         check(r, "vkAllocateDescriptorSets")?;
+
+        // 融合カーネル用: 4 binding の set を 1 個、専用 pool から確保する。
+        let fused_size = ffi::DescriptorPoolSize {
+            descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 4,
+        };
+        let fused_pool_info = ffi::DescriptorPoolCreateInfo {
+            s_type: ffi::ST_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 1,
+            p_pool_sizes: &fused_size,
+        };
+        // SAFETY: fused_pool_info と fused_size は呼び出し中生存。
+        let r = unsafe {
+            (fns.create_descriptor_pool)(dev, &fused_pool_info, ptr::null(), &mut st.fused_pool)
+        };
+        check(r, "vkCreateDescriptorPool(fused)")?;
+        let fused_alloc = ffi::DescriptorSetAllocateInfo {
+            s_type: ffi::ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: st.fused_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &fused_set_layout,
+        };
+        // SAFETY: pool は 1 set・4 storage buffer 分で作成済み。set は pool と同時に解放される。
+        let r = unsafe { (fns.allocate_descriptor_sets)(dev, &fused_alloc, &mut st.fused_set) };
+        check(r, "vkAllocateDescriptorSets(fused)")?;
 
         let cb_alloc = ffi::CommandBufferAllocateInfo {
             s_type: ffi::ST_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -662,7 +729,12 @@ impl VulkanBackend {
 
     /// `push_size` バイトの push constant を持つ pipeline layout と、
     /// `code` からのコンピュートパイプラインを作る。失敗時は作りかけを破棄する。
-    fn make_pipeline(&self, code: &[u32], push_size: u32) -> Result<(Handle, Handle)> {
+    fn make_pipeline(
+        &self,
+        set_layout: Handle,
+        code: &[u32],
+        push_size: u32,
+    ) -> Result<(Handle, Handle)> {
         let fns = self.ctx.fns;
         let device = self.device;
         let range = ffi::PushConstantRange {
@@ -675,7 +747,7 @@ impl VulkanBackend {
             p_next: ptr::null(),
             flags: 0,
             set_layout_count: 1,
-            p_set_layouts: &self.set_layout,
+            p_set_layouts: &set_layout,
             push_constant_range_count: 1,
             p_push_constant_ranges: &range,
         };
@@ -781,10 +853,12 @@ impl VulkanBackend {
         }
 
         let mut call = Call::new(self, self.lock_state());
-        call.acquire_buffers([bytes; 3])?;
+        call.acquire_buffers(&[bytes; 3])?;
         call.write(0, a);
         call.write(1, b);
+        let set = call.st.descriptor_set;
         call.record_and_submit(
+            set,
             (self.pipeline, self.pipeline_layout),
             &count.to_ne_bytes(),
             [groups, 1, 1],
@@ -880,15 +954,90 @@ impl VulkanBackend {
         push[8..12].copy_from_slice(&n32.to_ne_bytes());
 
         let mut call = Call::new(self, self.lock_state());
-        call.acquire_buffers([a_bytes, b_bytes, c_bytes])?;
+        call.acquire_buffers(&[a_bytes, b_bytes, c_bytes])?;
         call.write(0, a);
         call.write(1, b);
+        let set = call.st.descriptor_set;
         call.record_and_submit(
+            set,
             (self.matmul_pipeline, self.matmul_pipeline_layout),
             &push,
             [groups_x, groups_y, 1],
         )?;
         Ok(call.read(2, mn))
+    }
+
+    /// GPU 上で融合演算 `C[m,n] = relu(A[m,k] * B[k,n] + bias[n])` を計算して返す。
+    ///
+    /// - `a.len() != m*k`、`b.len() != k*n`、`bias.len() != n` は `Error::Shape`。
+    /// - 次元が `u32` に収まらない、または積がオーバーフローする場合は `Error::Overflow`。
+    /// - `m == 0` または `n == 0` は空、`k == 0` は各行が `relu(bias)` の `m*n` 要素を返す。
+    /// - ディスパッチは matmul と同じ `(ceil(n/32), ceil(m/32), 1)`。
+    pub fn matmul_bias_relu(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        bias: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
+        if a.len() != mk || b.len() != kn || bias.len() != n {
+            return Err(Error::Shape {
+                message: format!(
+                    "matmul_bias_relu: expected a.len()={mk}, b.len()={kn}, bias.len()={n}, got {} and {} and {}",
+                    a.len(),
+                    b.len(),
+                    bias.len()
+                ),
+            });
+        }
+        if mn == 0 {
+            return Ok(Vec::new());
+        }
+        if k == 0 {
+            let mut out = Vec::with_capacity(mn);
+            for _ in 0..m {
+                out.extend(bias.iter().map(|&v| v.max(0.0)));
+            }
+            return Ok(out);
+        }
+        let m32 = u32::try_from(m).map_err(|_| Error::Overflow)?;
+        let k32 = u32::try_from(k).map_err(|_| Error::Overflow)?;
+        let n32 = u32::try_from(n).map_err(|_| Error::Overflow)?;
+        let a_bytes = mk.checked_mul(4).ok_or(Error::Overflow)?;
+        let b_bytes = kn.checked_mul(4).ok_or(Error::Overflow)?;
+        let bias_bytes = n.checked_mul(4).ok_or(Error::Overflow)?;
+        let c_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
+        let tile = nexyra_kernel::kernels::MATMUL32_TILE;
+        let groups_x = n32.div_ceil(tile);
+        let groups_y = m32.div_ceil(tile);
+        if groups_x > MAX_GROUPS || groups_y > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "matmul_bias_relu: matrix too large for one dispatch",
+            ));
+        }
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&m32.to_ne_bytes());
+        push[4..8].copy_from_slice(&k32.to_ne_bytes());
+        push[8..12].copy_from_slice(&n32.to_ne_bytes());
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[a_bytes, b_bytes, bias_bytes, c_bytes])?;
+        call.write(0, a);
+        call.write(1, b);
+        call.write(2, bias);
+        let set = call.st.fused_set;
+        call.record_and_submit(
+            set,
+            (self.fused_pipeline, self.fused_pipeline_layout),
+            &push,
+            [groups_x, groups_y, 1],
+        )?;
+        Ok(call.read(3, mn))
     }
 }
 
@@ -909,6 +1058,7 @@ impl Drop for VulkanBackend {
         let mut idle = std::mem::take(&mut st.idle);
         idle.append(&mut st.idle_dev);
         let (fence, descriptor_pool, batch_pool) = (st.fence, st.descriptor_pool, st.batch_pool);
+        let fused_pool = st.fused_pool;
         for buf in &idle {
             self.free_buffer(buf);
         }
@@ -919,23 +1069,30 @@ impl Drop for VulkanBackend {
                 (f.destroy_fence)(d, fence, ptr::null());
             }
             // set は pool と一緒に、command buffer は command pool と一緒に解放される。
-            for pool in [descriptor_pool, batch_pool] {
+            for pool in [descriptor_pool, batch_pool, fused_pool] {
                 if pool != 0 {
                     (f.destroy_descriptor_pool)(d, pool, ptr::null());
                 }
             }
-            for pipeline in [self.pipeline, self.matmul_pipeline] {
+            for pipeline in [self.pipeline, self.matmul_pipeline, self.fused_pipeline] {
                 if pipeline != 0 {
                     (f.destroy_pipeline)(d, pipeline, ptr::null());
                 }
             }
-            for layout in [self.pipeline_layout, self.matmul_pipeline_layout] {
+            for layout in [
+                self.pipeline_layout,
+                self.matmul_pipeline_layout,
+                self.fused_pipeline_layout,
+            ] {
                 if layout != 0 {
                     (f.destroy_pipeline_layout)(d, layout, ptr::null());
                 }
             }
             if self.set_layout != 0 {
                 (f.destroy_descriptor_set_layout)(d, self.set_layout, ptr::null());
+            }
+            if self.fused_set_layout != 0 {
+                (f.destroy_descriptor_set_layout)(d, self.fused_set_layout, ptr::null());
             }
             if self.command_pool != 0 {
                 (f.destroy_command_pool)(d, self.command_pool, ptr::null());
@@ -1010,6 +1167,9 @@ struct State {
     batch_sets: Vec<Handle>,
     descriptor_pool: Handle,
     descriptor_set: Handle,
+    /// 融合カーネル（4 binding）用の descriptor pool と set。
+    fused_pool: Handle,
+    fused_set: Handle,
     cmd: ffi::CommandBuffer,
     fence: Handle,
 }
@@ -1034,10 +1194,10 @@ impl Default for ffi::CommandBuffer {
 struct Call<'a> {
     be: &'a VulkanBackend,
     st: MutexGuard<'a, State>,
-    /// 取得中のバッファ（a, b, out の順）。
+    /// 取得中のバッファ（a, b, [bias,] out の順）。
     bufs: Vec<PooledBuffer>,
     /// 各バッファの要求バイト数（descriptor の range に使う）。
-    sizes: [usize; 3],
+    sizes: Vec<usize>,
 }
 
 impl<'a> Call<'a> {
@@ -1045,15 +1205,15 @@ impl<'a> Call<'a> {
         Self {
             be,
             st,
-            bufs: Vec::with_capacity(3),
-            sizes: [0; 3],
+            bufs: Vec::new(),
+            sizes: Vec::new(),
         }
     }
 
-    /// 3 つの storage buffer（a, b, out）を、それぞれ `sizes` バイト以上でプールから取る。
-    fn acquire_buffers(&mut self, sizes: [usize; 3]) -> Result<()> {
-        self.sizes = sizes;
-        for &bytes in &sizes {
+    /// 指定したバイト数の storage buffer を、プールから順に取る。
+    fn acquire_buffers(&mut self, sizes: &[usize]) -> Result<()> {
+        self.sizes = sizes.to_vec();
+        for &bytes in sizes {
             let buf = self.be.acquire(&mut self.st, bytes, Kind::Host)?;
             self.bufs.push(buf);
         }
@@ -1084,6 +1244,7 @@ impl<'a> Call<'a> {
     /// 再利用する descriptor set を書き換え、command buffer を記録し直して dispatch、完了を待つ。
     fn record_and_submit(
         &mut self,
+        set: Handle,
         (pipeline, layout): (Handle, Handle),
         push: &[u8],
         groups: [u32; 3],
@@ -1091,18 +1252,23 @@ impl<'a> Call<'a> {
         let be = self.be;
         let f = &be.ctx.fns;
         let dev = be.device;
-        let set = self.st.descriptor_set;
         let cmd = self.st.cmd;
         let fence = self.st.fence;
 
-        let buf_infos: [ffi::DescriptorBufferInfo; 3] =
-            core::array::from_fn(|i| ffi::DescriptorBufferInfo {
-                buffer: self.bufs[i].buffer,
+        let buf_infos: Vec<ffi::DescriptorBufferInfo> = self
+            .bufs
+            .iter()
+            .zip(&self.sizes)
+            .map(|(buf, &size)| ffi::DescriptorBufferInfo {
+                buffer: buf.buffer,
                 offset: 0,
-                range: self.sizes[i] as u64,
-            });
-        let writes: [ffi::WriteDescriptorSet; 3] =
-            core::array::from_fn(|i| ffi::WriteDescriptorSet {
+                range: size as u64,
+            })
+            .collect();
+        let writes: Vec<ffi::WriteDescriptorSet> = buf_infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| ffi::WriteDescriptorSet {
                 s_type: ffi::ST_WRITE_DESCRIPTOR_SET,
                 p_next: ptr::null(),
                 dst_set: set,
@@ -1111,12 +1277,15 @@ impl<'a> Call<'a> {
                 descriptor_count: 1,
                 descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 p_image_info: ptr::null(),
-                p_buffer_info: &buf_infos[i],
+                p_buffer_info: info,
                 p_texel_buffer_view: ptr::null(),
-            });
+            })
+            .collect();
         // SAFETY: set は有効で、前回の submit はフェンス待ちで完了済み（lock 下で直列）なので
-        // GPU は set を使っていない。writes は 3 要素で、参照する buf_infos は呼び出し中生存。
-        unsafe { (f.update_descriptor_sets)(dev, 3, writes.as_ptr(), 0, ptr::null()) };
+        // GPU は set を使っていない。writes は buf_infos と同じ要素数で、参照先は呼び出し中生存。
+        unsafe {
+            (f.update_descriptor_sets)(dev, writes.len() as u32, writes.as_ptr(), 0, ptr::null())
+        };
 
         let begin = ffi::CommandBufferBeginInfo {
             s_type: ffi::ST_COMMAND_BUFFER_BEGIN_INFO,
@@ -1925,5 +2094,77 @@ mod tests {
             assert_eq!(got[1], cpu_add(&c, &d));
             assert!(be.pool_stats().device_buffers_created >= 6);
         });
+    }
+
+    fn cpu_matmul_bias_relu(
+        a: &[f32],
+        b: &[f32],
+        bias: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Vec<f32> {
+        let mut c = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0f32;
+                for p in 0..k {
+                    sum += a[i * k + p] * b[p * n + j];
+                }
+                c[i * n + j] = (sum + bias[j]).max(0.0);
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn matmul_bias_relu_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for (m, k, n) in [
+                (1, 1, 1),
+                (2, 3, 2),
+                (16, 16, 16),
+                (17, 19, 23),
+                (32, 32, 32),
+                (33, 35, 37),
+                (64, 32, 48),
+                (65, 33, 47),
+                (128, 128, 128),
+            ] {
+                let a = mat(m * k, 7);
+                let b = mat(k * n, 11);
+                let bias = mat(n, 13);
+                let got = be.matmul_bias_relu(&a, &b, &bias, m, k, n).unwrap();
+                let want = cpu_matmul_bias_relu(&a, &b, &bias, m, k, n);
+                let err = assert_close(&got, &want, "fused");
+                println!("fused {m}x{k}x{n}: max abs err {err:e}");
+            }
+        });
+    }
+
+    #[test]
+    fn matmul_bias_relu_edges_and_errors() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let be = VulkanBackend::new().unwrap();
+        // k == 0 は各行 relu(bias)。
+        let bias = [-2.0, 0.0, 3.5];
+        let got = be.matmul_bias_relu(&[], &[], &bias, 2, 0, 3).unwrap();
+        assert_eq!(got, vec![0.0, 0.0, 3.5, 0.0, 0.0, 3.5]);
+        assert!(be.matmul_bias_relu(&[], &[], &bias, 0, 0, 3).is_ok());
+        assert!(be
+            .matmul_bias_relu(&[0.0; 4], &[], &[], 2, 2, 0)
+            .unwrap()
+            .is_empty());
+        let err = be.matmul_bias_relu(&[1.0; 5], &[1.0; 6], &[0.0; 2], 2, 3, 2);
+        assert!(matches!(err, Err(Error::Shape { .. })));
+        let err = be.matmul_bias_relu(&[1.0; 6], &[1.0; 6], &[0.0; 1], 2, 3, 2);
+        assert!(matches!(err, Err(Error::Shape { .. })));
+        let err = be.matmul_bias_relu(&[], &[], &[], usize::MAX, 2, 1);
+        assert!(matches!(err, Err(Error::Overflow)));
     }
 }

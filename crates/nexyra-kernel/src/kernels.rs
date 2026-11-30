@@ -320,6 +320,11 @@ pub const MATMUL32_TILE: u32 = 32;
 const MATMUL32_BK: u32 = 16;
 
 fn build_matmul32() -> Vec<u32> {
+    build_matmul32_impl(false)
+}
+
+/// `fused` が真なら binding 2 = bias、binding 3 = C で `relu(sum + bias[col])` を書く。
+fn build_matmul32_impl(fused: bool) -> Vec<u32> {
     const L: u32 = MATMUL32_LOCAL;
     const TILE: u32 = MATMUL32_TILE;
     const BK: u32 = MATMUL32_BK;
@@ -381,7 +386,12 @@ fn build_matmul32() -> Vec<u32> {
     };
     let buf_a = buffer(&mut b, 0);
     let buf_b = buffer(&mut b, 1);
-    let buf_c = buffer(&mut b, 2);
+    let (buf_bias, buf_c) = if fused {
+        let bias = buffer(&mut b, 2);
+        (Some(bias), buffer(&mut b, 3))
+    } else {
+        (None, buffer(&mut b, 2))
+    };
 
     let main = b.begin_function(void, fn_void);
     let entry = b.new_label();
@@ -512,7 +522,16 @@ fn build_matmul32() -> Vec<u32> {
             let row_n = b.imul(u32t, rows[h], n);
             let c_idx = b.iadd(u32t, row_n, cols[w]);
             let c_p = b.access_chain(sb_f32_ptr, buf_c, &[c0, c_idx]);
-            b.store(c_p, sums[h * 2 + w]);
+            let mut value = sums[h * 2 + w];
+            if let Some(bias) = buf_bias {
+                // 列ごとに bias[col] を読み、max(sum + bias, 0)（NaN は 0）。
+                let bp = b.access_chain(sb_f32_ptr, bias, &[c0, cols[w]]);
+                let bv = b.load(f32t, bp);
+                let biased = b.fadd(f32t, value, bv);
+                let pos = b.ford_greater_than(boolean, biased, zero_f);
+                value = b.select(f32t, pos, biased, zero_f);
+            }
+            b.store(c_p, value);
             b.branch(merge_l);
             b.place_label(merge_l);
         }
@@ -530,6 +549,16 @@ fn build_matmul32() -> Vec<u32> {
 /// ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
 pub fn matmul_f32_tile32() -> Vec<u32> {
     build_matmul32()
+}
+
+/// 融合カーネル `C[M,N] = relu(A[M,K] * B[K,N] + bias[N])`。32x32 タイル版と同じ構造。
+///
+/// - DescriptorSet 0: binding 0 = A、1 = B、2 = bias（長さ N）、3 = C。
+/// - Push constant `{ uint m; uint k; uint n; }`、`LocalSize = 16, 16, 1`、
+///   ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
+/// - 範囲内の出力だけ `max(sum + bias[col], 0)` を書く（NaN は 0）。
+pub fn matmul_bias_relu_f32() -> Vec<u32> {
+    build_matmul32_impl(true)
 }
 
 /// 行優先 f32 の行列積 `C[M,N] = A[M,K] * B[K,N]`（16x16 タイル・1 出力/スレッドの基準実装）。
@@ -835,6 +864,59 @@ mod tests {
         assert_eq!(insts.iter().filter(|(op, _)| *op == 245).count(), 5);
         assert_eq!(insts.iter().filter(|(op, _)| *op == 224).count(), 2);
         assert_eq!(matmul_f32_tile32(), matmul_f32_tile32());
+    }
+
+    #[test]
+    fn matmul_bias_relu_structure() {
+        let w = matmul_bias_relu_f32();
+        assert_eq!(w[0], MAGIC);
+        let insts = parse(&w);
+        let mut seen = HashSet::new();
+        for (op, o) in &insts {
+            if let Some(id) = result_id(*op, o) {
+                assert!(id != 0 && seen.insert(id), "duplicate id {id}");
+            }
+        }
+        assert_eq!(w[3], seen.iter().max().unwrap() + 1);
+        let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].1[1..], [17, MATMUL32_LOCAL, MATMUL32_LOCAL, 1]);
+        let sets = decorations(&insts, 34);
+        let mut binds = decorations(&insts, 33);
+        assert!(sets.iter().all(|(_, s)| *s == 0));
+        assert_eq!(sets.len(), 4);
+        binds.sort_by_key(|&(_, n)| n);
+        assert_eq!(
+            binds.iter().map(|&(_, n)| n).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        let mut offs: Vec<(u32, u32)> = insts
+            .iter()
+            .filter(|(op, o)| *op == 72 && o[2] == 35)
+            .map(|(_, o)| (o[1], o[3]))
+            .collect();
+        offs.sort_unstable();
+        assert_eq!(offs, vec![(0, 0), (0, 0), (1, 4), (2, 8)]);
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|(op, o)| *op == 59 && o[2] == 9)
+                .count(),
+            1
+        );
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 246).count(), 1);
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 245).count(), 5);
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 224).count(), 2);
+        let allowed: HashSet<u32> = [
+            14, 15, 16, 17, 19, 20, 21, 22, 23, 28, 29, 30, 32, 33, 43, 54, 56, 59, 61, 62, 65, 71,
+            72, 128, 129, 132, 133, 167, 169, 176, 186, 224, 245, 246, 247, 248, 249, 250, 253,
+        ]
+        .into();
+        for (op, _) in &insts {
+            assert!(allowed.contains(op), "unexpected opcode {op}");
+        }
+        assert_eq!(matmul_bias_relu_f32(), matmul_bias_relu_f32());
+        assert_ne!(matmul_bias_relu_f32(), matmul_f32_tile32());
     }
 
     #[test]
