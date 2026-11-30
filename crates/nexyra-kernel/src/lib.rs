@@ -2,10 +2,150 @@
 //!
 //! カーネル記述と起動インターフェース。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
+//! 将来の GPU カーネルの土台となる最小限の型だけを定義する。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use nexyra_core::{Error, Result};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-kernel";
+
+/// 3 次元のサイズ（グリッド数またはワークグループ内スレッド数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dim3 {
+    /// X 方向。
+    pub x: u32,
+    /// Y 方向。
+    pub y: u32,
+    /// Z 方向。
+    pub z: u32,
+}
+
+impl Dim3 {
+    /// 各次元を指定して生成する。
+    pub const fn new(x: u32, y: u32, z: u32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// 1 次元サイズ（`y = z = 1`）。
+    pub const fn linear(x: u32) -> Self {
+        Self { x, y: 1, z: 1 }
+    }
+
+    /// 総要素数。`u64` で計算するためオーバーフローしない。
+    pub const fn volume(self) -> u64 {
+        self.x as u64 * self.y as u64 * self.z as u64
+    }
+}
+
+/// カーネルの静的な記述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelDescriptor {
+    name: String,
+    workgroup_size: Dim3,
+}
+
+impl KernelDescriptor {
+    /// 記述を生成する。名前が空、またはワークグループサイズに 0 が含まれる場合は形状エラー。
+    pub fn new(name: impl Into<String>, workgroup_size: Dim3) -> Result<Self> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(Error::shape("kernel name must not be empty"));
+        }
+        if workgroup_size.volume() == 0 {
+            return Err(Error::shape("workgroup size must be non-zero"));
+        }
+        Ok(Self {
+            name,
+            workgroup_size,
+        })
+    }
+
+    /// カーネル名。
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// ワークグループ内のスレッド数。
+    pub fn workgroup_size(&self) -> Dim3 {
+        self.workgroup_size
+    }
+}
+
+/// カーネル起動時の構成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchConfig {
+    /// ワークグループ数（グリッドサイズ）。
+    pub grid: Dim3,
+    /// ワークグループ内のスレッド数。
+    pub workgroup: Dim3,
+}
+
+impl LaunchConfig {
+    /// 構成を生成する。どの次元も 0 であってはならない。
+    pub fn new(grid: Dim3, workgroup: Dim3) -> Result<Self> {
+        if grid.volume() == 0 || workgroup.volume() == 0 {
+            return Err(Error::shape("grid and workgroup must be non-zero"));
+        }
+        Ok(Self { grid, workgroup })
+    }
+
+    /// 1 次元で `elements` 個を処理するための構成。切り上げでグリッド数を決める。
+    ///
+    /// `elements == 0`、`workgroup_size == 0`、またはグリッド数が `u32` に収まらない場合はエラー。
+    pub fn for_elements(elements: usize, workgroup_size: u32) -> Result<Self> {
+        if elements == 0 || workgroup_size == 0 {
+            return Err(Error::shape("elements and workgroup size must be non-zero"));
+        }
+        let groups = elements.div_ceil(workgroup_size as usize);
+        let groups = u32::try_from(groups).map_err(|_| Error::Overflow)?;
+        Self::new(Dim3::linear(groups), Dim3::linear(workgroup_size))
+    }
+
+    /// 起動されるスレッドの総数。
+    pub const fn total_threads(&self) -> u64 {
+        self.grid.volume() * self.workgroup.volume()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dim3_volume() {
+        assert_eq!(Dim3::new(2, 3, 4).volume(), 24);
+        assert_eq!(Dim3::linear(7).volume(), 7);
+        assert!(Dim3::new(u32::MAX, u32::MAX, u32::MAX).volume() > 0);
+    }
+
+    #[test]
+    fn descriptor_validation() {
+        let d = KernelDescriptor::new("add", Dim3::linear(64)).unwrap();
+        assert_eq!(d.name(), "add");
+        assert_eq!(d.workgroup_size(), Dim3::linear(64));
+        assert!(KernelDescriptor::new("", Dim3::linear(64)).is_err());
+        assert!(KernelDescriptor::new("x", Dim3::new(8, 0, 1)).is_err());
+    }
+
+    #[test]
+    fn launch_config_for_elements() {
+        let c = LaunchConfig::for_elements(1000, 256).unwrap();
+        assert_eq!(c.grid, Dim3::linear(4));
+        assert_eq!(c.workgroup, Dim3::linear(256));
+        assert_eq!(c.total_threads(), 1024);
+        assert_eq!(LaunchConfig::for_elements(256, 256).unwrap().grid.x, 1);
+        assert!(LaunchConfig::for_elements(0, 256).is_err());
+        assert!(LaunchConfig::for_elements(10, 0).is_err());
+    }
+
+    #[test]
+    fn launch_config_rejects_zero() {
+        assert!(LaunchConfig::new(Dim3::new(0, 1, 1), Dim3::linear(1)).is_err());
+        assert!(LaunchConfig::new(Dim3::linear(1), Dim3::new(1, 0, 1)).is_err());
+        assert!(LaunchConfig::new(Dim3::linear(2), Dim3::linear(3)).is_ok());
+    }
+}
