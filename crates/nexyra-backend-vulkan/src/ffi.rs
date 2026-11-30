@@ -86,6 +86,7 @@ pub const SHADER_STAGE_COMPUTE: u32 = 0x20;
 pub const PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 pub const COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const COMMAND_BUFFER_ONE_TIME_SUBMIT: u32 = 0x1;
+pub const COMMAND_POOL_RESET_COMMAND_BUFFER: u32 = 0x2;
 pub const PIPELINE_STAGE_COMPUTE: u32 = 0x800;
 pub const PIPELINE_STAGE_HOST: u32 = 0x4000;
 pub const ACCESS_SHADER_WRITE: u32 = 0x40;
@@ -404,7 +405,6 @@ pub struct Fns {
     pub destroy_command_pool: unsafe extern "C" fn(Device, Handle, Alloc),
     pub allocate_command_buffers:
         unsafe extern "C" fn(Device, *const CommandBufferAllocateInfo, *mut CommandBuffer) -> i32,
-    pub free_command_buffers: unsafe extern "C" fn(Device, Handle, u32, *const CommandBuffer),
     pub create_buffer:
         unsafe extern "C" fn(Device, *const BufferCreateInfo, Alloc, *mut Handle) -> i32,
     pub destroy_buffer: unsafe extern "C" fn(Device, Handle, Alloc),
@@ -415,7 +415,6 @@ pub struct Fns {
     pub free_memory: unsafe extern "C" fn(Device, Handle, Alloc),
     pub bind_buffer_memory: unsafe extern "C" fn(Device, Handle, Handle, u64) -> i32,
     pub map_memory: unsafe extern "C" fn(Device, Handle, u64, u64, u32, *mut *mut c_void) -> i32,
-    pub unmap_memory: unsafe extern "C" fn(Device, Handle),
     pub create_descriptor_set_layout: unsafe extern "C" fn(
         Device,
         *const DescriptorSetLayoutCreateInfo,
@@ -471,6 +470,8 @@ pub struct Fns {
         unsafe extern "C" fn(Device, *const FenceCreateInfo, Alloc, *mut Handle) -> i32,
     pub destroy_fence: unsafe extern "C" fn(Device, Handle, Alloc),
     pub wait_for_fences: unsafe extern "C" fn(Device, u32, *const Handle, u32, u64) -> i32,
+    pub reset_fences: unsafe extern "C" fn(Device, u32, *const Handle) -> i32,
+    pub reset_command_buffer: unsafe extern "C" fn(CommandBuffer, u32) -> i32,
 }
 
 /// `dlopen` したローダ共有ライブラリ。Drop で `dlclose` する。
@@ -541,7 +542,6 @@ impl Library {
             create_command_pool: f!("vkCreateCommandPool"),
             destroy_command_pool: f!("vkDestroyCommandPool"),
             allocate_command_buffers: f!("vkAllocateCommandBuffers"),
-            free_command_buffers: f!("vkFreeCommandBuffers"),
             create_buffer: f!("vkCreateBuffer"),
             destroy_buffer: f!("vkDestroyBuffer"),
             get_buffer_memory_requirements: f!("vkGetBufferMemoryRequirements"),
@@ -549,7 +549,6 @@ impl Library {
             free_memory: f!("vkFreeMemory"),
             bind_buffer_memory: f!("vkBindBufferMemory"),
             map_memory: f!("vkMapMemory"),
-            unmap_memory: f!("vkUnmapMemory"),
             create_descriptor_set_layout: f!("vkCreateDescriptorSetLayout"),
             destroy_descriptor_set_layout: f!("vkDestroyDescriptorSetLayout"),
             create_pipeline_layout: f!("vkCreatePipelineLayout"),
@@ -573,6 +572,8 @@ impl Library {
             create_fence: f!("vkCreateFence"),
             destroy_fence: f!("vkDestroyFence"),
             wait_for_fences: f!("vkWaitForFences"),
+            reset_fences: f!("vkResetFences"),
+            reset_command_buffer: f!("vkResetCommandBuffer"),
         })
     }
 

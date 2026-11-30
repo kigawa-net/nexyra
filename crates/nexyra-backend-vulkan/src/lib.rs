@@ -16,7 +16,7 @@ mod ffi;
 
 use core::ffi::c_void;
 use core::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use nexyra_core::{Error, Result};
 
@@ -27,6 +27,12 @@ pub const CRATE_NAME: &str = "nexyra-backend-vulkan";
 
 /// 要素演算の dispatch で保証される X 方向ワークグループ数の下限（仕様上の最小値）。
 const MAX_GROUPS: u32 = 65_535;
+
+/// バッファプールのサイズクラス（バイト）。要求サイズはこの倍数に切り上げる。
+const SIZE_CLASS: usize = 4096;
+
+/// 待機中バッファの合計容量の上限。超える分は返却時に破棄する。
+const MAX_IDLE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Vulkan デバイスの情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +169,8 @@ pub struct VulkanBackend {
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     /// キューとコマンドプールは外部同期が必要なので、呼び出しを直列化する。
-    lock: Mutex<()>,
+    /// 再利用する descriptor set / command buffer / fence とバッファプールもここに置く。
+    state: Mutex<State>,
     /// 最後に宣言する（`Drop::drop` の後に解放される）。
     ctx: Context,
 }
@@ -272,7 +279,7 @@ impl VulkanBackend {
             matmul_pipeline: 0,
             mem_props,
             info,
-            lock: Mutex::new(()),
+            state: Mutex::new(State::default()),
             ctx,
         };
         backend.init(pd)?;
@@ -320,7 +327,7 @@ impl VulkanBackend {
         let pool_info = ffi::CommandPoolCreateInfo {
             s_type: ffi::ST_COMMAND_POOL_CREATE_INFO,
             p_next: ptr::null(),
-            flags: 0,
+            flags: ffi::COMMAND_POOL_RESET_COMMAND_BUFFER,
             queue_family_index: self.queue_family,
         };
         // SAFETY: device は有効、pool_info は有効なスタック上の構造体。
@@ -364,6 +371,215 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(&mm_code, 12)?;
         self.matmul_pipeline_layout = layout;
         self.matmul_pipeline = pipeline;
+        self.init_reusables()
+    }
+
+    /// 呼び出し間で再利用する descriptor pool + set、command buffer、fence を 1 つずつ作る。
+    fn init_reusables(&mut self) -> Result<()> {
+        let fns = self.ctx.fns;
+        let dev = self.device;
+        let set_layout = self.set_layout;
+        let command_pool = self.command_pool;
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+
+        let pool_size = ffi::DescriptorPoolSize {
+            descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 3,
+        };
+        let pool_info = ffi::DescriptorPoolCreateInfo {
+            s_type: ffi::ST_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 1,
+            p_pool_sizes: &pool_size,
+        };
+        // SAFETY: pool_info と pool_size は呼び出し中生存。
+        let r = unsafe {
+            (fns.create_descriptor_pool)(dev, &pool_info, ptr::null(), &mut st.descriptor_pool)
+        };
+        check(r, "vkCreateDescriptorPool")?;
+        let alloc = ffi::DescriptorSetAllocateInfo {
+            s_type: ffi::ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: st.descriptor_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &set_layout,
+        };
+        // SAFETY: pool は 1 set・3 storage buffer 分の容量で作成済み。set は pool と同時に解放される。
+        let r = unsafe { (fns.allocate_descriptor_sets)(dev, &alloc, &mut st.descriptor_set) };
+        check(r, "vkAllocateDescriptorSets")?;
+
+        let cb_alloc = ffi::CommandBufferAllocateInfo {
+            s_type: ffi::ST_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            command_pool,
+            level: ffi::COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        // SAFETY: command_pool は有効。&mut self により外部同期は満たされている。
+        // command buffer はプール破棄時に解放される。
+        let r = unsafe { (fns.allocate_command_buffers)(dev, &cb_alloc, &mut st.cmd) };
+        check(r, "vkAllocateCommandBuffers")?;
+
+        let fence_info = ffi::FenceCreateInfo {
+            s_type: ffi::ST_FENCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+        };
+        // SAFETY: fence_info は有効。
+        let r = unsafe { (fns.create_fence)(dev, &fence_info, ptr::null(), &mut st.fence) };
+        check(r, "vkCreateFence")
+    }
+
+    /// 呼び出しを直列化するロックを取る（poison は無視）。
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// バッファプールの統計のスナップショット。
+    ///
+    /// 実行中の呼び出しがあれば完了を待ってから返す。
+    pub fn pool_stats(&self) -> PoolStats {
+        self.lock_state().stats
+    }
+
+    /// `bytes`（> 0）以上の容量を持つバッファを取る。同じサイズクラスの待機中バッファが
+    /// あれば再利用し、なければ新規作成する。作成が OOM で失敗したら待機中を全部破棄して 1 回だけ再試行する。
+    fn acquire(&self, st: &mut State, bytes: usize) -> Result<PooledBuffer> {
+        let capacity = bytes
+            .div_ceil(SIZE_CLASS)
+            .checked_mul(SIZE_CLASS)
+            .ok_or(Error::Overflow)?;
+        if let Some(pos) = st.idle.iter().position(|b| b.capacity == capacity) {
+            let buf = st.idle.swap_remove(pos);
+            st.stats.buffers_reused += 1;
+            st.stats.buffers_idle -= 1;
+            st.stats.bytes_idle -= capacity as u64;
+            return Ok(buf);
+        }
+        let created = match self.create_buffer(capacity) {
+            Err(Error::OutOfMemory { .. }) if !st.idle.is_empty() => {
+                self.trim_idle(st);
+                self.create_buffer(capacity)?
+            }
+            other => other?,
+        };
+        st.stats.buffers_created += 1;
+        st.stats.buffers_live += 1;
+        st.stats.bytes_allocated += capacity as u64;
+        Ok(created)
+    }
+
+    /// バッファをプールへ返す。待機容量が上限を超える場合は破棄する。
+    fn release(&self, st: &mut State, buf: PooledBuffer) {
+        let cap = buf.capacity as u64;
+        if st.stats.bytes_idle + cap > MAX_IDLE_BYTES {
+            self.destroy_buffer(st, buf);
+            return;
+        }
+        st.stats.buffers_idle += 1;
+        st.stats.bytes_idle += cap;
+        st.idle.push(buf);
+    }
+
+    /// 待機中のバッファをすべて破棄する。
+    fn trim_idle(&self, st: &mut State) {
+        for buf in std::mem::take(&mut st.idle) {
+            st.stats.buffers_idle -= 1;
+            st.stats.bytes_idle -= buf.capacity as u64;
+            self.destroy_buffer(st, buf);
+        }
+    }
+
+    /// プール外にあるバッファ 1 本を破棄し、live / allocated 統計を更新する
+    /// （idle 統計は呼び出し側が処理済みの前提）。
+    fn destroy_buffer(&self, st: &mut State, buf: PooledBuffer) {
+        self.free_buffer(&buf);
+        st.stats.buffers_destroyed += 1;
+        st.stats.buffers_live -= 1;
+        st.stats.bytes_allocated -= buf.capacity as u64;
+    }
+
+    /// Vulkan オブジェクトを解放する（統計は触らない）。
+    fn free_buffer(&self, buf: &PooledBuffer) {
+        let f = &self.ctx.fns;
+        let dev = self.device;
+        // SAFETY: buffer と memory は self.device から作成したハンドルで、GPU は使用中でない
+        // （呼び出しはフェンス待ち後、または Drop が device_wait_idle 後）。0 は未作成として除外。
+        // メモリの解放はマップも暗黙に解除する。
+        unsafe {
+            if buf.buffer != 0 {
+                (f.destroy_buffer)(dev, buf.buffer, ptr::null());
+            }
+            if buf.memory != 0 {
+                (f.free_memory)(dev, buf.memory, ptr::null());
+            }
+        }
+    }
+
+    /// `capacity` バイトの storage buffer を作り、HOST_VISIBLE|HOST_COHERENT メモリを束縛してマップする。
+    fn create_buffer(&self, capacity: usize) -> Result<PooledBuffer> {
+        let f = &self.ctx.fns;
+        let dev = self.device;
+        let info = ffi::BufferCreateInfo {
+            s_type: ffi::ST_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: capacity as u64,
+            usage: ffi::BUFFER_USAGE_STORAGE,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut out = PooledBuffer {
+            buffer: 0,
+            memory: 0,
+            capacity,
+            mapped: ptr::null_mut(),
+        };
+        // SAFETY: dev は有効、info は有効なスタック上の構造体。
+        let r = unsafe { (f.create_buffer)(dev, &info, ptr::null(), &mut out.buffer) };
+        check(r, "vkCreateBuffer")?;
+        let result = self.back_buffer(&mut out);
+        if result.is_err() {
+            self.free_buffer(&out);
+        }
+        result.map(|()| out)
+    }
+
+    /// 作成済みの `out.buffer` にメモリを確保・束縛し、全体をマップする。失敗時は呼び出し側が解放する。
+    fn back_buffer(&self, out: &mut PooledBuffer) -> Result<()> {
+        let f = &self.ctx.fns;
+        let dev = self.device;
+        let mut req = ffi::MemoryRequirements::default();
+        // SAFETY: buffer は作成したばかりの有効なバッファ。
+        unsafe { (f.get_buffer_memory_requirements)(dev, out.buffer, &mut req) };
+        let type_index = self
+            .find_memory_type(req.memory_type_bits)
+            .ok_or(Error::Unsupported("no host-visible coherent memory type"))?;
+        let alloc = ffi::MemoryAllocateInfo {
+            s_type: ffi::ST_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: req.size,
+            memory_type_index: type_index,
+        };
+        // SAFETY: alloc は有効で、type_index は列挙済みのメモリタイプ。
+        let r = unsafe { (f.allocate_memory)(dev, &alloc, ptr::null(), &mut out.memory) };
+        if r != ffi::SUCCESS {
+            out.memory = 0;
+            return Err(Error::OutOfMemory {
+                requested: req.size as usize,
+            });
+        }
+        // SAFETY: buffer と memory は同じ device のもので、memory は req を満たすサイズ。未束縛。
+        let r = unsafe { (f.bind_buffer_memory)(dev, out.buffer, out.memory, 0) };
+        check(r, "vkBindBufferMemory")?;
+        let mut p: *mut c_void = ptr::null_mut();
+        // SAFETY: memory は HOST_VISIBLE で未マップ。範囲は全体。
+        let r = unsafe { (f.map_memory)(dev, out.memory, 0, ffi::WHOLE_SIZE, 0, &mut p) };
+        check(r, "vkMapMemory")?;
+        out.mapped = p.cast::<u8>();
         Ok(())
     }
 
@@ -451,7 +667,7 @@ impl VulkanBackend {
     /// GPU 上で `out[i] = a[i] + b[i]` を計算して返す。
     ///
     /// `a` と `b` の長さが違う場合は `Error::Shape`。長さ 0 は GPU を使わず空の結果を返す。
-    /// 呼び出しごとにバッファと descriptor set を作って解放する（パイプラインは再利用）。
+    /// バッファ・descriptor set・command buffer・fence はプールして再利用する（パイプラインも再利用）。
     pub fn add(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
         if a.len() != b.len() {
             return Err(Error::Shape {
@@ -471,17 +687,16 @@ impl VulkanBackend {
             ));
         }
 
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut call = Call::new(self);
-        call.create_buffers([bytes; 3])?;
-        call.write(0, a)?;
-        call.write(1, b)?;
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers([bytes; 3])?;
+        call.write(0, a);
+        call.write(1, b);
         call.record_and_submit(
             (self.pipeline, self.pipeline_layout),
             &count.to_ne_bytes(),
             [groups, 1, 1],
         )?;
-        call.read(2, n)
+        Ok(call.read(2, n))
     }
 
     /// GPU 上で行優先 f32 の行列積 `C[m,n] = A[m,k] * B[k,n]` を計算して返す。
@@ -493,7 +708,7 @@ impl VulkanBackend {
     /// - ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。どちらかが 65535 を超える場合は
     ///   `Error::Unsupported`。
     ///
-    /// 呼び出しごとにバッファと descriptor set を作って解放する（パイプラインは再利用）。
+    /// バッファ・descriptor set・command buffer・fence はプールして再利用する（パイプラインも再利用）。
     pub fn matmul(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
         let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
         let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
@@ -531,17 +746,16 @@ impl VulkanBackend {
         push[4..8].copy_from_slice(&k32.to_ne_bytes());
         push[8..12].copy_from_slice(&n32.to_ne_bytes());
 
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut call = Call::new(self);
-        call.create_buffers([a_bytes, b_bytes, c_bytes])?;
-        call.write(0, a)?;
-        call.write(1, b)?;
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers([a_bytes, b_bytes, c_bytes])?;
+        call.write(0, a);
+        call.write(1, b);
         call.record_and_submit(
             (self.matmul_pipeline, self.matmul_pipeline_layout),
             &push,
             [groups_x, groups_y, 1],
         )?;
-        call.read(2, mn)
+        Ok(call.read(2, mn))
     }
 }
 
@@ -556,6 +770,24 @@ impl Drop for VulkanBackend {
         // 先に device を idle にしてから、依存関係の逆順に破棄し、最後に device を破棄する。
         unsafe {
             (f.device_wait_idle)(d);
+        }
+        // 待機中バッファはデバイスより先に破棄する（呼び出し中のバッファは Call が返却済み）。
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let idle = std::mem::take(&mut st.idle);
+        let (fence, descriptor_pool) = (st.fence, st.descriptor_pool);
+        for buf in &idle {
+            self.free_buffer(buf);
+        }
+        let f = &self.ctx.fns;
+        // SAFETY: 上と同じ。device_wait_idle 済みで、バッファは破棄済み。
+        unsafe {
+            if fence != 0 {
+                (f.destroy_fence)(d, fence, ptr::null());
+            }
+            // set は pool と一緒に、command buffer は command pool と一緒に解放される。
+            if descriptor_pool != 0 {
+                (f.destroy_descriptor_pool)(d, descriptor_pool, ptr::null());
+            }
             for pipeline in [self.pipeline, self.matmul_pipeline] {
                 if pipeline != 0 {
                     (f.destroy_pipeline)(d, pipeline, ptr::null());
@@ -577,114 +809,108 @@ impl Drop for VulkanBackend {
     }
 }
 
-/// 1 回の `add` / `matmul` 呼び出しで使う一時オブジェクト。Drop で必ず解放する。
+/// プールが保持するバッファ 1 本。`VkBuffer` と `VkDeviceMemory` と容量（サイズクラス）を持ち、
+/// 作成時から `HOST_VISIBLE | HOST_COHERENT` のメモリを常時マップしている。
+struct PooledBuffer {
+    buffer: Handle,
+    memory: Handle,
+    /// バッファの実サイズ（バイト、`SIZE_CLASS` の倍数）。
+    capacity: usize,
+    /// マップ済みホストポインタ（`capacity` バイト有効）。
+    mapped: *mut u8,
+}
+
+/// プールの統計。`buffers_created` / `buffers_reused` / `buffers_destroyed` は累計、
+/// それ以外は現在値。常に `buffers_live == buffers_created - buffers_destroyed`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// これまでに新規作成したバッファ数（累計）。
+    pub buffers_created: u64,
+    /// プールから再利用した回数（累計）。
+    pub buffers_reused: u64,
+    /// 破棄したバッファ数（累計。上限超過での返却時破棄・OOM 時の整理を含む）。
+    pub buffers_destroyed: u64,
+    /// 現在存在するバッファ数（使用中 + 待機中）。
+    pub buffers_live: u64,
+    /// そのうち待機中（プール内）のバッファ数。
+    pub buffers_idle: u64,
+    /// 現在存在するバッファの合計バイト数（サイズクラス単位）。
+    pub bytes_allocated: u64,
+    /// そのうち待機中のバッファの合計バイト数。
+    pub bytes_idle: u64,
+}
+
+/// 呼び出しを直列化する Mutex の中身。キュー・コマンドプールと、再利用する
+/// descriptor set / command buffer / fence、バッファプールを持つ。
+#[derive(Default)]
+struct State {
+    /// サイズクラスごとに区別せず保持する待機中バッファ（容量一致で検索する）。
+    idle: Vec<PooledBuffer>,
+    stats: PoolStats,
+    descriptor_pool: Handle,
+    descriptor_set: Handle,
+    cmd: ffi::CommandBuffer,
+    fence: Handle,
+}
+
+impl Default for ffi::CommandBuffer {
+    fn default() -> Self {
+        Self::NULL
+    }
+}
+
+/// 1 回の `add` / `matmul` 呼び出し。ロックを保持し、取得したバッファを Drop でプールへ返す。
 struct Call<'a> {
     be: &'a VulkanBackend,
-    /// (buffer, memory)。0 は未作成。
-    bufs: [(Handle, Handle); 3],
-    pool: Handle,
-    fence: Handle,
-    cmd: ffi::CommandBuffer,
+    st: MutexGuard<'a, State>,
+    /// 取得中のバッファ（a, b, out の順）。
+    bufs: Vec<PooledBuffer>,
+    /// 各バッファの要求バイト数（descriptor の range に使う）。
+    sizes: [usize; 3],
 }
 
 impl<'a> Call<'a> {
-    fn new(be: &'a VulkanBackend) -> Self {
+    fn new(be: &'a VulkanBackend, st: MutexGuard<'a, State>) -> Self {
         Self {
             be,
-            bufs: [(0, 0); 3],
-            pool: 0,
-            fence: 0,
-            cmd: ffi::CommandBuffer::NULL,
+            st,
+            bufs: Vec::with_capacity(3),
+            sizes: [0; 3],
         }
     }
 
-    /// 3 つの storage buffer（a, b, out）を、それぞれ `sizes` バイトで作ってメモリを束縛する。
-    fn create_buffers(&mut self, sizes: [usize; 3]) -> Result<()> {
-        let f = &self.be.ctx.fns;
-        let dev = self.be.device;
-        for (i, &bytes) in sizes.iter().enumerate() {
-            let info = ffi::BufferCreateInfo {
-                s_type: ffi::ST_BUFFER_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                size: bytes as u64,
-                usage: ffi::BUFFER_USAGE_STORAGE,
-                sharing_mode: 0,
-                queue_family_index_count: 0,
-                p_queue_family_indices: ptr::null(),
-            };
-            let mut buf: Handle = 0;
-            // SAFETY: dev は有効、info は有効なスタック上の構造体。
-            let r = unsafe { (f.create_buffer)(dev, &info, ptr::null(), &mut buf) };
-            check(r, "vkCreateBuffer")?;
-            self.bufs[i].0 = buf;
-
-            let mut req = ffi::MemoryRequirements::default();
-            // SAFETY: buf は作成したばかりの有効なバッファ。
-            unsafe { (f.get_buffer_memory_requirements)(dev, buf, &mut req) };
-            let type_index = self
-                .be
-                .find_memory_type(req.memory_type_bits)
-                .ok_or(Error::Unsupported("no host-visible coherent memory type"))?;
-            let alloc = ffi::MemoryAllocateInfo {
-                s_type: ffi::ST_MEMORY_ALLOCATE_INFO,
-                p_next: ptr::null(),
-                allocation_size: req.size,
-                memory_type_index: type_index,
-            };
-            let mut mem: Handle = 0;
-            // SAFETY: alloc は有効で、type_index は列挙済みのメモリタイプ。
-            let r = unsafe { (f.allocate_memory)(dev, &alloc, ptr::null(), &mut mem) };
-            if r != ffi::SUCCESS {
-                return Err(Error::OutOfMemory {
-                    requested: req.size as usize,
-                });
-            }
-            self.bufs[i].1 = mem;
-            // SAFETY: buf と mem は同じ device のもので、mem は req を満たすサイズ。未束縛。
-            let r = unsafe { (f.bind_buffer_memory)(dev, buf, mem, 0) };
-            check(r, "vkBindBufferMemory")?;
+    /// 3 つの storage buffer（a, b, out）を、それぞれ `sizes` バイト以上でプールから取る。
+    fn acquire_buffers(&mut self, sizes: [usize; 3]) -> Result<()> {
+        self.sizes = sizes;
+        for &bytes in &sizes {
+            let buf = self.be.acquire(&mut self.st, bytes)?;
+            self.bufs.push(buf);
         }
         Ok(())
     }
 
-    /// バッファ `slot` にデータを書き込む（HOST_COHERENT なので flush 不要）。
-    fn write(&self, slot: usize, data: &[f32]) -> Result<()> {
-        let f = &self.be.ctx.fns;
-        let dev = self.be.device;
-        let mem = self.bufs[slot].1;
-        let mut p: *mut c_void = ptr::null_mut();
-        // SAFETY: mem は HOST_VISIBLE で未マップ。範囲は全体。
-        let r = unsafe { (f.map_memory)(dev, mem, 0, ffi::WHOLE_SIZE, 0, &mut p) };
-        check(r, "vkMapMemory")?;
-        // SAFETY: マップ領域は少なくとも data.len() * 4 バイトあり（バッファ作成時のサイズ）、
-        // data とは別の割り当てなので重ならない。f32 は 4 バイト境界（マップは十分整列）。
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<f32>(), data.len());
-            (f.unmap_memory)(dev, mem);
-        }
-        Ok(())
+    /// バッファ `slot` にデータを書き込む（常時マップ・HOST_COHERENT なので flush 不要）。
+    fn write(&self, slot: usize, data: &[f32]) {
+        let b = &self.bufs[slot];
+        debug_assert!(data.len() * 4 <= b.capacity);
+        // SAFETY: mapped は capacity バイト有効なマップ済み領域で、data.len() * 4 <= capacity
+        // （要求サイズを切り上げた容量）。data とは別の割り当てなので重ならない。
+        // マップ先は 64 バイト以上に整列しており f32 に十分。
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), b.mapped.cast::<f32>(), data.len()) };
     }
 
     /// バッファ `slot` から `n` 要素を読み出す。
-    fn read(&self, slot: usize, n: usize) -> Result<Vec<f32>> {
-        let f = &self.be.ctx.fns;
-        let dev = self.be.device;
-        let mem = self.bufs[slot].1;
-        let mut p: *mut c_void = ptr::null_mut();
-        // SAFETY: mem は HOST_VISIBLE で未マップ。
-        let r = unsafe { (f.map_memory)(dev, mem, 0, ffi::WHOLE_SIZE, 0, &mut p) };
-        check(r, "vkMapMemory")?;
+    fn read(&self, slot: usize, n: usize) -> Vec<f32> {
+        let b = &self.bufs[slot];
+        debug_assert!(n * 4 <= b.capacity);
         let mut out = vec![0.0f32; n];
-        // SAFETY: マップ領域は n * 4 バイト以上。out は別の割り当て。
-        unsafe {
-            ptr::copy_nonoverlapping(p.cast::<f32>(), out.as_mut_ptr(), n);
-            (f.unmap_memory)(dev, mem);
-        }
-        Ok(out)
+        // SAFETY: mapped は capacity >= n * 4 バイト有効。out は別の割り当て。
+        // 呼び出しはフェンス待ちの後なので GPU の書き込みはホストから可視。
+        unsafe { ptr::copy_nonoverlapping(b.mapped.cast::<f32>(), out.as_mut_ptr(), n) };
+        out
     }
 
-    /// descriptor set・command buffer・fence を用意して dispatch し、完了を待つ。
+    /// 再利用する descriptor set を書き換え、command buffer を記録し直して dispatch、完了を待つ。
     fn record_and_submit(
         &mut self,
         (pipeline, layout): (Handle, Handle),
@@ -694,40 +920,15 @@ impl<'a> Call<'a> {
         let be = self.be;
         let f = &be.ctx.fns;
         let dev = be.device;
-
-        // descriptor pool と set。
-        let pool_size = ffi::DescriptorPoolSize {
-            descriptor_type: ffi::DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: 3,
-        };
-        let pool_info = ffi::DescriptorPoolCreateInfo {
-            s_type: ffi::ST_DESCRIPTOR_POOL_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            max_sets: 1,
-            pool_size_count: 1,
-            p_pool_sizes: &pool_size,
-        };
-        // SAFETY: pool_info と pool_size は呼び出し中生存。
-        let r = unsafe { (f.create_descriptor_pool)(dev, &pool_info, ptr::null(), &mut self.pool) };
-        check(r, "vkCreateDescriptorPool")?;
-        let alloc = ffi::DescriptorSetAllocateInfo {
-            s_type: ffi::ST_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            descriptor_pool: self.pool,
-            descriptor_set_count: 1,
-            p_set_layouts: &be.set_layout,
-        };
-        let mut set: Handle = 0;
-        // SAFETY: pool は 1 set・3 storage buffer 分の容量で作成済み。set は pool と同時に解放される。
-        let r = unsafe { (f.allocate_descriptor_sets)(dev, &alloc, &mut set) };
-        check(r, "vkAllocateDescriptorSets")?;
+        let set = self.st.descriptor_set;
+        let cmd = self.st.cmd;
+        let fence = self.st.fence;
 
         let buf_infos: [ffi::DescriptorBufferInfo; 3] =
             core::array::from_fn(|i| ffi::DescriptorBufferInfo {
-                buffer: self.bufs[i].0,
+                buffer: self.bufs[i].buffer,
                 offset: 0,
-                range: ffi::WHOLE_SIZE,
+                range: self.sizes[i] as u64,
             });
         let writes: [ffi::WriteDescriptorSet; 3] =
             core::array::from_fn(|i| ffi::WriteDescriptorSet {
@@ -742,21 +943,9 @@ impl<'a> Call<'a> {
                 p_buffer_info: &buf_infos[i],
                 p_texel_buffer_view: ptr::null(),
             });
-        // SAFETY: writes は 3 要素で、参照する buf_infos は呼び出し中生存。
+        // SAFETY: set は有効で、前回の submit はフェンス待ちで完了済み（lock 下で直列）なので
+        // GPU は set を使っていない。writes は 3 要素で、参照する buf_infos は呼び出し中生存。
         unsafe { (f.update_descriptor_sets)(dev, 3, writes.as_ptr(), 0, ptr::null()) };
-
-        // command buffer。
-        let cb_alloc = ffi::CommandBufferAllocateInfo {
-            s_type: ffi::ST_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            command_pool: be.command_pool,
-            level: ffi::COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-        };
-        // SAFETY: command_pool は有効。lock により外部同期は満たされている。
-        let r = unsafe { (f.allocate_command_buffers)(dev, &cb_alloc, &mut self.cmd) };
-        check(r, "vkAllocateCommandBuffers")?;
-        let cmd = self.cmd;
 
         let begin = ffi::CommandBufferBeginInfo {
             s_type: ffi::ST_COMMAND_BUFFER_BEGIN_INFO,
@@ -770,10 +959,12 @@ impl<'a> Call<'a> {
             src_access_mask: ffi::ACCESS_SHADER_WRITE,
             dst_access_mask: ffi::ACCESS_HOST_READ,
         };
-        // SAFETY: cmd は初期状態の primary command buffer。pipeline / layout / set は有効で、
-        // push constant は layout の range（offset 0、size = push.len()）に一致する。
+        // SAFETY: cmd は RESET_COMMAND_BUFFER フラグ付きプールから確保した primary command
+        // buffer で、前回の実行は完了済み。pipeline / layout / set は有効で、push constant は
+        // layout の range（offset 0、size = push.len()）に一致する。lock により外部同期済み。
         // barrier は shader 書き込みをホスト読み出しに可視化する。
         let r = unsafe {
+            check((f.reset_command_buffer)(cmd, 0), "vkResetCommandBuffer")?;
             check(
                 (f.begin_command_buffer)(cmd, &begin),
                 "vkBeginCommandBuffer",
@@ -814,15 +1005,9 @@ impl<'a> Call<'a> {
         };
         check(r, "vkEndCommandBuffer")?;
 
-        let fence_info = ffi::FenceCreateInfo {
-            s_type: ffi::ST_FENCE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-        };
-        // SAFETY: fence_info は有効。
-        let r = unsafe { (f.create_fence)(dev, &fence_info, ptr::null(), &mut self.fence) };
-        check(r, "vkCreateFence")?;
-
+        // SAFETY: fence は有効で、前回の wait で完了済み（または未使用）。キューへ未投入。
+        let r = unsafe { (f.reset_fences)(dev, 1, &fence) };
+        check(r, "vkResetFences")?;
         let submit = ffi::SubmitInfo {
             s_type: ffi::ST_SUBMIT_INFO,
             p_next: ptr::null(),
@@ -835,39 +1020,20 @@ impl<'a> Call<'a> {
             p_signal_semaphores: ptr::null(),
         };
         // SAFETY: queue は有効で lock により外部同期済み。cmd は記録済み、fence は未シグナル。
-        let r = unsafe { (f.queue_submit)(be.queue, 1, &submit, self.fence) };
+        let r = unsafe { (f.queue_submit)(be.queue, 1, &submit, fence) };
         check(r, "vkQueueSubmit")?;
         // SAFETY: fence は有効。無期限に待つ。
-        let r = unsafe { (f.wait_for_fences)(dev, 1, &self.fence, 1, u64::MAX) };
+        let r = unsafe { (f.wait_for_fences)(dev, 1, &fence, 1, u64::MAX) };
         check(r, "vkWaitForFences")
     }
 }
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        let f = &self.be.ctx.fns;
-        let dev = self.be.device;
-        // SAFETY: すべて self.be.device から作成したハンドルで、0/NULL は未作成として除外。
-        // 呼び出しは fence 待ちの後（または未投入）なので GPU は使用中でない。
-        // descriptor set は pool と一緒に解放される。
-        unsafe {
-            if self.fence != 0 {
-                (f.destroy_fence)(dev, self.fence, ptr::null());
-            }
-            if !self.cmd.is_null() {
-                (f.free_command_buffers)(dev, self.be.command_pool, 1, &self.cmd);
-            }
-            if self.pool != 0 {
-                (f.destroy_descriptor_pool)(dev, self.pool, ptr::null());
-            }
-            for &(buf, mem) in &self.bufs {
-                if buf != 0 {
-                    (f.destroy_buffer)(dev, buf, ptr::null());
-                }
-                if mem != 0 {
-                    (f.free_memory)(dev, mem, ptr::null());
-                }
-            }
+        // 呼び出しの成否に関わらず、取得したバッファをプールへ返す。
+        // 返却時点で GPU は使用中でない（fence 待ちの後、または未投入）。
+        for buf in self.bufs.drain(..) {
+            self.be.release(&mut self.st, buf);
         }
     }
 }
@@ -956,6 +1122,91 @@ mod tests {
         // 別の入力でも正しい（前回の結果が残らない）。
         let (c, d) = data(65, 9.0);
         assert_eq!(be.add(&c, &d).unwrap(), cpu_add(&c, &d));
+    }
+
+    #[test]
+    fn pool_reuses_buffers_for_same_size() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            assert_eq!(be.pool_stats(), PoolStats::default());
+            let (a, b) = data(1024, 2.0);
+            let want = cpu_add(&a, &b);
+            assert_eq!(be.add(&a, &b).unwrap(), want);
+            let first = be.pool_stats();
+            assert_eq!(first.buffers_created, 3);
+            assert_eq!(first.buffers_reused, 0);
+            for _ in 0..9 {
+                assert_eq!(be.add(&a, &b).unwrap(), want);
+            }
+            let s = be.pool_stats();
+            assert_eq!(s.buffers_created, 3, "no new buffers for same size");
+            assert_eq!(s.buffers_reused, 27);
+            assert_eq!(s.buffers_live, 3);
+            assert_eq!(s.buffers_idle, 3);
+            assert_eq!(s.bytes_allocated, 3 * 4096);
+            assert_eq!(s.bytes_idle, s.bytes_allocated);
+        });
+    }
+
+    #[test]
+    fn pool_allocates_for_new_size_and_stats_are_consistent() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let (a, b) = data(1024, 2.0); // 4096 バイト = 1 クラス
+            be.add(&a, &b).unwrap();
+            let (c, d) = data(2048, 3.0); // 8192 バイト = 別クラス
+            assert_eq!(be.add(&c, &d).unwrap(), cpu_add(&c, &d));
+            let s = be.pool_stats();
+            assert_eq!(s.buffers_created, 6);
+            assert_eq!(s.buffers_reused, 0);
+            assert_eq!(s.bytes_allocated, 3 * 4096 + 3 * 8192);
+            // 同じクラスに収まる別サイズ（1000 要素 = 4000 バイト → 4096）は再利用される。
+            let (e, g) = data(1000, 4.0);
+            assert_eq!(be.add(&e, &g).unwrap(), cpu_add(&e, &g));
+            let s2 = be.pool_stats();
+            assert_eq!(s2.buffers_created, 6);
+            assert_eq!(s2.buffers_reused, 3);
+            for s in [s, s2] {
+                assert_eq!(s.buffers_live, s.buffers_created - s.buffers_destroyed);
+                assert_eq!(s.buffers_idle, s.buffers_live, "all returned after calls");
+                assert_eq!(s.bytes_idle, s.bytes_allocated);
+            }
+        });
+    }
+
+    #[test]
+    fn pool_survives_errors_and_alternating_ops() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let (m, k, n) = (20, 30, 25);
+            let ma = mat(m * k, 3);
+            let mb = mat(k * n, 4);
+            let want_mm = cpu_matmul(&ma, &mb, m, k, n);
+            let (a, b) = data(m * k, 1.0);
+            for _ in 0..5 {
+                assert_close(&be.matmul(&ma, &mb, m, k, n).unwrap(), &want_mm, "mm");
+                assert_eq!(be.add(&a, &b).unwrap(), cpu_add(&a, &b));
+            }
+            // 検証エラー・空入力はバッファを消費しない。
+            let before = be.pool_stats();
+            assert!(be.add(&[1.0], &[]).is_err());
+            assert_eq!(be.add(&[], &[]).unwrap(), Vec::<f32>::new());
+            assert_eq!(be.pool_stats(), before);
+            // エラー後も、返却済みバッファで正しく動く。
+            assert_eq!(be.add(&a, &b).unwrap(), cpu_add(&a, &b));
+            let s = be.pool_stats();
+            assert_eq!(s.buffers_live, s.buffers_created - s.buffers_destroyed);
+            assert_eq!(s.buffers_idle, s.buffers_live);
+            // 再利用したバッファに前回の内容が残っていても結果に影響しない。
+            let zeros = vec![0.0f32; m * k];
+            assert_eq!(be.add(&zeros, &zeros).unwrap(), zeros);
+        });
     }
 
     #[test]
