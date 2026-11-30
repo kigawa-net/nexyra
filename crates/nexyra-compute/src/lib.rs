@@ -1,11 +1,169 @@
 //! # nexyra-compute
 //!
-//! 計算バックエンドの抽象（Device・Buffer・Queue）。
+//! 計算バックエンドの抽象を提供する。デバイスの識別と、Phase 1 で必要になる
+//! FP32 演算のインターフェースだけを定義する。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
-//! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
+//! 具体的な実装は `nexyra-backend-cpu` などのバックエンドクレートが持つ。
+//! 演算はすべて連続した `f32` スライスを受け取り、結果を呼び出し側の
+//! 出力スライスへ書き込む。形状は引数で明示する。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use core::fmt;
+
+use nexyra_core::Result;
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-compute";
+
+/// デバイスの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceKind {
+    /// 汎用 CPU。
+    Cpu,
+    /// Vulkan Compute。
+    Vulkan,
+    /// NVIDIA CUDA。
+    Cuda,
+    /// Intel Level Zero。
+    LevelZero,
+    /// AMD HIP。
+    Hip,
+}
+
+/// 演算を実行するデバイス。
+///
+/// `index` は同一種類のデバイス内での番号（GPU 0, GPU 1 など）。CPU は常に 0。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Device {
+    kind: DeviceKind,
+    index: u32,
+}
+
+impl Device {
+    /// CPU デバイス。
+    pub const CPU: Self = Self {
+        kind: DeviceKind::Cpu,
+        index: 0,
+    };
+
+    /// デバイスを生成する。CPU 以外は `index` で個体を指定する。
+    pub const fn new(kind: DeviceKind, index: u32) -> Self {
+        Self { kind, index }
+    }
+
+    /// デバイスの種類。
+    pub const fn kind(self) -> DeviceKind {
+        self.kind
+    }
+
+    /// 同一種類内での番号。
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            DeviceKind::Cpu => write!(f, "cpu"),
+            other => write!(f, "{other:?}:{}", self.index),
+        }
+    }
+}
+
+/// 計算バックエンド。
+///
+/// すべての演算は FP32 の連続スライスを対象とする。入力長・出力長が
+/// 引数の形状と一致しない場合は `nexyra_core::Error::Shape` を返す。
+/// 実装はスレッド間で共有できること（`Send + Sync`）。
+pub trait Backend: Send + Sync {
+    /// このバックエンドが実行するデバイス。
+    fn device(&self) -> Device;
+
+    /// 実装名（例: "cpu-scalar"）。
+    fn name(&self) -> &'static str;
+
+    /// 未完了の非同期処理を完了させる。CPU 実装では何もしない。
+    fn synchronize(&self) -> Result<()>;
+
+    /// 要素ごとの加算。`a`、`b`、`out` は同じ長さでなければならない。
+    fn add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// 要素ごとの減算。`a`、`b`、`out` は同じ長さでなければならない。
+    fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// 要素ごとの乗算。`a`、`b`、`out` は同じ長さでなければならない。
+    fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// 要素ごとの除算。`a`、`b`、`out` は同じ長さでなければならない。
+    fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// 行列積 `out[m, n] = a[m, k] * b[k, n]`。
+    ///
+    /// 入力は行優先で連続していること。
+    fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()>;
+
+    /// 転置。`a[rows, cols]` から `out[cols, rows]` を作る。
+    fn transpose(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()>;
+
+    /// 全要素の和。
+    fn sum(&self, a: &[f32]) -> Result<f32>;
+
+    /// 全要素の平均。空スライスは形状エラー。
+    fn mean(&self, a: &[f32]) -> Result<f32>;
+
+    /// 全要素の最大値。空スライスは形状エラー。
+    fn max(&self, a: &[f32]) -> Result<f32>;
+
+    /// ReLU。
+    fn relu(&self, a: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// SiLU（`x * sigmoid(x)`）。
+    fn silu(&self, a: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// GELU（tanh 近似）。
+    ///
+    /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`
+    fn gelu(&self, a: &[f32], out: &mut [f32]) -> Result<()>;
+
+    /// 行ごとの softmax。`a[rows, cols]` を正規化して `out` に書く。
+    ///
+    /// 数値安定性のため、各行の最大値を引いてから指数を取る。
+    fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()>;
+
+    /// RMSNorm。`x[rows, cols]` を `weight[cols]` で正規化する。
+    ///
+    /// `out = x / sqrt(mean(x^2) + eps) * weight`
+    fn rms_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()>;
+
+    /// LayerNorm。`x[rows, cols]` を `weight[cols]`・`bias[cols]` で正規化する。
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()>;
+}
