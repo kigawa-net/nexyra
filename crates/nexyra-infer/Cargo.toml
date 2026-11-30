@@ -20,3 +20,8 @@ nexyra-router.workspace = true
 nexyra-lm.workspace = true
 nexyra-memory.workspace = true
 nexyra-tokenizer.workspace = true
+nexyra-compute.workspace = true
+nexyra-autograd.workspace = true
+
+[dev-dependencies]
+nexyra-backend-cpu.workspace = true

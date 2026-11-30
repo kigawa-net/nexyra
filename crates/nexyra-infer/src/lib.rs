@@ -6,6 +6,7 @@
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-infer";
@@ -13,3 +14,7 @@ pub const CRATE_NAME: &str = "nexyra-infer";
 mod sampler;
 
 pub use sampler::{greedy, Sampler, SamplingConfig};
+
+mod generate;
+
+pub use generate::{GenerateConfig, Generator};
