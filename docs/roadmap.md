@@ -171,6 +171,8 @@
   `nexyra-scheduler`）
 - ランタイムの再計画（ノード離脱・期限切れで配置を計算し直し、失敗時は旧配置を保持。
   `nexyra-runtime`）
+- リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
+  `nexyra-collective`）
 - ローカルストレージ抽象（`Store` / `LocalStore`、原子的書き込み）
 - チェックポイント形式 v1（名前付き f32 テンソル、リトルエンディアン、CRC-32）
 
@@ -178,7 +180,7 @@
 
 - 多重化・フロー制御・テンソルのチャンク転送
 - 公開鍵認証と暗号化
-- 分散テンソルと集合通信（AllReduce / AllGather / Broadcast）
+- 分散テンソル（分割・再配置）と、集合通信の実トランスポートへの接続
 - 2 ノード以上の分散学習と障害復旧
 
 **成果物**
