@@ -3,7 +3,7 @@
 各フェーズは「成果物」と「完了条件」で定義します。完了条件を満たすまで次フェーズに進みません。
 進捗はこのファイルと README の表を更新して管理します。
 
-## Phase 0 — 骨格（進行中）
+## Phase 0 — 骨格（完了）
 
 **成果物**
 
@@ -17,7 +17,21 @@
 - CI が main への push と PR で green
 - `scripts/check-no-external-deps.sh` が `Cargo.lock` に外部依存を検出しない
 
-## Phase 1 — Core / Tensor
+## Phase 1 — Core / Tensor（進行中）
+
+実装済み:
+
+- `DType`（6 種の定義）・`Shape`・`Strides`・`Tensor`（F32、offset と strides によるビュー）
+- `HostAllocator`（free-list・アラインメント・二重解放検出・統計）
+- `CpuBackend`（要素演算・matmul・転置・リダクション・活性化・softmax・RMSNorm・LayerNorm）
+- 単体テスト 48 件
+
+未着手:
+
+- CPU SIMD カーネル
+- 量子化（INT8 / INT4）
+- Kernel Fusion
+- ベンチマーク
 
 **成果物**
 
