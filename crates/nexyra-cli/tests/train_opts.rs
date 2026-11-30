@@ -228,3 +228,103 @@ fn cli_run_prints_summary_and_exit_codes() {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     assert_eq!(run(&bad, &mut o, &mut e), 2);
 }
+
+fn with_val(tmp: &TempDir) -> TrainArgs {
+    let mut a = small_args(tmp);
+    let val = tmp.path().join("val.txt");
+    std::fs::write(&val, "nexyra learns to predict the next token. ".repeat(10)).unwrap();
+    a.val_corpus = Some(val);
+    a
+}
+
+#[test]
+fn validation_reports_losses_and_saves_best() {
+    let tmp = TempDir::new();
+    let mut a = with_val(&tmp);
+    a.val_every = 2;
+    a.save_best = true;
+    let s = run_train(&a).unwrap();
+    let steps: Vec<usize> = s.val_losses.iter().map(|x| x.0).collect();
+    assert_eq!(steps, vec![2, 4, 5]);
+    let best = s
+        .val_losses
+        .iter()
+        .map(|x| x.1)
+        .fold(f32::INFINITY, f32::min);
+    assert_eq!(s.best_val.unwrap().1, best);
+    assert!(s.saved_best);
+    assert!(a.out.join("model.best.ckpt").is_file());
+    assert!(a.out.join(CHECKPOINT_FILE).is_file());
+}
+
+#[test]
+fn validation_without_save_best_writes_no_best_ckpt() {
+    let tmp = TempDir::new();
+    let a = with_val(&tmp); // val_every = 0 → 最終のみ
+    let s = run_train(&a).unwrap();
+    assert_eq!(s.val_losses.len(), 1);
+    assert_eq!(s.val_losses[0].0, a.steps);
+    assert!(!s.saved_best);
+    assert!(!a.out.join("model.best.ckpt").exists());
+}
+
+#[test]
+fn cli_prints_val_and_rejects_orphan_options() {
+    let tmp = TempDir::new();
+    let a = with_val(&tmp);
+    let strs = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = [
+            "train",
+            "--corpus",
+            a.corpus.to_str().unwrap(),
+            "--out",
+            a.out.to_str().unwrap(),
+            "--vocab",
+            "256",
+            "--hidden",
+            "16",
+            "--layers",
+            "1",
+            "--heads",
+            "2",
+            "--seq-len",
+            "8",
+            "--batch",
+            "1",
+            "--steps",
+            "4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&strs(&["--save-best"]), &mut out, &mut err);
+    assert_eq!(code, 2);
+    assert!(!a.out.join("model.best.ckpt").exists());
+
+    let val = a.val_corpus.as_ref().unwrap().to_str().unwrap().to_string();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(
+        &strs(&["--val-corpus", &val, "--val-every", "2", "--save-best"]),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8(out).unwrap();
+    eprintln!("{text}");
+    assert!(text.contains("val loss @ step 2"));
+    assert!(text.contains("best val loss:"));
+    assert!(a.out.join("model.best.ckpt").is_file());
+}
+
+#[test]
+fn too_short_val_corpus_is_runtime_error() {
+    let tmp = TempDir::new();
+    let mut a = with_val(&tmp);
+    std::fs::write(a.val_corpus.as_ref().unwrap(), "abc").unwrap();
+    a.steps = 2;
+    assert!(matches!(run_train(&a), Err(CliError::Runtime(_))));
+}

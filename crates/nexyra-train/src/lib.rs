@@ -19,7 +19,7 @@ mod trainer;
 pub use dataset::{Batch, Sample, TokenDataset};
 pub use nexyra_core::{Error, Result};
 pub use nexyra_optimizer::LrSchedule;
-pub use trainer::{TrainConfig, TrainReport, Trainer};
+pub use trainer::{EvalReport, TrainConfig, TrainReport, Trainer, ValidationConfig};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-train";

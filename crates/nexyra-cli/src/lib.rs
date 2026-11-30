@@ -13,6 +13,7 @@
 //! | `config` | [`LmConfig`](nexyra_lm::LmConfig)。形式は [`config`] モジュール参照 |
 //! | `tokenizer.bpe` | `BpeTokenizer::save` の出力 |
 //! | `model.ckpt` | `Trainer::save`（`LocalStore` 経由）の全パラメータ |
+//! | `model.best.ckpt` | `--save-best` 時のみ。検証損失が最良だった時点の重み |
 //!
 //! `generate` は同じ 3 ファイルを読む。
 
@@ -34,7 +35,7 @@ use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
 use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
-use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer};
+use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer, ValidationConfig};
 
 pub use args::{parse_args, Command, GenerateArgs, ScheduleKind, ServeArgs, TrainArgs, USAGE};
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
@@ -48,6 +49,8 @@ pub const CONFIG_FILE: &str = "config";
 pub const TOKENIZER_FILE: &str = "tokenizer.bpe";
 /// モデルディレクトリ内の重みファイル名。
 pub const CHECKPOINT_FILE: &str = "model.ckpt";
+/// `--save-best` が書くベスト重みのファイル名。
+pub const BEST_CHECKPOINT_FILE: &str = "model.best.ckpt";
 
 /// [`run_train`] の結果。
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +69,12 @@ pub struct TrainSummary {
     pub losses: Vec<f32>,
     /// 既存の checkpoint から再開したか。
     pub resumed: bool,
+    /// `(ステップ, 検証損失)`。`--val-corpus` が無ければ空。
+    pub val_losses: Vec<(usize, f32)>,
+    /// 検証損失が最小だった `(ステップ, 値)`（同値なら最初）。検証なしは `None`。
+    pub best_val: Option<(usize, f32)>,
+    /// `model.best.ckpt` を書いたか。
+    pub saved_best: bool,
 }
 
 /// [`run_generate`] の結果。
@@ -128,6 +137,11 @@ pub fn run_train_logged(
     let log_err = |e: std::io::Error| CliError::Runtime(Error::io(format!("log: {e}")));
     let corpus = std::fs::read_to_string(&args.corpus)
         .map_err(|e| io_err("read corpus", &args.corpus, &e))?;
+
+    let val_text = match &args.val_corpus {
+        Some(p) => Some(std::fs::read_to_string(p).map_err(|e| io_err("read val corpus", p, &e))?),
+        None => None,
+    };
 
     let resuming = args.resume && args.out.join(CHECKPOINT_FILE).is_file();
     if args.resume && !resuming {
@@ -222,7 +236,39 @@ pub fn run_train_logged(
         schedule: lr_schedule(args),
         max_grad_norm: args.max_grad_norm,
     })?;
-    let report = trainer.run(&mut graph, &CpuBackend::new(), &lm, &dataset, fixed_len)?;
+    let val_dataset = match &val_text {
+        Some(t) => Some(TokenDataset::from_text(&tokenizer, t)?),
+        None => None,
+    };
+    let validation = (args.val_every > 0).then_some(ValidationConfig {
+        every: args.val_every,
+    });
+    // on_eval から保存するため、trainer 本体とは別に保存用のコピーを持つ。
+    let saver = trainer.clone();
+    let mut best_val: Option<(usize, f32)> = None;
+    let mut saved_best = false;
+    let report = trainer.run_with_validation(
+        &mut graph,
+        &CpuBackend::new(),
+        &lm,
+        &dataset,
+        val_dataset.as_ref(),
+        fixed_len,
+        validation.as_ref(),
+        |step, g, loss| {
+            // strictly less のときだけ更新する（初回は常に更新）。
+            if best_val.map_or(true, |(_, b)| loss < b) {
+                best_val = Some((step, loss));
+                if args.save_best {
+                    std::fs::create_dir_all(&args.out)
+                        .map_err(|e| io_err("create", &args.out, &e))?;
+                    saver.save(g, &lm, &LocalStore::new(&args.out), BEST_CHECKPOINT_FILE)?;
+                    saved_best = true;
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     std::fs::create_dir_all(&args.out).map_err(|e| io_err("create", &args.out, &e))?;
     let config_path = args.out.join(CONFIG_FILE);
@@ -239,6 +285,9 @@ pub fn run_train_logged(
         out_dir: args.out.clone(),
         losses: report.losses,
         resumed: resuming,
+        val_losses: report.val_losses,
+        best_val,
+        saved_best,
     })
 }
 
@@ -348,6 +397,15 @@ fn execute(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
             let every = (n / 4).max(1);
             for i in (every..n.saturating_sub(1)).step_by(every) {
                 writeln!(out, "loss @ step {}: {:.4}", i + 1, s.losses[i]).map_err(write_err)?;
+            }
+            for (step, v) in &s.val_losses {
+                writeln!(out, "val loss @ step {step}: {v:.4}").map_err(write_err)?;
+            }
+            if let Some((step, v)) = s.best_val {
+                writeln!(out, "best val loss: {v:.4} (step {step})").map_err(write_err)?;
+                if s.saved_best {
+                    writeln!(out, "best checkpoint: {BEST_CHECKPOINT_FILE}").map_err(write_err)?;
+                }
             }
             writeln!(out, "saved: {}", s.out_dir.display()).map_err(write_err)
         }

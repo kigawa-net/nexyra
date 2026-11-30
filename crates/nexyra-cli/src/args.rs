@@ -41,8 +41,15 @@ TRAIN OPTIONS:
     --resume            if <out>/model.ckpt exists, load it (using the existing
                         <out>/config and tokenizer.bpe) and keep training;
                         otherwise start fresh (noted on stderr)
+    --val-corpus <path> UTF-8 validation corpus, encoded with the tokenizer
+                        learned from --corpus; reports validation loss
+    --val-every <N>     validate every N steps (0 = final step only; the
+                        final step is always validated) [default: 0]
+    --save-best         save <out>/model.best.ckpt whenever validation loss
+                        strictly improves (first validation always saves)
 
     --warmup / --min-lr with --schedule constant is a usage error.
+    --val-every / --save-best require --val-corpus (else usage error).
     --resume restores weights only: AdamW state and the LR schedule restart
     from step 0, and --hidden/--layers/--heads/--vocab are ignored in favour of
     the saved config (--seq-len must be <= its max_seq_len).
@@ -121,6 +128,12 @@ pub struct TrainArgs {
     pub max_grad_norm: Option<f32>,
     /// 出力先に `model.ckpt` があればそこから学習を続ける。
     pub resume: bool,
+    /// 検証コーパスのパス。`None` で検証なし。
+    pub val_corpus: Option<PathBuf>,
+    /// 検証の間隔（ステップ）。0 は最終ステップのみ。
+    pub val_every: usize,
+    /// 検証損失が改善したときに `model.best.ckpt` を保存する。
+    pub save_best: bool,
 }
 
 impl TrainArgs {
@@ -143,6 +156,9 @@ impl TrainArgs {
             min_lr: 0.0,
             max_grad_norm: None,
             resume: false,
+            val_corpus: None,
+            val_every: 0,
+            save_best: false,
         }
     }
 }
@@ -292,8 +308,10 @@ impl Opts {
 }
 
 fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
-    const KEYS: [&str; 15] = [
+    const KEYS: [&str; 17] = [
         "corpus",
+        "val-corpus",
+        "val-every",
         "out",
         "steps",
         "seq-len",
@@ -309,10 +327,12 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
         "min-lr",
         "max-grad-norm",
     ];
-    let mut o = Opts::parse(args, &KEYS, &["resume"])?;
+    let mut o = Opts::parse(args, &KEYS, &["resume", "save-best"])?;
     let d = TrainArgs::new("", "");
     let corpus = o.required("corpus")?;
     let out = o.required("out")?;
+    let val_corpus = o.map.remove("val-corpus").map(PathBuf::from);
+    let val_every_given = o.map.contains_key("val-every");
     let schedule = match o.map.remove("schedule").as_deref() {
         None | Some("constant") => ScheduleKind::Constant,
         Some("cosine") => ScheduleKind::Cosine,
@@ -348,7 +368,13 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
         min_lr: o.value("min-lr", d.min_lr)?,
         max_grad_norm,
         resume: o.flag("resume"),
+        val_corpus,
+        val_every: o.value("val-every", d.val_every)?,
+        save_best: o.flag("save-best"),
     };
+    if a.val_corpus.is_none() && (val_every_given || a.save_best) {
+        return Err(usage("--val-every and --save-best require --val-corpus"));
+    }
     if let Some(g) = a.max_grad_norm {
         if !g.is_finite() || g <= 0.0 {
             return Err(usage("--max-grad-norm must be finite and > 0"));
@@ -724,5 +750,55 @@ mod tests {
         assert!(is_usage(parse_args(&with(&["--temperature", "NaN"]))));
         assert!(is_usage(parse_args(&with(&["--bogus", "1"]))));
         assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
+    }
+
+    #[test]
+    fn val_options() {
+        let base = ["train", "--corpus", "c", "--out", "o"];
+        let with = |extra: &[&str]| v(&[&base[..], extra].concat());
+        let Command::Train(a) = parse_args(&with(&[])).unwrap() else {
+            panic!()
+        };
+        assert_eq!((a.val_corpus, a.val_every, a.save_best), (None, 0, false));
+        let Command::Train(a) = parse_args(&with(&[
+            "--val-corpus",
+            "v.txt",
+            "--val-every=3",
+            "--save-best",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.val_corpus, Some(PathBuf::from("v.txt")));
+        assert_eq!((a.val_every, a.save_best), (3, true));
+        let Command::Train(a) =
+            parse_args(&with(&["--val-corpus", "v", "--val-every", "0"])).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(a.val_every, 0);
+        // val-corpus 無しの --val-every / --save-best は usage エラー。
+        assert!(is_usage(parse_args(&with(&["--val-every", "2"]))));
+        assert!(is_usage(parse_args(&with(&["--val-every", "0"]))));
+        assert!(is_usage(parse_args(&with(&["--save-best"]))));
+        // 不正値。
+        assert!(is_usage(parse_args(&with(&[
+            "--val-corpus",
+            "v",
+            "--val-every",
+            "x"
+        ]))));
+        assert!(is_usage(parse_args(&with(&[
+            "--val-corpus",
+            "v",
+            "--val-every",
+            "-1"
+        ]))));
+        assert!(is_usage(parse_args(&with(&[
+            "--val-corpus",
+            "v",
+            "--save-best=1"
+        ]))));
+        assert!(is_usage(parse_args(&with(&["--val-corpus"]))));
     }
 }

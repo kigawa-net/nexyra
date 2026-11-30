@@ -77,6 +77,36 @@ pub struct TrainReport {
     pub losses: Vec<f32>,
     /// 各ステップで optimizer に適用した学習率。
     pub learning_rates: Vec<f32>,
+    /// `(ステップ, 検証損失)`。検証なしの [`Trainer::run`] では空。
+    pub val_losses: Vec<(usize, f32)>,
+}
+
+/// 検証の設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationConfig {
+    /// 何ステップごとに検証するか（最終ステップでは常に検証する）。0 は不可。
+    pub every: usize,
+}
+
+impl ValidationConfig {
+    /// `every == 0` を `Error::InvalidArgument` として拒否する。
+    pub fn validate(&self) -> Result<()> {
+        if self.every == 0 {
+            return Err(Error::invalid_argument(
+                "ValidationConfig: every must be > 0",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 評価結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalReport {
+    /// 全トークン平均の cross entropy。
+    pub loss: f32,
+    /// 評価したトークン数。
+    pub tokens: usize,
 }
 
 /// AdamW による学習ループ。
@@ -115,7 +145,119 @@ impl Trainer {
         dataset: &TokenDataset,
         fixed_len: usize,
     ) -> Result<TrainReport> {
-        self.run_inner(graph, be, lm, dataset, fixed_len, None)
+        self.run_inner(
+            graph,
+            be,
+            lm,
+            dataset,
+            fixed_len,
+            None,
+            None,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+    }
+
+    /// [`Self::run`] と同じ学習をしつつ、`val` があれば検証損失を測る。
+    ///
+    /// `validation` が `Some` なら `every` ステップごと、さらに最終ステップで必ず
+    /// [`Self::evaluate`] する（`None` なら最終ステップのみ）。測るたびに
+    /// `on_eval(step, graph, val_loss)` を呼ぶ（`step` は 1 始まり。ベスト保存などは
+    /// 呼び出し側）。結果は [`TrainReport::val_losses`] にも入る。`val` が `None` で
+    /// `validation` が `Some` のとき、`every == 0` のとき、`val` が `seq_len + 1`
+    /// token 未満のときは、学習前に `Error::InvalidArgument`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_validation(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        train: &TokenDataset,
+        val: Option<&TokenDataset>,
+        fixed_len: usize,
+        validation: Option<&ValidationConfig>,
+        mut on_eval: impl FnMut(usize, &Graph, f32) -> Result<()>,
+    ) -> Result<TrainReport> {
+        if let Some(v) = validation {
+            v.validate()?;
+            if val.is_none() {
+                return Err(Error::invalid_argument(
+                    "validation config given without a validation dataset",
+                ));
+            }
+        }
+        if let Some(v) = val {
+            // 短すぎる検証データは学習を始める前に弾く。
+            v.windows(self.config.seq_len)?;
+        }
+        self.run_inner(
+            graph,
+            be,
+            lm,
+            train,
+            fixed_len,
+            None,
+            val,
+            validation,
+            &mut on_eval,
+        )
+    }
+
+    /// `dataset` の全窓（[`TokenDataset::windows`]）の損失を、全トークン平均で返す。
+    ///
+    /// backward も optimizer の更新もしない。`graph.truncate(fixed_len)` を前後で行い、
+    /// パラメータ葉と勾配は変更しない。メモリのため窓は `batch_size` 個ずつ
+    /// [`TransformerLm::forward_batch`] に流し、窓数で重み付けして平均する
+    /// （全窓の長さが `seq_len` で等しいのでトークン平均と一致する）。
+    /// `dataset` が `seq_len + 1` token 未満なら `Error::InvalidArgument`。
+    pub fn evaluate(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+    ) -> Result<f32> {
+        Ok(self
+            .evaluate_report(graph, be, lm, dataset, fixed_len)?
+            .loss)
+    }
+
+    /// [`Self::evaluate`] と同じ処理で、評価した token 数も返す。
+    pub fn evaluate_report(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+    ) -> Result<EvalReport> {
+        let windows = dataset.windows(self.config.seq_len)?;
+        let seq = self.config.seq_len;
+        let mut sum = 0f64;
+        let mut tokens_total = 0usize;
+        graph.truncate(fixed_len);
+        for chunk in windows.chunks(self.config.batch_size) {
+            let mut tokens = Vec::with_capacity(chunk.len() * seq);
+            let mut targets = Vec::with_capacity(chunk.len() * seq);
+            for (input, target) in chunk {
+                tokens.extend_from_slice(input);
+                targets.extend_from_slice(target);
+            }
+            let result = (|| {
+                let logits = lm.forward_batch(graph, be, &tokens, chunk.len(), seq)?;
+                let mean = graph.cross_entropy(be, logits, &targets)?;
+                Ok::<f32, Error>(graph.value(mean)?.to_vec()[0])
+            })();
+            graph.truncate(fixed_len);
+            let loss = result?;
+            sum += f64::from(loss) * targets.len() as f64;
+            tokens_total += targets.len();
+        }
+        Ok(EvalReport {
+            loss: (sum / tokens_total as f64) as f32,
+            tokens: tokens_total,
+        })
     }
 
     /// [`Self::run`] に加え、`checkpoint_every` ステップごと（と最終ステップ後）に
@@ -129,9 +271,20 @@ impl Trainer {
         fixed_len: usize,
         target: (&dyn Store, &str),
     ) -> Result<TrainReport> {
-        self.run_inner(graph, be, lm, dataset, fixed_len, Some(target))
+        self.run_inner(
+            graph,
+            be,
+            lm,
+            dataset,
+            fixed_len,
+            Some(target),
+            None,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_inner(
         &mut self,
         graph: &mut Graph,
@@ -140,11 +293,15 @@ impl Trainer {
         dataset: &TokenDataset,
         fixed_len: usize,
         ckpt: Option<(&dyn Store, &str)>,
+        val: Option<&TokenDataset>,
+        validation: Option<&ValidationConfig>,
+        on_eval: &mut dyn FnMut(usize, &Graph, f32) -> Result<()>,
     ) -> Result<TrainReport> {
         let c = self.config.clone();
         let params = lm.params();
         let mut losses = Vec::with_capacity(c.steps);
         let mut learning_rates = Vec::with_capacity(c.steps);
+        let mut val_losses = Vec::new();
         let mut epoch = 0u64;
         let mut batches = c_batches(&c, dataset, epoch)?;
         let mut idx = 0;
@@ -183,6 +340,15 @@ impl Trainer {
             learning_rates.push(lr);
             self.optimizer.step(graph, &params)?;
 
+            if let Some(v) = val {
+                let due = validation.is_some_and(|cfg| step % cfg.every == 0);
+                if due || step == c.steps {
+                    let vl = self.evaluate(graph, be, lm, v, fixed_len)?;
+                    val_losses.push((step, vl));
+                    on_eval(step, graph, vl)?;
+                }
+            }
+
             if let Some((store, key)) = ckpt {
                 let due = c.checkpoint_every.is_some_and(|n| step % n == 0);
                 if due || step == c.steps {
@@ -198,6 +364,7 @@ impl Trainer {
             final_loss: losses[losses.len() - 1],
             losses,
             learning_rates,
+            val_losses,
         })
     }
 

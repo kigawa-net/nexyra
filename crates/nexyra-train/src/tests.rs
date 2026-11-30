@@ -310,3 +310,162 @@ fn constant_schedule_reports_constant_rates() {
     let r = t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
     assert_eq!(r.learning_rates, vec![0.02; 3]);
 }
+
+fn snapshot(g: &Graph, lm: &TransformerLm) -> Vec<(Vec<f32>, Option<Vec<f32>>)> {
+    lm.params()
+        .into_iter()
+        .map(|id| {
+            (
+                g.value(id).unwrap().to_vec(),
+                g.grad(id).map(|t| t.to_vec()),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn evaluate_matches_manual_cross_entropy() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut c = cfg(1);
+    c.batch_size = 2; // 9 窓 → 2,2,2,2,1 に分割される
+    let mut t = Trainer::new(c).unwrap();
+    let data = TokenDataset::from_tokens((0..73u32).map(|i| (i * 7 + i / 3) % 4).collect());
+    let got = t.evaluate(&mut g, &be, &lm, &data, fixed).unwrap();
+    assert_eq!(g.len(), fixed);
+
+    let w = data.windows(8).unwrap();
+    assert_eq!(w.len(), 9);
+    let toks: Vec<u32> = w.iter().flat_map(|(i, _)| i.clone()).collect();
+    let tgts: Vec<u32> = w.iter().flat_map(|(_, t)| t.clone()).collect();
+    let logits = lm.forward_batch(&mut g, &be, &toks, w.len(), 8).unwrap();
+    let mean = g.cross_entropy(&be, logits, &tgts).unwrap();
+    let want = g.value(mean).unwrap().to_vec()[0];
+    g.truncate(fixed);
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+    let rep = t.evaluate_report(&mut g, &be, &lm, &data, fixed).unwrap();
+    assert_eq!(rep.tokens, 72);
+    assert_eq!(rep.loss, got);
+}
+
+#[test]
+fn evaluate_does_not_change_params_or_grads() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(2)).unwrap();
+    t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    let before = snapshot(&g, &lm);
+    let a = t.evaluate(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    let b = t.evaluate(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(before, snapshot(&g, &lm));
+    assert_eq!(g.len(), fixed);
+    assert!(t.evaluate(&mut g, &be, &lm, &ds(8), fixed).is_err());
+    assert_eq!(g.len(), fixed);
+}
+
+#[test]
+fn run_with_validation_records_and_calls_back() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(5)).unwrap();
+    let mut seen = Vec::new();
+    let v = ValidationConfig { every: 2 };
+    let r = t
+        .run_with_validation(
+            &mut g,
+            &be,
+            &lm,
+            &repeating(),
+            Some(&repeating()),
+            fixed,
+            Some(&v),
+            |s, _, l| {
+                seen.push((s, l));
+                Ok(())
+            },
+        )
+        .unwrap();
+    let steps: Vec<usize> = r.val_losses.iter().map(|x| x.0).collect();
+    assert_eq!(steps, vec![2, 4, 5]);
+    assert_eq!(seen, r.val_losses);
+    assert_eq!(r.losses.len(), 5);
+    assert_eq!(g.len(), fixed);
+
+    // validation なし（val のみ）は最終ステップだけ。
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let mut t = Trainer::new(cfg(3)).unwrap();
+    let r = t
+        .run_with_validation(
+            &mut g,
+            &be,
+            &lm,
+            &repeating(),
+            Some(&repeating()),
+            fixed,
+            None,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(r.val_losses.len(), 1);
+    assert_eq!(r.val_losses[0].0, 3);
+    // 通常の run は空。
+    let r = t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    assert!(r.val_losses.is_empty());
+}
+
+#[test]
+fn validation_config_and_inputs_rejected() {
+    assert!(ValidationConfig { every: 0 }.validate().is_err());
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(2)).unwrap();
+    let bad = ValidationConfig { every: 0 };
+    assert!(t
+        .run_with_validation(
+            &mut g,
+            &be,
+            &lm,
+            &repeating(),
+            Some(&repeating()),
+            fixed,
+            Some(&bad),
+            |_, _, _| Ok(())
+        )
+        .is_err());
+    // 短すぎる val
+    assert!(t
+        .run_with_validation(
+            &mut g,
+            &be,
+            &lm,
+            &repeating(),
+            Some(&ds(8)),
+            fixed,
+            None,
+            |_, _, _| Ok(())
+        )
+        .is_err());
+    // on_eval のエラーは伝播する
+    assert!(t
+        .run_with_validation(
+            &mut g,
+            &be,
+            &lm,
+            &repeating(),
+            Some(&repeating()),
+            fixed,
+            None,
+            |_, _, _| Err(Error::invalid_argument("stop"))
+        )
+        .is_err());
+}
