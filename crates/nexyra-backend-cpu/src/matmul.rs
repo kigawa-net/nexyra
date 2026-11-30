@@ -3,6 +3,7 @@
 use crate::{check_len, checked_mul};
 use nexyra_core::Result;
 
+/// 形状と長さを検査し、AVX2/FMA が使えれば SIMD、なければスカラーで計算する。
 pub(crate) fn matmul(
     a: &[f32],
     b: &[f32],
@@ -11,9 +12,51 @@ pub(crate) fn matmul(
     k: usize,
     n: usize,
 ) -> Result<()> {
+    check_shapes(a, b, out, m, k, n)?;
+    if !matmul_simd_unchecked(a, b, out, m, k, n) {
+        matmul_scalar_unchecked(a, b, out, m, k, n);
+    }
+    Ok(())
+}
+
+fn check_shapes(a: &[f32], b: &[f32], out: &[f32], m: usize, k: usize, n: usize) -> Result<()> {
     check_len("matmul: a", a.len(), checked_mul(m, k)?)?;
     check_len("matmul: b", b.len(), checked_mul(k, n)?)?;
     check_len("matmul: out", out.len(), checked_mul(m, n)?)?;
+    Ok(())
+}
+
+/// スカラー参照実装（検査付き）。
+#[allow(dead_code)]
+pub(crate) fn matmul_scalar(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<()> {
+    check_shapes(a, b, out, m, k, n)?;
+    matmul_scalar_unchecked(a, b, out, m, k, n);
+    Ok(())
+}
+
+/// AVX2/FMA 実装（検査付き）。SIMD を実行したときだけ `Ok(true)`、
+/// 非対応環境では何も書かず `Ok(false)`。
+#[allow(dead_code)]
+pub(crate) fn matmul_simd(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool> {
+    check_shapes(a, b, out, m, k, n)?;
+    Ok(matmul_simd_unchecked(a, b, out, m, k, n))
+}
+
+fn matmul_scalar_unchecked(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
     for i in 0..m {
         for j in 0..n {
             let mut acc = 0.0f32;
@@ -23,7 +66,82 @@ pub(crate) fn matmul(
             out[i * n + j] = acc;
         }
     }
-    Ok(())
+}
+
+/// 長さ検査済みの前提。SIMD を実行したら true。
+fn matmul_simd_unchecked(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: 実行時検出で AVX2 と FMA の対応を確認済み。
+        // a.len()==m*k, b.len()==k*n, out.len()==m*n は呼び出し元で検査済み。
+        unsafe { avx2::matmul(a, b, out, m, k, n) };
+        return true;
+    }
+    let _ = (a, b, out, m, k, n);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
+
+    /// 行優先 `out[m×n] = a[m×k] * b[k×n]`。
+    ///
+    /// A の 1 行を固定し、各 `p` について `a[i,p]` を放送して B の行 `p` を
+    /// 8 要素ずつ FMA で out の行へ累積する。n の端数はスカラーで処理する。
+    /// 列ごとの加算順は `p` 昇順でスカラー版と同じ（FMA の丸め差のみ）。
+    ///
+    /// # Safety
+    /// CPU が AVX2 と FMA に対応していること、かつ
+    /// `a.len()==m*k`, `b.len()==k*n`, `out.len()==m*n` であること。
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn matmul(
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        debug_assert!(a.len() == m * k && b.len() == k * n && out.len() == m * n);
+        if n == 0 {
+            return;
+        }
+        if k == 0 {
+            out.fill(0.0);
+            return;
+        }
+        for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+            out_row.fill(0.0);
+            for (&av, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
+                let va = _mm256_set1_ps(av);
+                let mut ob = out_row.chunks_exact_mut(8);
+                let mut bb = b_row.chunks_exact(8);
+                for (o, bv) in (&mut ob).zip(&mut bb) {
+                    // SAFETY: o・bv はともにちょうど 8 個の f32 を持つ有効なスライスで、
+                    // loadu/storeu はアラインメント不要。
+                    unsafe {
+                        let acc = _mm256_fmadd_ps(
+                            va,
+                            _mm256_loadu_ps(bv.as_ptr()),
+                            _mm256_loadu_ps(o.as_ptr()),
+                        );
+                        _mm256_storeu_ps(o.as_mut_ptr(), acc);
+                    }
+                }
+                for (o, &bv) in ob.into_remainder().iter_mut().zip(bb.remainder()) {
+                    *o += av * bv;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn transpose(a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
@@ -109,5 +227,95 @@ mod tests {
             Err(Error::Shape { .. })
         ));
         assert!(be.transpose(&[], &mut [], 0, 3).is_ok());
+    }
+
+    /// 決定的な擬似乱数（xorshift）で [-1, 1) の値を作る。
+    fn rand_vec(len: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    /// スカラーと SIMD を直接呼んで比較する。SIMD 非対応ならスキップ。
+    fn check_simd(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) {
+        let mut s = vec![0.0; m * n];
+        let mut v = vec![f32::NAN; m * n];
+        super::matmul_scalar(a, b, &mut s, m, k, n).unwrap();
+        if !super::matmul_simd(a, b, &mut v, m, k, n).unwrap() {
+            return;
+        }
+        for (i, (x, y)) in s.iter().zip(&v).enumerate() {
+            let tol = 1e-4 * x.abs().max(1.0);
+            assert!((x - y).abs() <= tol, "m{m} k{k} n{n} idx {i}: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn simd_small_known() {
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let mut o = [0.0; 4];
+        if super::matmul_simd(&a, &b, &mut o, 2, 3, 2).unwrap() {
+            assert_eq!(o, [58.0, 64.0, 139.0, 154.0]);
+        }
+        let mut o = [0.0; 1];
+        if super::matmul_simd(&[3.0], &[4.0], &mut o, 1, 1, 1).unwrap() {
+            assert_eq!(o, [12.0]);
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_shapes() {
+        for &(m, k, n) in &[
+            (1, 1, 1),
+            (7, 9, 5),
+            (64, 64, 64),
+            (3, 5, 8),
+            (3, 5, 16),
+            (3, 5, 9),
+            (4, 17, 23),
+            (2, 3, 7),
+        ] {
+            let a = rand_vec(m * k, 12345 + m as u32);
+            let b = rand_vec(k * n, 777 + n as u32);
+            check_simd(&a, &b, m, k, n);
+        }
+    }
+
+    #[test]
+    fn simd_zero_dims() {
+        // k = 0: SIMD 経路でも out を 0 で上書きする。
+        let mut o = [9.0; 6];
+        if super::matmul_simd(&[], &[], &mut o, 2, 0, 3).unwrap() {
+            assert_eq!(o, [0.0; 6]);
+        }
+        // m = 0 / n = 0 は空出力で成功する。
+        let mut e: [f32; 0] = [];
+        assert!(super::matmul_simd(&[], &[1.0; 6], &mut e, 0, 2, 3).is_ok());
+        assert!(super::matmul_simd(&[1.0; 6], &[], &mut e, 2, 3, 0).is_ok());
+    }
+
+    #[test]
+    fn simd_shape_errors() {
+        let mut o = [0.0; 4];
+        assert!(super::matmul_simd(&[1.0; 5], &[1.0; 6], &mut o, 2, 3, 2).is_err());
+    }
+
+    #[test]
+    fn dispatch_matches_scalar_64() {
+        let a = rand_vec(64 * 64, 1);
+        let b = rand_vec(64 * 64, 2);
+        let (mut s, mut d) = (vec![0.0; 4096], vec![0.0; 4096]);
+        super::matmul_scalar(&a, &b, &mut s, 64, 64, 64).unwrap();
+        super::matmul(&a, &b, &mut d, 64, 64, 64).unwrap();
+        for (x, y) in s.iter().zip(&d) {
+            assert!((x - y).abs() <= 1e-4 * x.abs().max(1.0));
+        }
     }
 }

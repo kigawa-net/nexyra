@@ -1,14 +1,18 @@
 //! # nexyra-backend-cpu
 //!
-//! CPU（スカラー）バックエンド。`nexyra_compute::Backend` を安全な Rust だけで実装する。
-//! Phase 1 では正しさを優先し、最適化や SIMD は行わない。
+//! CPU バックエンド。`nexyra_compute::Backend` を実装する。
+//! 基本はスカラー実装で、x86_64 かつ実行時に AVX2/FMA が使える場合のみ
+//! `matmul` と要素演算（add/sub/mul/div）が SIMD カーネルに切り替わる。
+//! `unsafe` は `simd` 系カーネル内に閉じ込めている。
+//!
+//! 要素演算の SIMD 版は IEEE 演算のままなのでスカラー版と NaN/Inf の挙動も同じ。
 //!
 //! ## NaN の扱い
 //! - `max` は `f32::max` を畳み込むため、NaN は無視される（全要素が NaN の場合のみ NaN）。
 //! - `sum` / `mean` は通常の加算なので NaN が一つでもあれば NaN になる。
 //! - `relu` は `x > 0.0` の比較で判定するため NaN は `0.0` になる。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
 mod activation;
@@ -64,19 +68,19 @@ impl Backend for CpuBackend {
     }
 
     fn add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
-        elementwise::binary("add", a, b, out, |x, y| x + y)
+        elementwise::add(a, b, out)
     }
 
     fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
-        elementwise::binary("sub", a, b, out, |x, y| x - y)
+        elementwise::sub(a, b, out)
     }
 
     fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
-        elementwise::binary("mul", a, b, out, |x, y| x * y)
+        elementwise::mul(a, b, out)
     }
 
     fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
-        elementwise::binary("div", a, b, out, |x, y| x / y)
+        elementwise::div(a, b, out)
     }
 
     fn matmul(
