@@ -3,7 +3,7 @@
 use nexyra_autograd::Graph;
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
-use nexyra_lm::TransformerLm;
+use nexyra_lm::{LmCache, TransformerLm};
 
 use crate::Sampler;
 
@@ -129,6 +129,88 @@ impl Generator {
     }
 }
 
+/// KV cache 付きの自己回帰生成器（推論専用）。
+///
+/// [`Generator`] と同じ `fixed_len` の扱いで、最初のステップはプロンプト全体、
+/// 以降は直前の 1 トークンだけを [`TransformerLm::forward_step`] に渡す。
+/// greedy では [`Generator`] と同じ列を返す（数値誤差の範囲で同一の logits）。
+/// `generate` の呼び出しごとにキャッシュは作り直される。
+#[derive(Debug, Clone)]
+pub struct CachedGenerator {
+    fixed_len: usize,
+    cache: LmCache,
+}
+
+impl CachedGenerator {
+    /// モデル初期化直後の `graph.len()` を `fixed_len` として記録し、空のキャッシュを作る。
+    pub fn new(graph: &Graph, lm: &TransformerLm) -> Self {
+        Self {
+            fixed_len: graph.len(),
+            cache: lm.new_cache(),
+        }
+    }
+
+    /// 記録済みのパラメータ葉の数。
+    pub fn fixed_len(&self) -> usize {
+        self.fixed_len
+    }
+
+    /// プロンプトから生成し、プロンプトを含む全トークン列を返す。
+    /// 終了条件とエラーは [`Generator::generate`] と同じ。毎ステップ `graph.truncate(fixed_len)` する。
+    pub fn generate(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        prompt: &[u32],
+        sampler: &mut Sampler,
+        config: &GenerateConfig,
+    ) -> Result<Vec<u32>> {
+        config.validate()?;
+        let cfg = lm.config();
+        if prompt.is_empty() || prompt.len() > cfg.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "generate: prompt length {} must be in 1..={}",
+                prompt.len(),
+                cfg.max_seq_len
+            )));
+        }
+        if let Some(&t) = prompt.iter().find(|&&t| t as usize >= cfg.vocab_size) {
+            return Err(Error::invalid_argument(format!(
+                "generate: prompt token {t} >= vocab_size {}",
+                cfg.vocab_size
+            )));
+        }
+        self.cache.reset();
+        let mut tokens = prompt.to_vec();
+        let vocab = cfg.vocab_size;
+        for step in 0..config.max_new_tokens {
+            if tokens.len() >= cfg.max_seq_len {
+                break;
+            }
+            graph.truncate(self.fixed_len);
+            let input = if step == 0 {
+                &tokens[..]
+            } else {
+                &tokens[tokens.len() - 1..]
+            };
+            let logits = lm.forward_step(graph, be, input, &mut self.cache)?;
+            let data = graph.value(logits)?.to_vec();
+            let start = (input.len() - 1) * vocab;
+            let last = data.get(start..start + vocab).ok_or_else(|| {
+                Error::invalid_argument("logits shape does not match [seq, vocab]")
+            })?;
+            let next = sampler.sample(last)?;
+            tokens.push(next);
+            if config.stop_on_eos && config.eos_token == Some(next) {
+                break;
+            }
+        }
+        graph.truncate(self.fixed_len);
+        Ok(tokens)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +325,80 @@ mod tests {
             .is_err());
         assert!(gen
             .generate(&mut g, &be, &lm, &[1], &mut s, &GenerateConfig::new(0))
+            .is_err());
+    }
+
+    fn cached_run(max_new: usize, max_seq: usize, mut s: Sampler) -> Vec<u32> {
+        let (mut g, be, lm, _) = setup(max_seq);
+        let mut cg = CachedGenerator::new(&g, &lm);
+        let out = cg
+            .generate(
+                &mut g,
+                &be,
+                &lm,
+                &[1, 2, 3],
+                &mut s,
+                &GenerateConfig::new(max_new),
+            )
+            .unwrap();
+        assert_eq!(g.len(), cg.fixed_len());
+        out
+    }
+
+    #[test]
+    fn cached_matches_uncached_greedy() {
+        for (n, seq) in [(1, 64), (6, 64), (12, 64), (10, 5)] {
+            let (mut g, be, lm, mut gen) = setup(seq);
+            let plain = gen
+                .generate(
+                    &mut g,
+                    &be,
+                    &lm,
+                    &[1, 2, 3],
+                    &mut greedy_s(),
+                    &GenerateConfig::new(n),
+                )
+                .unwrap();
+            assert_eq!(cached_run(n, seq, greedy_s()), plain);
+        }
+    }
+
+    #[test]
+    fn cached_length_prompt_and_determinism() {
+        let out = cached_run(5, 64, greedy_s());
+        assert_eq!(out.len(), 8);
+        assert_eq!(&out[..3], &[1, 2, 3]);
+        assert!(out.iter().all(|&t| (t as usize) < V));
+        assert_eq!(out, cached_run(5, 64, greedy_s()));
+        assert_eq!(
+            cached_run(6, 64, random_s(42)),
+            cached_run(6, 64, random_s(42))
+        );
+        assert_eq!(cached_run(10, 5, greedy_s()).len(), 5);
+    }
+
+    #[test]
+    fn cached_reusable_and_eos() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut cg = CachedGenerator::new(&g, &lm);
+        let c = GenerateConfig::new(4);
+        let a = cg
+            .generate(&mut g, &be, &lm, &[1, 2, 3], &mut greedy_s(), &c)
+            .unwrap();
+        let b = cg
+            .generate(&mut g, &be, &lm, &[1, 2, 3], &mut greedy_s(), &c)
+            .unwrap();
+        assert_eq!(a, b);
+        let e = GenerateConfig {
+            eos_token: Some(a[3]),
+            ..GenerateConfig::new(4)
+        };
+        let out = cg
+            .generate(&mut g, &be, &lm, &[1, 2, 3], &mut greedy_s(), &e)
+            .unwrap();
+        assert_eq!(out, a[..4].to_vec());
+        assert!(cg
+            .generate(&mut g, &be, &lm, &[], &mut greedy_s(), &c)
             .is_err());
     }
 }

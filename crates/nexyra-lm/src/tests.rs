@@ -169,3 +169,51 @@ fn one_sgd_step_reduces_or_keeps_finite_loss() {
     assert!(before.is_finite() && after.is_finite());
     assert!(after < before, "{before} -> {after}");
 }
+
+#[test]
+fn forward_step_matches_full_forward() {
+    let be = CpuBackend::new();
+    for tie in [false, true] {
+        let (mut g, lm) = setup(tie);
+        let toks = [3u32, 1, 4, 1, 5, 9];
+        let full = lm.forward(&mut g, &be, &toks).unwrap();
+        let full = g.value(full).unwrap().to_vec();
+        let v = lm.config().vocab_size;
+        let mut cache = lm.new_cache();
+        let a = lm
+            .forward_step(&mut g, &be, &toks[..5], &mut cache)
+            .unwrap();
+        assert_eq!(cache.len(), 5);
+        assert!(cache.layers.iter().all(|l| l.len == 5));
+        let a = g.value(a).unwrap().to_vec();
+        let b = lm
+            .forward_step(&mut g, &be, &toks[5..], &mut cache)
+            .unwrap();
+        let b = g.value(b).unwrap().to_vec();
+        assert_eq!(cache.len(), 6);
+        for (x, y) in b.iter().zip(&full[5 * v..]) {
+            assert!((x - y).abs() <= 1e-4 * (1.0 + y.abs()), "{x} vs {y}");
+        }
+        for (x, y) in a.iter().zip(&full[..5 * v]) {
+            assert!((x - y).abs() <= 1e-4 * (1.0 + y.abs()));
+        }
+        cache.reset();
+        assert!(cache.is_empty() && cache.layers.iter().all(|l| l.len == 0));
+    }
+}
+
+#[test]
+fn forward_step_errors_leave_cache_untouched() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    let mut cache = lm.new_cache();
+    assert!(lm.forward_step(&mut g, &be, &[], &mut cache).is_err());
+    assert!(lm.forward_step(&mut g, &be, &[99], &mut cache).is_err());
+    let long = vec![1u32; lm.config().max_seq_len + 1];
+    assert!(lm.forward_step(&mut g, &be, &long, &mut cache).is_err());
+    assert_eq!(cache.len(), 0);
+    let full = vec![1u32; lm.config().max_seq_len];
+    lm.forward_step(&mut g, &be, &full, &mut cache).unwrap();
+    assert!(lm.forward_step(&mut g, &be, &[1], &mut cache).is_err());
+    assert_eq!(cache.len(), lm.config().max_seq_len);
+}

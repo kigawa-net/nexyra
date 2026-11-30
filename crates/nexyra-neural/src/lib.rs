@@ -258,6 +258,26 @@ struct Head {
     wo: Linear,
 }
 
+/// 1 ヘッド分の KV cache。`k`/`v` は行優先の `[len, head_dim]`（f32 のまま保持）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadCache {
+    /// 過去のキー `[len, head_dim]`。
+    pub k: Vec<f32>,
+    /// 過去のバリュー `[len, head_dim]`。
+    pub v: Vec<f32>,
+    /// キャッシュ済みトークン数。
+    pub len: usize,
+}
+
+/// 1 層（Attention）分の KV cache。推論専用で、勾配は流れない。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerCache {
+    /// ヘッドごとのキャッシュ。
+    pub heads: Vec<HeadCache>,
+    /// キャッシュ済みトークン数（全ヘッド共通）。
+    pub len: usize,
+}
+
 /// マルチヘッド自己注意。ヘッドごとに `Wq/Wk/Wv/Wo` を別々に持つ（concat を使わない）。
 ///
 /// 各ヘッドの出力 `ctx_h Wo_h`（`[seq, hidden]`）を加算し、最後に出力バイアスを足す。
@@ -372,6 +392,111 @@ impl Attention {
         let sum = acc.ok_or_else(|| Error::invalid_argument("Attention: no heads"))?;
         graph.broadcast_add(be, sum, self.out_bias)
     }
+
+    /// 空の KV cache を作る。
+    pub fn new_cache(&self) -> LayerCache {
+        LayerCache {
+            heads: (0..self.num_heads)
+                .map(|_| HeadCache {
+                    k: Vec::new(),
+                    v: Vec::new(),
+                    len: 0,
+                })
+                .collect(),
+            len: 0,
+        }
+    }
+
+    /// KV cache を使った推論専用ステップ。`x_new[t, hidden]` → `[t, hidden]`。
+    ///
+    /// `start_pos` は `cache.len` と一致する必要がある（不一致は `InvalidArgument`）。
+    /// 各ヘッドで「キャッシュ + 新規」の K/V を定数 leaf（`requires_grad = false`）として
+    /// 組み立てるため、**過去の K/V へ勾配は流れない**（学習には使えない）。
+    /// マスクは絶対位置で、クエリ `start_pos + i` はキー `0..=start_pos + i` だけを見る。
+    /// 計算後に新規の K/V をキャッシュへ追記する（失敗時はキャッシュを変更しない）。
+    /// 毎ステップ `head_dim × (start_pos + t)` 個の f32 のコピーが発生する。batch 非対応。
+    pub fn forward_step(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x_new: NodeId,
+        cache: &mut LayerCache,
+        start_pos: usize,
+    ) -> Result<NodeId> {
+        let t = match graph.value(x_new)?.shape().dims() {
+            &[t, _] => t,
+            d => {
+                return Err(Error::shape(format!(
+                    "Attention: expected [t, hidden], got {d:?}"
+                )))
+            }
+        };
+        if start_pos != cache.len || cache.heads.len() != self.num_heads {
+            return Err(Error::invalid_argument(format!(
+                "Attention: start_pos {start_pos} must equal cache.len {} (heads {}/{})",
+                cache.len,
+                cache.heads.len(),
+                self.num_heads
+            )));
+        }
+        let total = start_pos + t;
+        let hd = self.head_dim;
+        let mask = if self.causal {
+            let mut m = vec![0.0; t * total];
+            for i in 0..t {
+                for j in start_pos + i + 1..total {
+                    m[i * total + j] = MASK_VALUE;
+                }
+            }
+            Some(graph.leaf(tensor(&[t, total], m)?, false))
+        } else {
+            None
+        };
+        let inv_sqrt = 1.0 / (hd as f32).sqrt();
+        let mut acc: Option<NodeId> = None;
+        let mut appended: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(self.num_heads);
+        for (head, hc) in self.heads.iter().zip(&cache.heads) {
+            if hc.len != start_pos || hc.k.len() != start_pos * hd || hc.v.len() != start_pos * hd {
+                return Err(Error::invalid_argument(
+                    "Attention: inconsistent head cache",
+                ));
+            }
+            let q = head.wq.forward(graph, be, x_new)?;
+            let k = head.wk.forward(graph, be, x_new)?;
+            let v = head.wv.forward(graph, be, x_new)?;
+            let k_new = graph.value(k)?.to_vec();
+            let v_new = graph.value(v)?.to_vec();
+            let mut k_all = hc.k.clone();
+            k_all.extend_from_slice(&k_new);
+            let mut v_all = hc.v.clone();
+            v_all.extend_from_slice(&v_new);
+            let k_all = graph.leaf(tensor(&[total, hd], k_all)?, false);
+            let v_all = graph.leaf(tensor(&[total, hd], v_all)?, false);
+            let kt = graph.transpose(be, k_all)?;
+            let scores = graph.matmul(be, q, kt)?;
+            let mut scores = graph.scale(be, scores, inv_sqrt)?;
+            if let Some(m) = mask {
+                scores = graph.add(be, scores, m)?;
+            }
+            let probs = graph.softmax(be, scores, t, total)?;
+            let ctx = graph.matmul(be, probs, v_all)?;
+            let out = head.wo.forward(graph, be, ctx)?;
+            acc = Some(match acc {
+                None => out,
+                Some(prev) => graph.add(be, prev, out)?,
+            });
+            appended.push((k_new, v_new));
+        }
+        let sum = acc.ok_or_else(|| Error::invalid_argument("Attention: no heads"))?;
+        let out = graph.broadcast_add(be, sum, self.out_bias)?;
+        for (hc, (k, v)) in cache.heads.iter_mut().zip(appended) {
+            hc.k.extend_from_slice(&k);
+            hc.v.extend_from_slice(&v);
+            hc.len += t;
+        }
+        cache.len += t;
+        Ok(out)
+    }
 }
 
 /// pre-norm の Transformer ブロック。
@@ -416,6 +541,29 @@ impl TransformerBlock {
         let n1 = self.norm1.forward(graph, be, x)?;
         let a = self.attn.forward(graph, be, n1)?;
         let x = graph.add(be, x, a)?;
+        let n2 = self.norm2.forward(graph, be, x)?;
+        let f = self.ff.forward(graph, be, n2)?;
+        graph.add(be, x, f)
+    }
+
+    /// 空の KV cache を作る。
+    pub fn new_cache(&self) -> LayerCache {
+        self.attn.new_cache()
+    }
+
+    /// KV cache を使った推論専用ステップ（詳細は [`Attention::forward_step`]）。
+    /// pre-norm 残差は [`Self::forward`] と同じ。`x_new[t, hidden]` → 同形状。
+    pub fn forward_step(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x_new: NodeId,
+        cache: &mut LayerCache,
+        start_pos: usize,
+    ) -> Result<NodeId> {
+        let n1 = self.norm1.forward(graph, be, x_new)?;
+        let a = self.attn.forward_step(graph, be, n1, cache, start_pos)?;
+        let x = graph.add(be, x_new, a)?;
         let n2 = self.norm2.forward(graph, be, x)?;
         let f = self.ff.forward(graph, be, n2)?;
         graph.add(be, x, f)

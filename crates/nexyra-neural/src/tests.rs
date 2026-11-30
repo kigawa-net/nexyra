@@ -175,3 +175,48 @@ fn tiny_lm_loss_backward() {
         assert!(g.grad(p).unwrap().to_vec().iter().all(|v| v.is_finite()));
     }
 }
+
+fn close(a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert!((x - y).abs() <= 1e-4 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+}
+
+#[test]
+fn block_forward_step_matches_full_forward() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let blk = TransformerBlock::init(&mut g, 8, 2, true, 5).unwrap();
+    let f = |i: usize| ((i * 7 % 13) as f32 - 6.0) * 0.1;
+    let x = input(&mut g, 5, 8, f);
+    let full = blk.forward(&mut g, &be, x).unwrap();
+    let full = vals(&g, full);
+    let mut cache = blk.new_cache();
+    let x1 = input(&mut g, 3, 8, f);
+    let o1 = blk.forward_step(&mut g, &be, x1, &mut cache, 0).unwrap();
+    assert_eq!(cache.len, 3);
+    let x2 = input(&mut g, 2, 8, |i| f(i + 24));
+    let o2 = blk.forward_step(&mut g, &be, x2, &mut cache, 3).unwrap();
+    assert_eq!(
+        (cache.len, cache.heads[0].len, cache.heads[1].k.len()),
+        (5, 5, 5 * 4)
+    );
+    let mut got = vals(&g, o1);
+    got.extend(vals(&g, o2));
+    close(&got, &full);
+}
+
+#[test]
+fn forward_step_start_pos_mismatch_errors() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let blk = TransformerBlock::init(&mut g, 8, 2, true, 5).unwrap();
+    let mut cache = blk.new_cache();
+    let x = input(&mut g, 2, 8, |i| i as f32 * 0.1);
+    assert!(matches!(
+        blk.forward_step(&mut g, &be, x, &mut cache, 1),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert_eq!(cache.len, 0);
+}

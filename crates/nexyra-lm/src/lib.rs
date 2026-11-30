@@ -12,7 +12,7 @@
 use nexyra_autograd::{Graph, NodeId};
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
-use nexyra_neural::{Embedding, Lcg, Linear, TransformerBlock};
+use nexyra_neural::{Embedding, LayerCache, Lcg, Linear, TransformerBlock};
 use nexyra_tensor::{Shape, Tensor};
 
 /// クレート名。
@@ -84,6 +84,40 @@ fn sub_seed(seed: u64, k: u64) -> u64 {
     let mut rng = Lcg::new(seed ^ k.wrapping_mul(0xD6E8_FEB8_6659_FD93));
     let hi = (rng.next_f32().to_bits() as u64) << 32;
     hi | rng.next_f32().to_bits() as u64
+}
+
+/// 言語モデル全体の KV cache（推論専用。層ごとの [`LayerCache`] を持つ）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LmCache {
+    /// 層ごとのキャッシュ。
+    pub layers: Vec<LayerCache>,
+    /// キャッシュ済みトークン数。
+    pub len: usize,
+}
+
+impl LmCache {
+    /// キャッシュ済みトークン数。
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// キャッシュが空か。
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// キャッシュを空に戻す。
+    pub fn reset(&mut self) {
+        self.len = 0;
+        for l in &mut self.layers {
+            l.len = 0;
+            for h in &mut l.heads {
+                h.k.clear();
+                h.v.clear();
+                h.len = 0;
+            }
+        }
+    }
 }
 
 /// decoder-only Transformer 言語モデル。
@@ -176,6 +210,69 @@ impl TransformerLm {
                 graph.matmul(be, x, wt)
             }
         }
+    }
+
+    /// 空の KV cache を作る。
+    pub fn new_cache(&self) -> LmCache {
+        LmCache {
+            layers: self.blocks.iter().map(|b| b.new_cache()).collect(),
+            len: 0,
+        }
+    }
+
+    /// KV cache を使った推論専用の forward。`tokens`（1 個以上）だけを処理し、
+    /// logits `[tokens.len(), vocab_size]` を返す。位置はキャッシュ長から続く。
+    ///
+    /// `cache.len + tokens.len() <= max_seq_len`、各 token は `< vocab_size`
+    /// （違反は `Error`、キャッシュは変更されない）。層ごとのキャッシュは作業用コピーで
+    /// 進め、成功時のみ反映する（そのぶん毎ステップ O(len) の追加コピーがある）。
+    /// 過去の K/V へ勾配は流れない。batch 非対応。
+    pub fn forward_step(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        tokens: &[u32],
+        cache: &mut LmCache,
+    ) -> Result<NodeId> {
+        if tokens.is_empty() || cache.len + tokens.len() > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: step of {} tokens after {} cached must be non-empty and total <= {}",
+                tokens.len(),
+                cache.len,
+                self.config.max_seq_len
+            )));
+        }
+        if cache.layers.len() != self.blocks.len()
+            || cache.layers.iter().any(|l| l.len != cache.len)
+        {
+            return Err(Error::invalid_argument("TransformerLm: inconsistent cache"));
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+        let start = cache.len;
+        let mut work = cache.layers.clone();
+        let mut x = self.embedding.forward(graph, be, tokens)?;
+        for (b, lc) in self.blocks.iter().zip(work.iter_mut()) {
+            x = b.forward_step(graph, be, x, lc, start)?;
+        }
+        let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+        let out = match &self.head {
+            Some(head) => head.forward(graph, be, x)?,
+            None => {
+                let wt = graph.transpose(be, self.embedding_table())?;
+                graph.matmul(be, x, wt)?
+            }
+        };
+        cache.layers = work;
+        cache.len += tokens.len();
+        Ok(out)
     }
 
     /// 全学習対象パラメータ（重複なし）。
