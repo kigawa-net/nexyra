@@ -274,6 +274,7 @@ dependencies = [
  "nexyra-lm",
  "nexyra-neural",
  "nexyra-optimizer",
+ "nexyra-protocol",
  "nexyra-storage",
  "nexyra-tensor",
  "nexyra-tokenizer",

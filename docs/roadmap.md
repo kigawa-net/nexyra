@@ -173,6 +173,8 @@
   `nexyra-runtime`）
 - リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
   `nexyra-collective`）と、TCP 上の `FrameLink`（2 ランクの AllReduce を実機で検証）
+- データ並列の勾配同期（`nexyra-train::all_reduce_gradients`。パディング込みで
+  勾配を平均し、TCP 上の 2 ランクで検証）
 - ローカルストレージ抽象（`Store` / `LocalStore`、原子的書き込み）
 - チェックポイント形式 v1（名前付き f32 テンソル、リトルエンディアン、CRC-32）
 

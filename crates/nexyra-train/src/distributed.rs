@@ -1,0 +1,165 @@
+//! データ並列学習の勾配同期。
+//!
+//! 各ランクがローカルバッチで計算した勾配を 1 本のフラットなベクタに詰め、
+//! [`all_reduce_sum`] で全ランクの和を取り、ランク数で割って平均にする。
+//! パラメータの総要素数がワールドサイズで割り切れない場合は 0 でパディングする。
+
+use nexyra_autograd::{Graph, NodeId};
+use nexyra_collective::{all_reduce_sum, RingLink};
+use nexyra_core::{Error, Result};
+use nexyra_tensor::Tensor;
+
+/// `params` の勾配を全ランクで平均し、各ランクの `graph` に書き戻す。
+///
+/// - 勾配が無いパラメータは 0 として扱う。
+/// - 勾配の要素数がパラメータと一致しない場合は `Error::Shape`。
+/// - `world == 1` は平均（そのまま）で、`link` は使わない。
+/// - `world == 0` / `rank >= world` は `Error::InvalidArgument`。
+///
+/// 呼び出し側は全ランクで同じ `params` と同じ順序を渡すこと。
+pub fn all_reduce_gradients(
+    graph: &mut Graph,
+    params: &[NodeId],
+    link: &mut impl RingLink,
+    rank: usize,
+    world: usize,
+) -> Result<()> {
+    if world == 0 {
+        return Err(Error::invalid_argument(
+            "all_reduce_gradients: world must be greater than 0",
+        ));
+    }
+    if rank >= world {
+        return Err(Error::invalid_argument(format!(
+            "all_reduce_gradients: rank {rank} is outside world {world}"
+        )));
+    }
+
+    let mut flat = Vec::new();
+    for &param in params {
+        let len = graph.value(param)?.numel();
+        match graph.grad(param) {
+            Some(grad) => {
+                if grad.numel() != len {
+                    return Err(Error::shape(format!(
+                        "all_reduce_gradients: grad has {} elements, param has {len}",
+                        grad.numel()
+                    )));
+                }
+                flat.extend_from_slice(&grad.to_vec());
+            }
+            None => flat.extend(std::iter::repeat(0.0).take(len)),
+        }
+    }
+    let original_len = flat.len();
+    let padding = (world - original_len % world) % world;
+    flat.extend(std::iter::repeat(0.0).take(padding));
+
+    all_reduce_sum(link, rank, world, &mut flat)?;
+    flat.truncate(original_len);
+
+    let scale = 1.0 / world as f32;
+    let mut offset = 0;
+    for &param in params {
+        let value = graph.value(param)?;
+        let len = value.numel();
+        let shape = value.shape().clone();
+        let data: Vec<f32> = flat[offset..offset + len]
+            .iter()
+            .map(|v| v * scale)
+            .collect();
+        graph.set_grad(param, Some(Tensor::from_vec(shape, data)?))?;
+        offset += len;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexyra_backend_cpu::CpuBackend;
+    use nexyra_collective::FrameLink;
+    use nexyra_protocol::Connection;
+    use nexyra_tensor::Shape;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    struct NoopLink;
+
+    impl RingLink for NoopLink {
+        fn send_next(&mut self, _chunk: &[f32]) -> Result<()> {
+            Err(Error::Unsupported("noop link"))
+        }
+
+        fn recv_prev(&mut self) -> Result<Vec<f32>> {
+            Err(Error::Unsupported("noop link"))
+        }
+    }
+
+    fn pair() -> (Connection, Connection) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            Connection::connect(&addr.to_string(), Duration::from_secs(5)).unwrap()
+        });
+        let (stream, _) = listener.accept().unwrap();
+        (client.join().unwrap(), Connection::new(stream).unwrap())
+    }
+
+    fn tensor(dims: &[usize], data: Vec<f32>) -> Tensor {
+        Tensor::from_vec(Shape::new(dims.to_vec()).unwrap(), data).unwrap()
+    }
+
+    #[test]
+    fn single_rank_averages_in_place_and_zeroes_missing_grads() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let x = graph.leaf(tensor(&[2], vec![1.0, 2.0]), true);
+        let sq = graph.mul(&be, x, x).unwrap();
+        let loss = graph.sum_all(&be, sq).unwrap();
+        graph.backward(&be, loss).unwrap();
+        all_reduce_gradients(&mut graph, &[x], &mut NoopLink, 0, 1).unwrap();
+        assert_eq!(graph.grad(x).unwrap().to_vec(), vec![2.0, 4.0]);
+
+        let y = graph.leaf(tensor(&[2], vec![5.0, 6.0]), true);
+        all_reduce_gradients(&mut graph, &[y], &mut NoopLink, 0, 1).unwrap();
+        assert_eq!(graph.grad(y).unwrap().to_vec(), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn two_ranks_average_gradients_over_tcp() {
+        // rank0 の送信 → rank1 の受信 / rank1 の送信 → rank0 の受信
+        let (out0, in1) = pair();
+        let (out1, in0) = pair();
+
+        let run = |rank: usize, out: Connection, inc: Connection, data: [f32; 2]| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let mut graph = Graph::new();
+                let x = graph.leaf(tensor(&[2], data.to_vec()), true);
+                let sq = graph.mul(&be, x, x).unwrap();
+                let loss = graph.sum_all(&be, sq).unwrap();
+                graph.backward(&be, loss).unwrap();
+                let mut link = FrameLink::new(out, inc);
+                all_reduce_gradients(&mut graph, &[x], &mut link, rank, 2).unwrap();
+                graph.grad(x).unwrap().to_vec()
+            })
+        };
+        let r0 = run(0, out0, in0, [1.0, 2.0]);
+        let r1 = run(1, out1, in1, [3.0, 4.0]);
+        let g0 = r0.join().unwrap();
+        let g1 = r1.join().unwrap();
+        // rank0 の勾配 [2,4] と rank1 の [6,8] の平均。
+        assert_eq!(g0, vec![4.0, 6.0]);
+        assert_eq!(g1, vec![4.0, 6.0]);
+    }
+
+    #[test]
+    fn validation_errors() {
+        let mut graph = Graph::new();
+        let x = graph.leaf(tensor(&[1], vec![1.0]), true);
+        assert!(all_reduce_gradients(&mut graph, &[x], &mut NoopLink, 0, 0).is_err());
+        assert!(all_reduce_gradients(&mut graph, &[x], &mut NoopLink, 1, 1).is_err());
+    }
+}

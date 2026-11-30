@@ -27,3 +27,4 @@ nexyra-storage.workspace = true
 
 [dev-dependencies]
 nexyra-backend-cpu.workspace = true
+nexyra-protocol.workspace = true
