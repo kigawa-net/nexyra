@@ -36,7 +36,7 @@ use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
 use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer};
 
-pub use args::{parse_args, Command, GenerateArgs, ServeArgs, TrainArgs, USAGE};
+pub use args::{parse_args, Command, GenerateArgs, ScheduleKind, ServeArgs, TrainArgs, USAGE};
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
 pub use serve::{run_serve, start_server, ServeDefaults};
 
@@ -62,6 +62,10 @@ pub struct TrainSummary {
     pub final_loss: f32,
     /// 保存先ディレクトリ。
     pub out_dir: PathBuf,
+    /// 全ステップの loss。
+    pub losses: Vec<f32>,
+    /// 既存の checkpoint から再開したか。
+    pub resumed: bool,
 }
 
 /// [`run_generate`] の結果。
@@ -81,31 +85,131 @@ fn io_err(what: &str, path: &Path, e: &std::io::Error) -> Error {
 
 /// コーパスから BPE とモデルを学習し、`args.out` に保存する。
 ///
+/// 進捗表示は行わない（表示付きは [`run_train_logged`]）。
+///
 /// # Errors
 ///
-/// コーパスの読み込み・保存の I/O 失敗は `Error::Io`、学習の失敗は
-/// 各クレートのエラー（いずれも [`CliError::Runtime`]）。
+/// [`run_train_logged`] と同じ。
 pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
+    run_train_logged(args, &mut std::io::sink(), &mut std::io::sink())
+}
+
+fn lr_schedule(args: &TrainArgs) -> LrSchedule {
+    match args.schedule {
+        ScheduleKind::Constant => LrSchedule::Constant,
+        ScheduleKind::Cosine => LrSchedule::Cosine {
+            warmup_steps: args.warmup,
+            min_lr: args.min_lr,
+        },
+    }
+}
+
+/// [`run_train`] に加え、開始時の設定 1 行を `out` に、`--resume` で checkpoint が
+/// 無かった旨を `err` に書く。
+///
+/// `args.resume` かつ `<out>/model.ckpt` があるときは、`<out>/config` と
+/// `<out>/tokenizer.bpe` を読んでモデルを作り、`Trainer::load` で重みを読み込んでから
+/// 続きを学習する（AdamW の状態とスケジュールは 0 ステップ目から。`--hidden` などの
+/// モデル形状の引数は無視され、保存済み config が優先される）。config と tokenizer の
+/// 語彙サイズの不一致、checkpoint のパラメータ名・形状の不一致、`seq_len` が
+/// `max_seq_len` を超える場合は、学習を始めずにエラーにする。checkpoint が無ければ
+/// 新規学習として続行する。
+///
+/// # Errors
+///
+/// コーパスの読み込み・保存の I/O 失敗は `Error::Io`、再開時の不一致は
+/// `Error::InvalidArgument`、学習の失敗は各クレートのエラー（いずれも
+/// [`CliError::Runtime`]）。
+pub fn run_train_logged(
+    args: &TrainArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<TrainSummary, CliError> {
+    let log_err = |e: std::io::Error| CliError::Runtime(Error::io(format!("log: {e}")));
     let corpus = std::fs::read_to_string(&args.corpus)
         .map_err(|e| io_err("read corpus", &args.corpus, &e))?;
-    let tokenizer = BpeTokenizer::train(&corpus, args.vocab)?;
 
-    let config = LmConfig {
-        vocab_size: tokenizer.vocab_size(),
-        hidden_size: args.hidden,
-        num_layers: args.layers,
-        num_heads: args.heads,
-        max_seq_len: args.seq_len,
-        rms_eps: 1e-5,
-        tie_embeddings: false,
+    let resuming = args.resume && args.out.join(CHECKPOINT_FILE).is_file();
+    if args.resume && !resuming {
+        writeln!(
+            err,
+            "nexyra: --resume: no {CHECKPOINT_FILE} in {}; starting fresh training",
+            args.out.display()
+        )
+        .map_err(log_err)?;
+    }
+
+    let (tokenizer, config) = if resuming {
+        let config_path = args.out.join(CONFIG_FILE);
+        let text =
+            std::fs::read_to_string(&config_path).map_err(|e| io_err("read", &config_path, &e))?;
+        let config = config::config_from_text(&text)?;
+        let tokenizer = BpeTokenizer::load(args.out.join(TOKENIZER_FILE))?;
+        if tokenizer.vocab_size() != config.vocab_size {
+            return Err(Error::invalid_argument(format!(
+                "cannot resume: tokenizer vocab {} does not match config vocab_size {}",
+                tokenizer.vocab_size(),
+                config.vocab_size
+            ))
+            .into());
+        }
+        if args.seq_len > config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "cannot resume: --seq-len {} exceeds saved max_seq_len {}",
+                args.seq_len, config.max_seq_len
+            ))
+            .into());
+        }
+        (tokenizer, config)
+    } else {
+        let tokenizer = BpeTokenizer::train(&corpus, args.vocab)?;
+        let config = LmConfig {
+            vocab_size: tokenizer.vocab_size(),
+            hidden_size: args.hidden,
+            num_layers: args.layers,
+            num_heads: args.heads,
+            max_seq_len: args.seq_len,
+            rms_eps: 1e-5,
+            tie_embeddings: false,
+        };
+        (tokenizer, config)
     };
+
     let mut graph = Graph::new();
     let lm = TransformerLm::init(&mut graph, config.clone(), args.seed)?;
     let fixed_len = graph.len();
+    if resuming {
+        Trainer::load(
+            &mut graph,
+            &lm,
+            &LocalStore::new(&args.out),
+            CHECKPOINT_FILE,
+            true,
+        )
+        .map_err(|e| {
+            Error::invalid_argument(format!(
+                "cannot resume from {}: checkpoint does not match config/tokenizer: {e}",
+                args.out.join(CHECKPOINT_FILE).display()
+            ))
+        })?;
+    }
     let mut num_parameters = 0;
     for (_, id) in lm.named_params(&graph) {
         num_parameters += graph.value(id)?.numel();
     }
+
+    writeln!(
+        out,
+        "train: schedule={} lr={} warmup={} min_lr={} max_grad_norm={} resume={}",
+        args.schedule.name(),
+        args.lr,
+        args.warmup,
+        args.min_lr,
+        args.max_grad_norm
+            .map_or_else(|| "off".to_string(), |g| g.to_string()),
+        if resuming { "yes" } else { "no" }
+    )
+    .map_err(log_err)?;
 
     let dataset = TokenDataset::from_text(&tokenizer, &corpus)?;
     let mut trainer = Trainer::new(TrainConfig {
@@ -115,8 +219,8 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
         learning_rate: args.lr,
         seed: args.seed,
         checkpoint_every: None,
-        schedule: LrSchedule::Constant,
-        max_grad_norm: None,
+        schedule: lr_schedule(args),
+        max_grad_norm: args.max_grad_norm,
     })?;
     let report = trainer.run(&mut graph, &CpuBackend::new(), &lm, &dataset, fixed_len)?;
 
@@ -133,6 +237,8 @@ pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
         initial_loss: report.initial_loss,
         final_loss: report.final_loss,
         out_dir: args.out.clone(),
+        losses: report.losses,
+        resumed: resuming,
     })
 }
 
@@ -232,11 +338,17 @@ fn execute(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
             writeln!(out, "nexyra {}", env!("CARGO_PKG_VERSION")).map_err(write_err)
         }
         Command::Train(a) => {
-            let s = run_train(&a)?;
+            let s = run_train_logged(&a, out, &mut std::io::stderr())?;
             writeln!(out, "vocab: {}", s.vocab_size).map_err(write_err)?;
             writeln!(out, "parameters: {}", s.num_parameters).map_err(write_err)?;
             writeln!(out, "initial loss: {:.4}", s.initial_loss).map_err(write_err)?;
             writeln!(out, "final loss: {:.4}", s.final_loss).map_err(write_err)?;
+            // steps/4 ごとの途中 loss（最初と最後を除く）。
+            let n = s.losses.len();
+            let every = (n / 4).max(1);
+            for i in (every..n.saturating_sub(1)).step_by(every) {
+                writeln!(out, "loss @ step {}: {:.4}", i + 1, s.losses[i]).map_err(write_err)?;
+            }
             writeln!(out, "saved: {}", s.out_dir.display()).map_err(write_err)
         }
         Command::Generate(a) => {

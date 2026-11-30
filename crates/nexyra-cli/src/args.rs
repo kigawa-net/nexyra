@@ -31,6 +31,21 @@ TRAIN OPTIONS:
     --vocab <N>         target BPE vocab (>=256)  [default: 512]
     --lr <F>            learning rate             [default: 0.02]
     --seed <N>          training seed             [default: 1]
+    --schedule <S>      LR schedule: constant|cosine [default: constant]
+    --warmup <N>        linear warmup steps (cosine only; must be < steps)
+                                                  [default: 0]
+    --min-lr <F>        final LR of cosine decay, 0 <= F <= lr (cosine only)
+                                                  [default: 0.0]
+    --max-grad-norm <F> clip gradients to this global L2 norm (> 0)
+                                                  [default: off]
+    --resume            if <out>/model.ckpt exists, load it (using the existing
+                        <out>/config and tokenizer.bpe) and keep training;
+                        otherwise start fresh (noted on stderr)
+
+    --warmup / --min-lr with --schedule constant is a usage error.
+    --resume restores weights only: AdamW state and the LR schedule restart
+    from step 0, and --hidden/--layers/--heads/--vocab are ignored in favour of
+    the saved config (--seq-len must be <= its max_seq_len).
 
 GENERATE OPTIONS:
     --model <dir>       model directory written by `train` (required)
@@ -51,6 +66,25 @@ SERVE OPTIONS:
 EXIT CODES:
     0 success, 1 runtime error, 2 usage error
 ";
+
+/// 学習率スケジュールの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleKind {
+    /// 一定。
+    Constant,
+    /// ウォームアップ後にコサイン減衰。
+    Cosine,
+}
+
+impl ScheduleKind {
+    /// コマンドライン上の名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            ScheduleKind::Constant => "constant",
+            ScheduleKind::Cosine => "cosine",
+        }
+    }
+}
 
 /// `train` の引数。
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +111,16 @@ pub struct TrainArgs {
     pub lr: f32,
     /// シード（初期化とシャッフル）。
     pub seed: u64,
+    /// 学習率スケジュール。
+    pub schedule: ScheduleKind,
+    /// ウォームアップのステップ数（`Cosine` のみ。`Constant` では 0 のみ許す）。
+    pub warmup: usize,
+    /// コサイン減衰の最終学習率（`Cosine` のみ。`Constant` では 0.0 のみ許す）。
+    pub min_lr: f32,
+    /// 勾配のグローバル L2 ノルムの上限。`None` でクリップなし。
+    pub max_grad_norm: Option<f32>,
+    /// 出力先に `model.ckpt` があればそこから学習を続ける。
+    pub resume: bool,
 }
 
 impl TrainArgs {
@@ -94,6 +138,11 @@ impl TrainArgs {
             vocab: 512,
             lr: 0.02,
             seed: 1,
+            schedule: ScheduleKind::Constant,
+            warmup: 0,
+            min_lr: 0.0,
+            max_grad_norm: None,
+            resume: false,
         }
     }
 }
@@ -180,8 +229,11 @@ struct Opts {
     map: HashMap<String, String>,
 }
 
+/// 値を取らないフラグ（`--resume`）。`--resume=x` は usage エラー。
+const FLAG_PRESENT: &str = "";
+
 impl Opts {
-    fn parse(args: &[String], allowed: &[&str]) -> Result<Self, CliError> {
+    fn parse(args: &[String], allowed: &[&str], flags: &[&str]) -> Result<Self, CliError> {
         let mut map = HashMap::new();
         let mut it = args.iter();
         while let Some(tok) = it.next() {
@@ -189,7 +241,11 @@ impl Opts {
                 .strip_prefix("--")
                 .ok_or_else(|| usage(format!("unexpected argument {tok:?}")))?;
             let (key, value) = match body.split_once('=') {
+                Some((k, _)) if flags.contains(&k) => {
+                    return Err(usage(format!("option --{k} takes no value")))
+                }
                 Some((k, v)) => (k, v.to_string()),
+                None if flags.contains(&body) => (body, FLAG_PRESENT.to_string()),
                 None => {
                     let v = it
                         .next()
@@ -197,7 +253,7 @@ impl Opts {
                     (body, v.clone())
                 }
             };
-            if !allowed.contains(&key) {
+            if !allowed.contains(&key) && !flags.contains(&key) {
                 return Err(usage(format!("unknown option --{key}")));
             }
             if map.insert(key.to_string(), value).is_some() {
@@ -222,6 +278,10 @@ impl Opts {
         }
     }
 
+    fn flag(&mut self, key: &str) -> bool {
+        self.map.remove(key).is_some()
+    }
+
     fn positive(&mut self, key: &str, default: usize) -> Result<usize, CliError> {
         let v = self.value(key, default)?;
         if v == 0 {
@@ -232,14 +292,45 @@ impl Opts {
 }
 
 fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
-    const KEYS: [&str; 11] = [
-        "corpus", "out", "steps", "seq-len", "batch", "hidden", "layers", "heads", "vocab", "lr",
+    const KEYS: [&str; 15] = [
+        "corpus",
+        "out",
+        "steps",
+        "seq-len",
+        "batch",
+        "hidden",
+        "layers",
+        "heads",
+        "vocab",
+        "lr",
         "seed",
+        "schedule",
+        "warmup",
+        "min-lr",
+        "max-grad-norm",
     ];
-    let mut o = Opts::parse(args, &KEYS)?;
+    let mut o = Opts::parse(args, &KEYS, &["resume"])?;
     let d = TrainArgs::new("", "");
     let corpus = o.required("corpus")?;
     let out = o.required("out")?;
+    let schedule = match o.map.remove("schedule").as_deref() {
+        None | Some("constant") => ScheduleKind::Constant,
+        Some("cosine") => ScheduleKind::Cosine,
+        Some(other) => {
+            return Err(usage(format!(
+                "invalid value {other:?} for --schedule (expected constant|cosine)"
+            )))
+        }
+    };
+    if schedule == ScheduleKind::Constant
+        && (o.map.contains_key("warmup") || o.map.contains_key("min-lr"))
+    {
+        return Err(usage("--warmup and --min-lr require --schedule cosine"));
+    }
+    let max_grad_norm = match o.map.contains_key("max-grad-norm") {
+        true => Some(o.value("max-grad-norm", 0.0f32)?),
+        false => None,
+    };
     let a = TrainArgs {
         corpus: corpus.into(),
         out: out.into(),
@@ -252,7 +343,26 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
         vocab: o.positive("vocab", d.vocab)?,
         lr: o.value("lr", d.lr)?,
         seed: o.value("seed", d.seed)?,
+        schedule,
+        warmup: o.value("warmup", d.warmup)?,
+        min_lr: o.value("min-lr", d.min_lr)?,
+        max_grad_norm,
+        resume: o.flag("resume"),
     };
+    if let Some(g) = a.max_grad_norm {
+        if !g.is_finite() || g <= 0.0 {
+            return Err(usage("--max-grad-norm must be finite and > 0"));
+        }
+    }
+    if a.warmup >= a.steps {
+        return Err(usage("--warmup must be < --steps"));
+    }
+    if !a.min_lr.is_finite() || a.min_lr < 0.0 {
+        return Err(usage("--min-lr must be finite and >= 0"));
+    }
+    if a.min_lr > a.lr {
+        return Err(usage("--min-lr must be <= --lr"));
+    }
     if !a.lr.is_finite() || a.lr <= 0.0 {
         return Err(usage("--lr must be finite and > 0"));
     }
@@ -275,7 +385,7 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
         "top-p",
         "seed",
     ];
-    let mut o = Opts::parse(args, &KEYS)?;
+    let mut o = Opts::parse(args, &KEYS, &[])?;
     let d = GenerateArgs::new("", "");
     let model = o.required("model")?;
     let prompt = o.required("prompt")?;
@@ -303,7 +413,7 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
 
 fn parse_serve(args: &[String]) -> Result<ServeArgs, CliError> {
     const KEYS: [&str; 5] = ["model", "addr", "max-tokens", "temperature", "seed"];
-    let mut o = Opts::parse(args, &KEYS)?;
+    let mut o = Opts::parse(args, &KEYS, &[])?;
     let d = ServeArgs::new("");
     let model = o.required("model")?;
     let a = ServeArgs {
@@ -437,6 +547,94 @@ mod tests {
         assert!(is_usage(parse_args(&with(&[
             "--hidden", "10", "--heads", "4"
         ]))));
+    }
+
+    #[test]
+    fn train_schedule_defaults_and_overrides() {
+        let Command::Train(a) = parse_args(&v(&["train", "--corpus", "c", "--out", "o"])).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(a.schedule, ScheduleKind::Constant);
+        assert_eq!(
+            (a.warmup, a.min_lr, a.max_grad_norm, a.resume),
+            (0, 0.0, None, false)
+        );
+        let Command::Train(a) = parse_args(&v(&[
+            "train",
+            "--corpus",
+            "c",
+            "--out",
+            "o",
+            "--schedule=cosine",
+            "--warmup",
+            "10",
+            "--min-lr",
+            "0.001",
+            "--max-grad-norm=1.5",
+            "--resume",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.schedule, ScheduleKind::Cosine);
+        assert_eq!(
+            (a.warmup, a.min_lr, a.max_grad_norm, a.resume),
+            (10, 0.001, Some(1.5), true)
+        );
+        // --resume は位置に依らず、値を取らない。
+        let Command::Train(a) =
+            parse_args(&v(&["train", "--resume", "--corpus", "c", "--out", "o"])).unwrap()
+        else {
+            panic!()
+        };
+        assert!(a.resume);
+        let Command::Train(a) = parse_args(&v(&[
+            "train",
+            "--corpus",
+            "c",
+            "--out",
+            "o",
+            "--schedule",
+            "constant",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.schedule, ScheduleKind::Constant);
+    }
+
+    #[test]
+    fn train_schedule_errors() {
+        let base = ["train", "--corpus", "c", "--out", "o"];
+        let with = |extra: &[&str]| v(&[&base[..], extra].concat());
+        let cos = ["--schedule", "cosine"];
+        let cw = |extra: &[&str]| with(&[&cos[..], extra].concat());
+        assert!(is_usage(parse_args(&with(&["--schedule", "linear"]))));
+        // constant では warmup / min-lr を指定できない。
+        assert!(is_usage(parse_args(&with(&["--warmup", "1"]))));
+        assert!(is_usage(parse_args(&with(&["--min-lr", "0.001"]))));
+        // warmup >= steps（既定 steps は 200）。
+        assert!(is_usage(parse_args(&cw(&["--warmup", "200"]))));
+        assert!(is_usage(parse_args(&cw(&[
+            "--steps", "5", "--warmup", "5"
+        ]))));
+        assert!(parse_args(&cw(&["--steps", "5", "--warmup", "4"])).is_ok());
+        assert!(is_usage(parse_args(&cw(&["--warmup", "-1"]))));
+        // min_lr の範囲。
+        assert!(is_usage(parse_args(&cw(&[
+            "--lr", "0.1", "--min-lr", "0.2"
+        ]))));
+        assert!(is_usage(parse_args(&cw(&["--min-lr", "-0.1"]))));
+        assert!(parse_args(&cw(&["--lr", "0.1", "--min-lr", "0.1"])).is_ok());
+        // max-grad-norm。
+        assert!(is_usage(parse_args(&with(&["--max-grad-norm", "0"]))));
+        assert!(is_usage(parse_args(&with(&["--max-grad-norm", "-1"]))));
+        assert!(is_usage(parse_args(&with(&["--max-grad-norm", "inf"]))));
+        assert!(is_usage(parse_args(&with(&["--max-grad-norm", "x"]))));
+        // フラグは値を取らない・重複不可。
+        assert!(is_usage(parse_args(&with(&["--resume=1"]))));
+        assert!(is_usage(parse_args(&with(&["--resume", "--resume"]))));
     }
 
     #[test]
