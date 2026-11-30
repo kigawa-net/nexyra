@@ -91,6 +91,7 @@
 - CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
 - `nexyra train` の `--schedule`（constant/cosine）・`--warmup`・`--min-lr`・
   `--max-grad-norm`・`--resume`
+- 検証損失とベストチェックポイント（`--val-corpus`・`--val-every`・`--save-best`）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
 残り（完了条件の外のフォローアップ）:
@@ -120,9 +121,9 @@
 - Vulkan ローダ（libvulkan.so.1 を dlopen）・インスタンス/デバイス/キューの初期化
 - HOST_VISIBLE バッファ、descriptor set、compute pipeline、command buffer、fence
 - FP32 add カーネル（`VulkanBackend::add`）。Intel Arc A750 と lavapipe で CPU と完全一致
-- FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 共有メモリタイル、Workgroup 同期）。
-  16³〜256³ と端数形状で CPU と一致。256³ で Arc A750 約 54–57 GFLOP/s（タイル化前 32–34）、
-  lavapipe 約 12–17 GFLOP/s
+- FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 スレッドの 32×32 タイル、
+  共有メモリ・Workgroup 同期）。端数形状を含む 16 形状で CPU と一致。
+  Arc A750 で 256³ 約 90 GFLOP/s、512³ 約 240 GFLOP/s（16×16 タイル比 512³ で約 15% 向上）
 - `nexyra serve`: 保存済みモデルを OpenAI 互換 API（`/v1/completions`）として配信
 - batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）と
   Trainer のバッチ学習（損失は全トークン平均）
@@ -133,10 +134,15 @@
 
 未着手:
 
-- レジスタブロッキング（4×4 出力/スレッド）による更なる高速化
-- 複数呼び出しをまとめた submit、device-local メモリ + staging
+- timestamp query でカーネル時間と固定オーバーヘッドを分離
+- 1024³ 以上の評価、BK の変更、vec4 / ダブルバッファ
 - Kernel Fusion
 - CPU/GPU の詳細なベンチマーク比較
+
+検討済み（不採用）:
+
+- 64×64 レジスタブロッキング（各 4×4）: 256³ では workgroup が 16 個しか出ず、
+  Arc A750 で 49–53 GFLOP/s と現行より遅い
 
 **成果物**
 
