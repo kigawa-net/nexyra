@@ -16,6 +16,8 @@ dependencies = [
 name = "nexyra-autograd"
 version = "0.1.0"
 dependencies = [
+ "nexyra-backend-cpu",
+ "nexyra-compute",
  "nexyra-core",
  "nexyra-tensor",
 ]
@@ -113,6 +115,7 @@ name = "nexyra-graph"
 version = "0.1.0"
 dependencies = [
  "nexyra-autograd",
+ "nexyra-backend-cpu",
  "nexyra-core",
  "nexyra-tensor",
 ]
@@ -177,6 +180,7 @@ name = "nexyra-optimizer"
 version = "0.1.0"
 dependencies = [
  "nexyra-autograd",
+ "nexyra-backend-cpu",
  "nexyra-core",
  "nexyra-tensor",
 ]
