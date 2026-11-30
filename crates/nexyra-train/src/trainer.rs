@@ -2,7 +2,7 @@
 
 use nexyra_autograd::Graph;
 use nexyra_checkpoint::Checkpoint;
-use nexyra_collective::RingLink;
+use nexyra_collective::{all_reduce_sum, RingLink};
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_lm::TransformerLm;
@@ -260,6 +260,44 @@ impl Trainer {
             loss: (sum / tokens_total as f64) as f32,
             tokens: tokens_total,
         })
+    }
+
+    /// シャードごとの検証損失を、全ランクでトークン数による重み付き平均にする。
+    ///
+    /// 各ランクは自分の `dataset` を [`Self::evaluate_report`] で評価し、
+    /// `(loss * tokens, tokens)` を全ランクで合計する。`world == 1` はローカル評価と
+    /// 同じ値になる。`world == 0` / `rank >= world` / 合計トークン数 0 はエラー。
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_distributed(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+        link: &mut impl RingLink,
+        rank: usize,
+        world: usize,
+    ) -> Result<f32> {
+        if world == 0 {
+            return Err(Error::invalid_argument(
+                "evaluate_distributed: world must be > 0",
+            ));
+        }
+        if rank >= world {
+            return Err(Error::invalid_argument(format!(
+                "evaluate_distributed: rank {rank} is outside world {world}"
+            )));
+        }
+        let report = self.evaluate_report(graph, be, lm, dataset, fixed_len)?;
+        let mut flat = [report.loss * report.tokens as f32, report.tokens as f32];
+        all_reduce_sum(link, rank, world, &mut flat)?;
+        if !flat[1].is_finite() || flat[1] <= 0.0 {
+            return Err(Error::invalid_argument(
+                "evaluate_distributed: no tokens to average",
+            ));
+        }
+        Ok(flat[0] / flat[1])
     }
 
     /// [`Self::run`] に加え、`checkpoint_every` ステップごと（と最終ステップ後）に

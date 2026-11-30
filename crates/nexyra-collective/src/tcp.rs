@@ -105,4 +105,27 @@ mod tests {
             .unwrap();
         assert!(link.recv_prev().is_err());
     }
+
+    #[test]
+    fn three_ranks_all_reduce_over_tcp() {
+        // 0 -> 1、1 -> 2、2 -> 0 のリング。
+        let (out0, in1) = pair();
+        let (out1, in2) = pair();
+        let (out2, in0) = pair();
+
+        let run = |rank: usize, out: Connection, inc: Connection| {
+            thread::spawn(move || {
+                let mut link = FrameLink::new(out, inc);
+                let mut data = vec![rank as f32; 9];
+                all_reduce_sum(&mut link, rank, 3, &mut data).unwrap();
+                data
+            })
+        };
+        let h0 = run(0, out0, in0);
+        let h1 = run(1, out1, in1);
+        let h2 = run(2, out2, in2);
+        for handle in [h0, h1, h2] {
+            assert_eq!(handle.join().unwrap(), vec![3.0; 9]);
+        }
+    }
 }

@@ -177,6 +177,8 @@
   勾配を平均し、TCP 上の 2 ランクで検証）
 - `Trainer::run_distributed`（各自のデータで backward → 勾配平均 → optimizer。
   TCP 2 ランクで同一パラメータになることを検証）
+- 分散評価（`Trainer::evaluate_distributed`。シャードの損失をトークン数で重み付けして平均）
+- TCP 上の 3 ランク AllReduce の検証
 - ローカルストレージ抽象（`Store` / `LocalStore`、原子的書き込み）
 - チェックポイント形式 v1（名前付き f32 テンソル、リトルエンディアン、CRC-32）
 

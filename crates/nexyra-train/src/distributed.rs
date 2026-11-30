@@ -226,4 +226,57 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn distributed_evaluation_weights_by_tokens() {
+        let (out0, in1) = pair();
+        let (out1, in0) = pair();
+
+        let run = |rank: usize, out: Connection, inc: Connection| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let mut graph = Graph::new();
+                let cfg = LmConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    num_layers: 1,
+                    num_heads: 2,
+                    max_seq_len: 16,
+                    rms_eps: 1e-5,
+                    tie_embeddings: false,
+                };
+                let lm = TransformerLm::init(&mut graph, cfg, 7).unwrap();
+                let fixed = graph.len();
+                let tokens: Vec<u32> = (0..40).map(|i| ((i * 5 + rank) % 30) as u32).collect();
+                let dataset = TokenDataset::from_tokens(tokens);
+                let config = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 1,
+                    learning_rate: 0.01,
+                    seed: 1,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer = Trainer::new(config).unwrap();
+                let local = trainer
+                    .evaluate_report(&mut graph, &be, &lm, &dataset, fixed)
+                    .unwrap();
+                let mut link = FrameLink::new(out, inc);
+                let avg = trainer
+                    .evaluate_distributed(&mut graph, &be, &lm, &dataset, fixed, &mut link, rank, 2)
+                    .unwrap();
+                (local, avg)
+            })
+        };
+        let h0 = run(0, out0, in0);
+        let h1 = run(1, out1, in1);
+        let (l0, a0) = h0.join().unwrap();
+        let (l1, a1) = h1.join().unwrap();
+        let expected = (l0.loss * l0.tokens as f32 + l1.loss * l1.tokens as f32)
+            / ((l0.tokens + l1.tokens) as f32);
+        assert!((a0 - expected).abs() < 1e-5, "{a0} vs {expected}");
+        assert!((a1 - expected).abs() < 1e-5, "{a1} vs {expected}");
+    }
 }
