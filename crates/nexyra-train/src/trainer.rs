@@ -1,0 +1,244 @@
+//! AdamW 学習ループとチェックポイント連携。
+
+use nexyra_autograd::Graph;
+use nexyra_checkpoint::Checkpoint;
+use nexyra_compute::Backend;
+use nexyra_core::{Error, Result};
+use nexyra_lm::TransformerLm;
+use nexyra_optimizer::{AdamW, Optimizer};
+use nexyra_storage::Store;
+
+use crate::dataset::TokenDataset;
+
+/// 学習設定。
+#[derive(Debug, Clone)]
+pub struct TrainConfig {
+    /// 系列長（入力 token 数）。
+    pub seq_len: usize,
+    /// バッチあたりのサンプル数。
+    pub batch_size: usize,
+    /// 総ステップ数。
+    pub steps: usize,
+    /// AdamW の学習率。
+    pub learning_rate: f32,
+    /// シャッフル用シード。
+    pub seed: u64,
+    /// `Some(n)` なら [`Trainer::run_with_checkpoint`] が `n` ステップごとに保存する。
+    pub checkpoint_every: Option<usize>,
+}
+
+impl TrainConfig {
+    /// 0 値（`checkpoint_every = Some(0)` を含む）や非有限・負の学習率を拒否する。
+    pub fn validate(&self) -> Result<()> {
+        let zero = |name: &str| Error::invalid_argument(format!("TrainConfig: {name} must be > 0"));
+        if self.seq_len == 0 {
+            return Err(zero("seq_len"));
+        }
+        if self.batch_size == 0 {
+            return Err(zero("batch_size"));
+        }
+        if self.steps == 0 {
+            return Err(zero("steps"));
+        }
+        if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
+            return Err(Error::invalid_argument(
+                "TrainConfig: learning_rate must be finite and > 0",
+            ));
+        }
+        if self.checkpoint_every == Some(0) {
+            return Err(zero("checkpoint_every"));
+        }
+        Ok(())
+    }
+}
+
+/// 学習の経過。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainReport {
+    /// 実行したステップ数。
+    pub steps: usize,
+    /// 最初のステップの損失（更新前）。
+    pub initial_loss: f32,
+    /// 最後のステップの損失。
+    pub final_loss: f32,
+    /// 各ステップの損失（更新前の値）。
+    pub losses: Vec<f32>,
+}
+
+/// AdamW による学習ループ。
+#[derive(Debug, Clone)]
+pub struct Trainer {
+    config: TrainConfig,
+    optimizer: AdamW,
+}
+
+impl Trainer {
+    /// 設定を検証し、既定の beta などで AdamW を作る。
+    pub fn new(config: TrainConfig) -> Result<Self> {
+        config.validate()?;
+        let optimizer = AdamW::with_lr(config.learning_rate)?;
+        Ok(Self { config, optimizer })
+    }
+
+    /// 設定。
+    pub fn config(&self) -> &TrainConfig {
+        &self.config
+    }
+
+    /// `config.steps` ステップ学習する。
+    ///
+    /// `fixed_len` は LM 初期化直後の `graph.len()`（パラメータ葉の数）。毎ステップ
+    /// `graph.truncate(fixed_len)` で演算ノードを捨てる。損失はバッチ内サンプルの
+    /// cross_entropy の平均。バッチは epoch ごとに [`TokenDataset::batches`] で作り直し、
+    /// 使い切ったら次の epoch へ進む。
+    pub fn run(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+    ) -> Result<TrainReport> {
+        self.run_inner(graph, be, lm, dataset, fixed_len, None)
+    }
+
+    /// [`Self::run`] に加え、`checkpoint_every` ステップごと（と最終ステップ後）に
+    /// `target = (store, key)` へ保存する。`checkpoint_every` が `None` なら最後のみ。
+    pub fn run_with_checkpoint(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+        target: (&dyn Store, &str),
+    ) -> Result<TrainReport> {
+        self.run_inner(graph, be, lm, dataset, fixed_len, Some(target))
+    }
+
+    fn run_inner(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        dataset: &TokenDataset,
+        fixed_len: usize,
+        ckpt: Option<(&dyn Store, &str)>,
+    ) -> Result<TrainReport> {
+        let c = self.config.clone();
+        let params = lm.params();
+        let mut losses = Vec::with_capacity(c.steps);
+        let mut epoch = 0u64;
+        let mut batches = c_batches(&c, dataset, epoch)?;
+        let mut idx = 0;
+        for step in 1..=c.steps {
+            if idx >= batches.len() {
+                epoch += 1;
+                batches = c_batches(&c, dataset, epoch)?;
+                idx = 0;
+            }
+            let batch = &batches[idx];
+            idx += 1;
+
+            graph.truncate(fixed_len);
+            let inv = 1.0 / batch.len() as f32;
+            let mut total = None;
+            for (input, target) in batch {
+                let logits = lm.forward(graph, be, input)?;
+                let loss = graph.cross_entropy(be, logits, target)?;
+                total = Some(match total {
+                    None => loss,
+                    Some(t) => graph.add(be, t, loss)?,
+                });
+            }
+            let total = total.ok_or_else(|| Error::invalid_argument("empty batch"))?;
+            let mean = graph.scale(be, total, inv)?;
+            let value = graph.value(mean)?.to_vec()[0];
+            if !value.is_finite() {
+                return Err(Error::invalid_argument(format!(
+                    "loss became non-finite at step {step}"
+                )));
+            }
+            losses.push(value);
+            graph.backward(be, mean)?;
+            self.optimizer.step(graph, &params)?;
+
+            if let Some((store, key)) = ckpt {
+                let due = c.checkpoint_every.is_some_and(|n| step % n == 0);
+                if due || step == c.steps {
+                    graph.truncate(fixed_len);
+                    self.save(graph, lm, store, key)?;
+                }
+            }
+        }
+        graph.truncate(fixed_len);
+        Ok(TrainReport {
+            steps: c.steps,
+            initial_loss: losses[0],
+            final_loss: losses[losses.len() - 1],
+            losses,
+        })
+    }
+
+    /// LM の全パラメータを `Checkpoint` にして `store` の `key` へ保存する。
+    pub fn save(
+        &self,
+        graph: &Graph,
+        lm: &TransformerLm,
+        store: &(impl Store + ?Sized),
+        key: &str,
+    ) -> Result<()> {
+        let mut ckpt = Checkpoint::new();
+        for (name, id) in lm.named_params(graph) {
+            ckpt.insert(name, graph.value(id)?.clone())?;
+        }
+        ckpt.save(store, key)
+    }
+
+    /// `store` の `key` から読み、`lm` の既存パラメータ葉を `set_value` で更新する。
+    ///
+    /// key が無いとき `must_exist` が真ならエラー、偽なら `Ok(false)`（何も変更しない）。
+    /// 読めたら `Ok(true)`。名前が欠けている・形状が違う場合は、何も更新せずエラー。
+    pub fn load(
+        graph: &mut Graph,
+        lm: &TransformerLm,
+        store: &(impl Store + ?Sized),
+        key: &str,
+        must_exist: bool,
+    ) -> Result<bool> {
+        let Some(ckpt) = Checkpoint::load(store, key, must_exist)? else {
+            return Ok(false);
+        };
+        let named = lm.named_params(graph);
+        let mut updates = Vec::with_capacity(named.len());
+        for (name, id) in named {
+            let t = ckpt.get(&name).ok_or_else(|| {
+                Error::invalid_argument(format!("checkpoint is missing parameter {name:?}"))
+            })?;
+            if t.shape() != graph.value(id)?.shape() {
+                return Err(Error::shape(format!(
+                    "checkpoint parameter {name:?} has a different shape"
+                )));
+            }
+            updates.push((id, t.clone()));
+        }
+        for (id, t) in updates {
+            graph.set_value(id, t)?;
+        }
+        Ok(true)
+    }
+}
+
+fn c_batches(
+    c: &TrainConfig,
+    dataset: &TokenDataset,
+    epoch: u64,
+) -> Result<Vec<crate::dataset::Batch>> {
+    let b = dataset.batches(c.seq_len, c.batch_size, c.seed, epoch)?;
+    if b.is_empty() {
+        return Err(Error::invalid_argument(
+            "dataset has fewer windows than batch_size",
+        ));
+    }
+    Ok(b)
+}

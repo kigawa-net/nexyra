@@ -1,0 +1,227 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use nexyra_autograd::Graph;
+use nexyra_backend_cpu::CpuBackend;
+use nexyra_lm::{LmConfig, TransformerLm};
+use nexyra_storage::Store;
+
+use super::*;
+
+#[derive(Default)]
+struct MemStore(Mutex<HashMap<String, Vec<u8>>>);
+
+impl Store for MemStore {
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.0.lock().unwrap().insert(key.into(), bytes.to_vec());
+        Ok(())
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().get(key).cloned())
+    }
+    fn remove(&self, key: &str) -> Result<bool> {
+        Ok(self.0.lock().unwrap().remove(key).is_some())
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut v: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        v.sort();
+        Ok(v)
+    }
+}
+
+fn ds(n: u32) -> TokenDataset {
+    TokenDataset::from_tokens((0..n).collect())
+}
+
+#[test]
+fn windows_shape_and_targets() {
+    // 20 tokens, seq 4: starts 0,4,8,12 (16+4=20 → start 16 needs 21 tokens, dropped)
+    let w = ds(20).windows(4).unwrap();
+    assert_eq!(w.len(), 4);
+    assert_eq!(w[0], (vec![0, 1, 2, 3], vec![1, 2, 3, 4]));
+    assert_eq!(w[3], (vec![12, 13, 14, 15], vec![13, 14, 15, 16]));
+    assert!(w.iter().all(|(i, t)| i.len() == 4 && t.len() == 4));
+}
+
+#[test]
+fn windows_too_short() {
+    assert!(matches!(
+        ds(4).windows(4),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(ds(5).windows(4).is_ok());
+    assert!(TokenDataset::default().windows(1).is_err());
+    assert!(ds(10).windows(0).is_err());
+}
+
+#[test]
+fn batches_shape_and_remainder_dropped() {
+    let b = ds(41).batches(4, 3, 1, 0).unwrap(); // 10 windows -> 3 batches, 1 dropped
+    assert_eq!(b.len(), 3);
+    assert!(b.iter().all(|x| x.len() == 3));
+    assert!(ds(41).batches(4, 11, 1, 0).unwrap().is_empty());
+    assert!(ds(41).batches(4, 0, 1, 0).is_err());
+    // no window repeated within an epoch
+    let mut starts: Vec<usize> = b.iter().flatten().map(|(i, _)| i[0]).collect();
+    starts.sort();
+    starts.dedup();
+    assert_eq!(starts.len(), 9);
+}
+
+#[test]
+fn batches_deterministic_and_epoch_differs() {
+    let d = ds(200);
+    let a = d.batches(4, 5, 42, 0).unwrap();
+    assert_eq!(a, d.batches(4, 5, 42, 0).unwrap());
+    assert_ne!(a, d.batches(4, 5, 42, 1).unwrap());
+    assert_ne!(a, d.batches(4, 5, 43, 0).unwrap());
+}
+
+#[test]
+fn from_text_roundtrip() {
+    let tok = nexyra_tokenizer::BpeTokenizer::byte_level();
+    let d = TokenDataset::from_text(&tok, "hello").unwrap();
+    assert_eq!(d.len(), 5);
+    assert!(!d.is_empty());
+}
+
+#[test]
+fn config_validation() {
+    let ok = TrainConfig {
+        seq_len: 8,
+        batch_size: 2,
+        steps: 1,
+        learning_rate: 0.01,
+        seed: 0,
+        checkpoint_every: Some(1),
+    };
+    assert!(ok.validate().is_ok());
+    for bad in [
+        TrainConfig {
+            seq_len: 0,
+            ..ok.clone()
+        },
+        TrainConfig {
+            batch_size: 0,
+            ..ok.clone()
+        },
+        TrainConfig {
+            steps: 0,
+            ..ok.clone()
+        },
+        TrainConfig {
+            learning_rate: 0.0,
+            ..ok.clone()
+        },
+        TrainConfig {
+            checkpoint_every: Some(0),
+            ..ok.clone()
+        },
+    ] {
+        assert!(Trainer::new(bad).is_err());
+    }
+}
+
+fn tiny_lm(g: &mut Graph) -> TransformerLm {
+    let cfg = LmConfig {
+        vocab_size: 16,
+        hidden_size: 16,
+        num_layers: 1,
+        num_heads: 2,
+        max_seq_len: 8,
+        ..LmConfig::tiny(16)
+    };
+    TransformerLm::init(g, cfg, 3).unwrap()
+}
+
+fn cfg(steps: usize) -> TrainConfig {
+    TrainConfig {
+        seq_len: 8,
+        batch_size: 2,
+        steps,
+        learning_rate: 0.02,
+        seed: 5,
+        checkpoint_every: None,
+    }
+}
+
+fn repeating() -> TokenDataset {
+    TokenDataset::from_tokens((0..80u32).map(|i| i % 4).collect())
+}
+
+#[test]
+fn training_reduces_loss() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(40)).unwrap();
+    let r = t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    eprintln!("initial {} final {}", r.initial_loss, r.final_loss);
+    assert_eq!(r.steps, 40);
+    assert_eq!(r.losses.len(), 40);
+    assert!(r.final_loss < r.initial_loss);
+    assert!(r.final_loss < r.initial_loss * 0.5);
+    assert_eq!(g.len(), fixed);
+}
+
+#[test]
+fn run_errors_when_dataset_too_small_for_batch() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(1)).unwrap();
+    assert!(t.run(&mut g, &be, &lm, &ds(12), fixed).is_err());
+}
+
+fn logits(g: &mut Graph, be: &CpuBackend, lm: &TransformerLm) -> Vec<f32> {
+    let l = lm.forward(g, be, &[0, 1, 2, 3, 0, 1]).unwrap();
+    g.value(l).unwrap().to_vec()
+}
+
+#[test]
+fn checkpoint_roundtrip() {
+    let be = CpuBackend::new();
+    let store = MemStore::default();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(1)).unwrap();
+    t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    t.save(&g, &lm, &store, "ckpt/a").unwrap();
+    let want = logits(&mut g, &be, &lm);
+    g.truncate(fixed);
+
+    let mut g2 = Graph::new();
+    let lm2 = tiny_lm(&mut g2);
+    assert_ne!(logits(&mut g2, &be, &lm2), want);
+    g2.truncate(fixed);
+    assert!(Trainer::load(&mut g2, &lm2, &store, "ckpt/a", true).unwrap());
+    assert_eq!(logits(&mut g2, &be, &lm2), want);
+
+    assert!(!Trainer::load(&mut g2, &lm2, &store, "nope", false).unwrap());
+    assert!(Trainer::load(&mut g2, &lm2, &store, "nope", true).is_err());
+}
+
+#[test]
+fn run_with_checkpoint_saves() {
+    let be = CpuBackend::new();
+    let store = MemStore::default();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut c = cfg(4);
+    c.checkpoint_every = Some(2);
+    let mut t = Trainer::new(c).unwrap();
+    t.run_with_checkpoint(&mut g, &be, &lm, &repeating(), fixed, (&store, "k"))
+        .unwrap();
+    assert!(store.get("k").unwrap().is_some());
+}

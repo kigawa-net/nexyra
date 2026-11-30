@@ -19,3 +19,11 @@ nexyra-neural.workspace = true
 nexyra-optimizer.workspace = true
 nexyra-checkpoint.workspace = true
 nexyra-collective.workspace = true
+nexyra-lm.workspace = true
+nexyra-tokenizer.workspace = true
+nexyra-autograd.workspace = true
+nexyra-compute.workspace = true
+nexyra-storage.workspace = true
+
+[dev-dependencies]
+nexyra-backend-cpu.workspace = true
