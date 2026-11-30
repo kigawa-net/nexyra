@@ -23,6 +23,13 @@
 //!   - scale: `{ uint count; float factor; }`（`count` は offset 0、`factor` は offset 4、size 8）
 //! - `GlobalInvocationId.x < count` のときだけ `out[gid]` を書く。
 //!
+//! ## SPIR-V matmul カーネル
+//!
+//! [`matmul_f32`] は行優先 f32 の `C[M,N] = A[M,K] * B[K,N]` を計算する。
+//! binding 0/1/2 = A/B/C、push constant `{ uint m; uint k; uint n; }`（offset 0/4/8）、
+//! `LocalSize = 16, 16, 1`（[`MATMUL_LOCAL_X`] / [`MATMUL_LOCAL_Y`]）、
+//! x = 列・y = 行、ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。
+//!
 //! ## glslc を使わない理由
 //!
 //! 開発環境にシェーダコンパイラ（glslc / glslangValidator）が無く、ビルド時の外部ツール依存も
@@ -35,7 +42,10 @@
 pub mod kernels;
 pub mod spirv;
 
-pub use kernels::{elementwise_add, elementwise_mul, relu, scale, LOCAL_SIZE_X};
+pub use kernels::{
+    elementwise_add, elementwise_mul, matmul_f32, relu, scale, LOCAL_SIZE_X, MATMUL_LOCAL_X,
+    MATMUL_LOCAL_Y,
+};
 
 use nexyra_core::{Error, Result};
 

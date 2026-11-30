@@ -5,6 +5,11 @@ use crate::spirv::{BuiltIn, Id, SpirvBuilder, StorageClass, VERSION_1_3};
 /// カーネルのワークグループサイズ（X 方向）。契約の一部。
 pub const LOCAL_SIZE_X: u32 = 64;
 
+/// matmul カーネルのワークグループサイズ（X 方向 = 列）。契約の一部。
+pub const MATMUL_LOCAL_X: u32 = 16;
+/// matmul カーネルのワークグループサイズ（Y 方向 = 行）。契約の一部。
+pub const MATMUL_LOCAL_Y: u32 = 16;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Add,
@@ -125,6 +130,145 @@ fn build(kind: Kind) -> Vec<u32> {
     b.finish()
 }
 
+fn build_matmul() -> Vec<u32> {
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let f32t = b.type_f32();
+    let fn_void = b.type_function(void, &[]);
+
+    // std430 の storage buffer: struct { float data[]; }。
+    let rt_array = b.type_runtime_array(f32t);
+    b.decorate_array_stride(rt_array, 4);
+    let sb_struct = b.type_struct(&[rt_array]);
+    b.decorate_block(sb_struct);
+    b.decorate_member_offset(sb_struct, 0, 0);
+    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
+    let sb_f32_ptr = b.type_pointer(StorageClass::StorageBuffer, f32t);
+
+    // Push constant: { uint m; uint k; uint n; }（offset 0 / 4 / 8）。
+    let pc_struct = b.type_struct(&[u32t, u32t, u32t]);
+    b.decorate_block(pc_struct);
+    for i in 0..3 {
+        b.decorate_member_offset(pc_struct, i, i * 4);
+    }
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let zero_f = b.const_f32(0.0);
+
+    let gid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_a = buffer(&mut b, 0);
+    let buf_b = buffer(&mut b, 1);
+    let buf_c = buffer(&mut b, 2);
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let pre = b.new_label();
+    let header = b.new_label();
+    let loop_body = b.new_label();
+    let cont = b.new_label();
+    let after = b.new_label();
+    let merge_l = b.new_label();
+    // ループ搬送値（Phi から前方参照する）。
+    let i_next = b.reserve_value_id();
+    let sum_next = b.reserve_value_id();
+
+    // entry: col = gid.x, row = gid.y, (m, k, n) を読み、row < m && col < n を判定。
+    b.place_label(entry);
+    let gx_p = b.access_chain(gid_u32_ptr, gid_var, &[c0]);
+    let col = b.load(u32t, gx_p);
+    let gy_p = b.access_chain(gid_u32_ptr, gid_var, &[c1]);
+    let row = b.load(u32t, gy_p);
+    let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
+    let m = b.load(u32t, m_p);
+    let k_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
+    let k = b.load(u32t, k_p);
+    let n_p = b.access_chain(pc_u32_ptr, pc_var, &[c2]);
+    let n = b.load(u32t, n_p);
+    let row_ok = b.ult(boolean, row, m);
+    let col_ok = b.ult(boolean, col, n);
+    let in_range = b.logical_and(boolean, row_ok, col_ok);
+    b.selection_merge(merge_l);
+    b.branch_conditional(in_range, pre, merge_l);
+
+    // pre: ループ前（ループ不変の row * k を計算）。
+    b.place_label(pre);
+    let row_k = b.imul(u32t, row, k);
+    b.branch(header);
+
+    // header: i と sum の Phi、i < k で継続判定。
+    b.place_label(header);
+    let i = b.phi(u32t, &[(c0, pre), (i_next, cont)]);
+    let sum = b.phi(f32t, &[(zero_f, pre), (sum_next, cont)]);
+    let more = b.ult(boolean, i, k);
+    b.loop_merge(after, cont);
+    b.branch_conditional(more, loop_body, after);
+
+    // body: sum += A[row*K + i] * B[i*N + col]。
+    b.place_label(loop_body);
+    let a_idx = b.iadd(u32t, row_k, i);
+    let a_p = b.access_chain(sb_f32_ptr, buf_a, &[c0, a_idx]);
+    let a_v = b.load(f32t, a_p);
+    let i_n = b.imul(u32t, i, n);
+    let b_idx = b.iadd(u32t, i_n, col);
+    let b_p = b.access_chain(sb_f32_ptr, buf_b, &[c0, b_idx]);
+    let b_v = b.load(f32t, b_p);
+    let prod = b.fmul(f32t, a_v, b_v);
+    b.fadd_into(sum_next, f32t, sum, prod);
+    b.branch(cont);
+
+    // continue: i += 1。
+    b.place_label(cont);
+    b.iadd_into(i_next, u32t, i, c1);
+    b.branch(header);
+
+    // after: C[row*N + col] = sum。
+    b.place_label(after);
+    let row_n = b.imul(u32t, row, n);
+    let c_idx = b.iadd(u32t, row_n, col);
+    let c_p = b.access_chain(sb_f32_ptr, buf_c, &[c0, c_idx]);
+    b.store(c_p, sum);
+    b.branch(merge_l);
+
+    b.place_label(merge_l);
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[gid_var]);
+    b.execution_mode_local_size(main, MATMUL_LOCAL_X, MATMUL_LOCAL_Y, 1);
+    b.finish()
+}
+
+/// 行優先 f32 の行列積 `C[M,N] = A[M,K] * B[K,N]`。
+///
+/// - DescriptorSet 0: binding 0 = A、1 = B、2 = C（std430 の `float` 配列）。
+/// - Push constant `{ uint m; uint k; uint n; }`（offset 0 / 4 / 8、size 12）。
+/// - `LocalSize = 16, 16, 1`。`GlobalInvocationId.x` = 列、`.y` = 行。
+///   ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。
+/// - `row < m && col < n` のときだけ `C[row*N + col] = Σ_k A[row*K + k] * B[k*N + col]`
+///   を書く（k 昇順の単純ループ、タイル化なし）。
+pub fn matmul_f32() -> Vec<u32> {
+    build_matmul()
+}
+
 /// `out[i] = a[i] + b[i]`（binding 0/1/2、push constant `{ uint count; }`）。
 pub fn elementwise_add() -> Vec<u32> {
     build(Kind::Add)
@@ -187,7 +331,9 @@ mod tests {
             // 型・ラベル・関数などの結果型なし
             19..=23 | 28..=30 | 32 | 33 | 248 => Some(operands[0]),
             // 結果型 + 結果 ID
-            43 | 54 | 59 | 61 | 65 | 129 | 133 | 136 | 169 | 176 | 186 => Some(operands[1]),
+            43 | 54 | 59 | 61 | 65 | 128 | 129 | 132 | 133 | 136 | 167 | 169 | 176 | 186 | 245 => {
+                Some(operands[1])
+            }
             _ => None,
         }
     }
@@ -313,5 +459,79 @@ mod tests {
         assert_eq!(relu(), relu());
         assert_eq!(scale(), scale());
         assert_ne!(elementwise_add(), elementwise_mul());
+    }
+
+    #[test]
+    fn matmul_structure_matches_contract() {
+        let w = matmul_f32();
+        assert_eq!(w[0], MAGIC);
+        assert_eq!(w[1], VERSION_1_3);
+        let insts = parse(&w);
+
+        // bound が緊密で、結果 ID が重複しない。
+        let mut seen = HashSet::new();
+        for (op, o) in &insts {
+            if let Some(id) = result_id(*op, o) {
+                assert!(id != 0 && seen.insert(id), "duplicate id {id}");
+            }
+        }
+        assert_eq!(w[3], seen.iter().max().unwrap() + 1);
+
+        // エントリポイントと LocalSize。
+        let eps: Vec<_> = insts.iter().filter(|(op, _)| *op == 15).collect();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].1[0], 5);
+        let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(
+            modes[0].1,
+            vec![eps[0].1[1], 17, MATMUL_LOCAL_X, MATMUL_LOCAL_Y, 1]
+        );
+        assert_eq!((MATMUL_LOCAL_X, MATMUL_LOCAL_Y), (16, 16));
+
+        // binding 0/1/2、set 0。
+        let sets = decorations(&insts, 34);
+        let mut binds = decorations(&insts, 33);
+        assert!(sets.iter().all(|(_, s)| *s == 0));
+        assert_eq!(sets.len(), 3);
+        binds.sort_by_key(|&(_, n)| n);
+        assert_eq!(
+            binds.iter().map(|&(_, n)| n).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // push constant: member 0/1/2 が offset 0/4/8。
+        let mut offs: Vec<(u32, u32)> = insts
+            .iter()
+            .filter(|(op, o)| *op == 72 && o[2] == 35)
+            .map(|(_, o)| (o[1], o[3]))
+            .collect();
+        offs.sort_unstable();
+        assert_eq!(offs, vec![(0, 0), (0, 0), (1, 4), (2, 8)]);
+        let pcs = insts
+            .iter()
+            .filter(|(op, o)| *op == 59 && o[2] == 9)
+            .count();
+        assert_eq!(pcs, 1);
+
+        // ループ構造: OpLoopMerge 1 つ、OpPhi 2 つ（i と sum）。
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 246).count(), 1);
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 245).count(), 2);
+
+        // 許可された opcode のみ。
+        let allowed: HashSet<u32> = [
+            14, 15, 16, 17, 19, 20, 21, 22, 23, 29, 30, 32, 33, 43, 54, 56, 59, 61, 62, 65, 71, 72,
+            128, 129, 132, 133, 167, 176, 245, 246, 247, 248, 249, 250, 253,
+        ]
+        .into();
+        for (op, _) in &insts {
+            assert!(allowed.contains(op), "unexpected opcode {op}");
+        }
+    }
+
+    #[test]
+    fn matmul_is_deterministic() {
+        assert_eq!(matmul_f32(), matmul_f32());
+        assert_ne!(matmul_f32(), elementwise_add());
     }
 }

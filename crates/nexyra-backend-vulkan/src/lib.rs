@@ -3,7 +3,7 @@
 //! Vulkan Compute バックエンド（Phase 4 の最小ランタイム）。
 //!
 //! 外部 crate を使わず、`libvulkan.so.1` を `dlopen` して Vulkan を直接呼ぶ。
-//! 現時点で実装している演算は FP32 の要素加算 [`VulkanBackend::add`] のみで、
+//! 実装している演算は FP32 の要素加算 [`VulkanBackend::add`] と行列積 [`VulkanBackend::matmul`] で、
 //! シェーダは [`nexyra_kernel::kernels`] が SPIR-V バイナリとして組み立てる。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 //!
@@ -158,6 +158,8 @@ pub struct VulkanBackend {
     set_layout: Handle,
     pipeline_layout: Handle,
     pipeline: Handle,
+    matmul_pipeline_layout: Handle,
+    matmul_pipeline: Handle,
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     /// キューとコマンドプールは外部同期が必要なので、呼び出しを直列化する。
@@ -266,6 +268,8 @@ impl VulkanBackend {
             set_layout: 0,
             pipeline_layout: 0,
             pipeline: 0,
+            matmul_pipeline_layout: 0,
+            matmul_pipeline: 0,
             mem_props,
             info,
             lock: Mutex::new(()),
@@ -352,11 +356,26 @@ impl VulkanBackend {
         };
         check(r, "vkCreateDescriptorSetLayout")?;
 
-        // pipeline layout: set 0 + push constant（u32 count、offset 0）。
+        let add_code = nexyra_kernel::kernels::elementwise_add();
+        let (layout, pipeline) = self.make_pipeline(&add_code, 4)?;
+        self.pipeline_layout = layout;
+        self.pipeline = pipeline;
+        let mm_code = nexyra_kernel::kernels::matmul_f32();
+        let (layout, pipeline) = self.make_pipeline(&mm_code, 12)?;
+        self.matmul_pipeline_layout = layout;
+        self.matmul_pipeline = pipeline;
+        Ok(())
+    }
+
+    /// `push_size` バイトの push constant を持つ pipeline layout と、
+    /// `code` からのコンピュートパイプラインを作る。失敗時は作りかけを破棄する。
+    fn make_pipeline(&self, code: &[u32], push_size: u32) -> Result<(Handle, Handle)> {
+        let fns = self.ctx.fns;
+        let device = self.device;
         let range = ffi::PushConstantRange {
             stage_flags: ffi::SHADER_STAGE_COMPUTE,
             offset: 0,
-            size: 4,
+            size: push_size,
         };
         let pl_info = ffi::PipelineLayoutCreateInfo {
             s_type: ffi::ST_PIPELINE_LAYOUT_CREATE_INFO,
@@ -367,14 +386,11 @@ impl VulkanBackend {
             push_constant_range_count: 1,
             p_push_constant_ranges: &range,
         };
+        let mut layout: Handle = 0;
         // SAFETY: set_layout と range は呼び出し中生存。
-        let r = unsafe {
-            (fns.create_pipeline_layout)(device, &pl_info, ptr::null(), &mut self.pipeline_layout)
-        };
+        let r = unsafe { (fns.create_pipeline_layout)(device, &pl_info, ptr::null(), &mut layout) };
         check(r, "vkCreatePipelineLayout")?;
 
-        // シェーダモジュールとコンピュートパイプライン。
-        let code = nexyra_kernel::kernels::elementwise_add();
         let module_info = ffi::ShaderModuleCreateInfo {
             s_type: ffi::ST_SHADER_MODULE_CREATE_INFO,
             p_next: ptr::null(),
@@ -386,7 +402,11 @@ impl VulkanBackend {
         // SAFETY: code は code_size バイトの有効な u32 配列で、呼び出し中生存。
         let r =
             unsafe { (fns.create_shader_module)(device, &module_info, ptr::null(), &mut module) };
-        check(r, "vkCreateShaderModule")?;
+        if let Err(e) = check(r, "vkCreateShaderModule") {
+            // SAFETY: layout は直前に作成した有効なハンドルで未使用。
+            unsafe { (fns.destroy_pipeline_layout)(device, layout, ptr::null()) };
+            return Err(e);
+        }
         let pipe_info = ffi::ComputePipelineCreateInfo {
             s_type: ffi::ST_COMPUTE_PIPELINE_CREATE_INFO,
             p_next: ptr::null(),
@@ -400,24 +420,23 @@ impl VulkanBackend {
                 p_name: cstr!("main").as_ptr(),
                 p_specialization_info: ptr::null(),
             },
-            layout: self.pipeline_layout,
+            layout,
             base_pipeline_handle: 0,
             base_pipeline_index: -1,
         };
+        let mut pipeline: Handle = 0;
         // SAFETY: module と layout は有効、pipe_info は呼び出し中生存。
         let r = unsafe {
-            (fns.create_compute_pipelines)(
-                device,
-                0,
-                1,
-                &pipe_info,
-                ptr::null(),
-                &mut self.pipeline,
-            )
+            (fns.create_compute_pipelines)(device, 0, 1, &pipe_info, ptr::null(), &mut pipeline)
         };
         // SAFETY: module は有効。パイプライン作成後は不要なので成否に関わらず破棄する。
         unsafe { (fns.destroy_shader_module)(device, module, ptr::null()) };
-        check(r, "vkCreateComputePipelines")
+        if let Err(e) = check(r, "vkCreateComputePipelines") {
+            // SAFETY: layout は有効で、パイプラインは作られていない。
+            unsafe { (fns.destroy_pipeline_layout)(device, layout, ptr::null()) };
+            return Err(e);
+        }
+        Ok((layout, pipeline))
     }
 
     /// `HOST_VISIBLE | HOST_COHERENT` を満たすメモリタイプを探す。
@@ -454,11 +473,75 @@ impl VulkanBackend {
 
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut call = Call::new(self);
-        call.create_buffers(bytes)?;
+        call.create_buffers([bytes; 3])?;
         call.write(0, a)?;
         call.write(1, b)?;
-        call.record_and_submit(count, groups)?;
+        call.record_and_submit(
+            (self.pipeline, self.pipeline_layout),
+            &count.to_ne_bytes(),
+            [groups, 1, 1],
+        )?;
         call.read(2, n)
+    }
+
+    /// GPU 上で行優先 f32 の行列積 `C[m,n] = A[m,k] * B[k,n]` を計算して返す。
+    ///
+    /// - `a.len() != m*k` または `b.len() != k*n` の場合は `Error::Shape`。
+    /// - `m*k` / `k*n` / `m*n` や `u32` に収まらない次元は `Error::Overflow`。
+    /// - `m == 0` または `n == 0` は空の結果、`k == 0` は 0 埋めの `m*n` 要素を返す
+    ///   （いずれも GPU を使わない）。
+    /// - ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。どちらかが 65535 を超える場合は
+    ///   `Error::Unsupported`。
+    ///
+    /// 呼び出しごとにバッファと descriptor set を作って解放する（パイプラインは再利用）。
+    pub fn matmul(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
+        if a.len() != mk || b.len() != kn {
+            return Err(Error::Shape {
+                message: format!(
+                    "matmul: expected a.len()={mk} (m*k), b.len()={kn} (k*n), got {} and {}",
+                    a.len(),
+                    b.len()
+                ),
+            });
+        }
+        if mn == 0 {
+            return Ok(Vec::new());
+        }
+        if k == 0 {
+            return Ok(vec![0.0; mn]);
+        }
+        let m32 = u32::try_from(m).map_err(|_| Error::Overflow)?;
+        let k32 = u32::try_from(k).map_err(|_| Error::Overflow)?;
+        let n32 = u32::try_from(n).map_err(|_| Error::Overflow)?;
+        let a_bytes = mk.checked_mul(4).ok_or(Error::Overflow)?;
+        let b_bytes = kn.checked_mul(4).ok_or(Error::Overflow)?;
+        let c_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
+        let groups_x = n32.div_ceil(nexyra_kernel::kernels::MATMUL_LOCAL_X);
+        let groups_y = m32.div_ceil(nexyra_kernel::kernels::MATMUL_LOCAL_Y);
+        if groups_x > MAX_GROUPS || groups_y > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "matmul: matrix too large for one dispatch",
+            ));
+        }
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&m32.to_ne_bytes());
+        push[4..8].copy_from_slice(&k32.to_ne_bytes());
+        push[8..12].copy_from_slice(&n32.to_ne_bytes());
+
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut call = Call::new(self);
+        call.create_buffers([a_bytes, b_bytes, c_bytes])?;
+        call.write(0, a)?;
+        call.write(1, b)?;
+        call.record_and_submit(
+            (self.matmul_pipeline, self.matmul_pipeline_layout),
+            &push,
+            [groups_x, groups_y, 1],
+        )?;
+        call.read(2, mn)
     }
 }
 
@@ -473,11 +556,15 @@ impl Drop for VulkanBackend {
         // 先に device を idle にしてから、依存関係の逆順に破棄し、最後に device を破棄する。
         unsafe {
             (f.device_wait_idle)(d);
-            if self.pipeline != 0 {
-                (f.destroy_pipeline)(d, self.pipeline, ptr::null());
+            for pipeline in [self.pipeline, self.matmul_pipeline] {
+                if pipeline != 0 {
+                    (f.destroy_pipeline)(d, pipeline, ptr::null());
+                }
             }
-            if self.pipeline_layout != 0 {
-                (f.destroy_pipeline_layout)(d, self.pipeline_layout, ptr::null());
+            for layout in [self.pipeline_layout, self.matmul_pipeline_layout] {
+                if layout != 0 {
+                    (f.destroy_pipeline_layout)(d, layout, ptr::null());
+                }
             }
             if self.set_layout != 0 {
                 (f.destroy_descriptor_set_layout)(d, self.set_layout, ptr::null());
@@ -490,7 +577,7 @@ impl Drop for VulkanBackend {
     }
 }
 
-/// 1 回の `add` 呼び出しで使う一時オブジェクト。Drop で必ず解放する。
+/// 1 回の `add` / `matmul` 呼び出しで使う一時オブジェクト。Drop で必ず解放する。
 struct Call<'a> {
     be: &'a VulkanBackend,
     /// (buffer, memory)。0 は未作成。
@@ -511,11 +598,11 @@ impl<'a> Call<'a> {
         }
     }
 
-    /// 3 つの storage buffer（a, b, out）を作ってメモリを束縛する。
-    fn create_buffers(&mut self, bytes: usize) -> Result<()> {
+    /// 3 つの storage buffer（a, b, out）を、それぞれ `sizes` バイトで作ってメモリを束縛する。
+    fn create_buffers(&mut self, sizes: [usize; 3]) -> Result<()> {
         let f = &self.be.ctx.fns;
         let dev = self.be.device;
-        for i in 0..3 {
+        for (i, &bytes) in sizes.iter().enumerate() {
             let info = ffi::BufferCreateInfo {
                 s_type: ffi::ST_BUFFER_CREATE_INFO,
                 p_next: ptr::null(),
@@ -598,7 +685,12 @@ impl<'a> Call<'a> {
     }
 
     /// descriptor set・command buffer・fence を用意して dispatch し、完了を待つ。
-    fn record_and_submit(&mut self, count: u32, groups: u32) -> Result<()> {
+    fn record_and_submit(
+        &mut self,
+        (pipeline, layout): (Handle, Handle),
+        push: &[u8],
+        groups: [u32; 3],
+    ) -> Result<()> {
         let be = self.be;
         let f = &be.ctx.fns;
         let dev = be.device;
@@ -665,7 +757,6 @@ impl<'a> Call<'a> {
         let r = unsafe { (f.allocate_command_buffers)(dev, &cb_alloc, &mut self.cmd) };
         check(r, "vkAllocateCommandBuffers")?;
         let cmd = self.cmd;
-        let count_ptr: *const u32 = &count;
 
         let begin = ffi::CommandBufferBeginInfo {
             s_type: ffi::ST_COMMAND_BUFFER_BEGIN_INFO,
@@ -680,18 +771,18 @@ impl<'a> Call<'a> {
             dst_access_mask: ffi::ACCESS_HOST_READ,
         };
         // SAFETY: cmd は初期状態の primary command buffer。pipeline / layout / set は有効で、
-        // push constant は layout の range（offset 0, size 4）に一致する。
+        // push constant は layout の range（offset 0、size = push.len()）に一致する。
         // barrier は shader 書き込みをホスト読み出しに可視化する。
         let r = unsafe {
             check(
                 (f.begin_command_buffer)(cmd, &begin),
                 "vkBeginCommandBuffer",
             )?;
-            (f.cmd_bind_pipeline)(cmd, ffi::PIPELINE_BIND_POINT_COMPUTE, be.pipeline);
+            (f.cmd_bind_pipeline)(cmd, ffi::PIPELINE_BIND_POINT_COMPUTE, pipeline);
             (f.cmd_bind_descriptor_sets)(
                 cmd,
                 ffi::PIPELINE_BIND_POINT_COMPUTE,
-                be.pipeline_layout,
+                layout,
                 0,
                 1,
                 &set,
@@ -700,13 +791,13 @@ impl<'a> Call<'a> {
             );
             (f.cmd_push_constants)(
                 cmd,
-                be.pipeline_layout,
+                layout,
                 ffi::SHADER_STAGE_COMPUTE,
                 0,
-                4,
-                count_ptr.cast::<c_void>(),
+                push.len() as u32,
+                push.as_ptr().cast::<c_void>(),
             );
-            (f.cmd_dispatch)(cmd, groups, 1, 1);
+            (f.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
             (f.cmd_pipeline_barrier)(
                 cmd,
                 ffi::PIPELINE_STAGE_COMPUTE,
@@ -897,5 +988,136 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    fn cpu_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+        let mut c = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0f32;
+                for p in 0..k {
+                    sum += a[i * k + p] * b[p * n + j];
+                }
+                c[i * n + j] = sum;
+            }
+        }
+        c
+    }
+
+    fn mat(len: usize, seed: u32) -> Vec<f32> {
+        // 決定的な擬似乱数で [-1, 1) を作る。
+        let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    /// 絶対 1e-3 または相対 1e-4 の大きい方を許容誤差とし、最大誤差を返す。
+    fn assert_close(got: &[f32], want: &[f32], what: &str) -> f32 {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        let mut max_err = 0.0f32;
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            let err = (g - w).abs();
+            let tol = 1e-3f32.max(1e-4 * w.abs());
+            assert!(err <= tol, "{what}[{i}]: got {g}, want {w}, err {err}");
+            max_err = max_err.max(err);
+        }
+        max_err
+    }
+
+    #[test]
+    fn matmul_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for (m, k, n) in [
+                (1, 1, 1),
+                (2, 3, 2),
+                (16, 16, 16),
+                (17, 19, 23),
+                (64, 32, 48),
+            ] {
+                let a = mat(m * k, 1);
+                let b = mat(k * n, 2);
+                let got = be.matmul(&a, &b, m, k, n).unwrap();
+                let err = assert_close(&got, &cpu_matmul(&a, &b, m, k, n), "matmul");
+                println!("matmul {m}x{k}x{n}: max abs err {err:e}");
+            }
+        });
+    }
+
+    #[test]
+    fn matmul_known_values() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let be = VulkanBackend::new().unwrap();
+        // [[1,2,3],[4,5,6]] * [[7,8],[9,10],[11,12]] = [[58,64],[139,154]]
+        let got = be
+            .matmul(
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+                2,
+                3,
+                2,
+            )
+            .unwrap();
+        assert_eq!(got, vec![58.0, 64.0, 139.0, 154.0]);
+    }
+
+    #[test]
+    fn matmul_empty_dimensions() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let be = VulkanBackend::new().unwrap();
+        assert!(be.matmul(&[], &[1.0, 2.0], 0, 1, 2).unwrap().is_empty());
+        assert!(be.matmul(&[1.0, 2.0], &[], 2, 1, 0).unwrap().is_empty());
+        assert!(be.matmul(&[], &[], 0, 0, 0).unwrap().is_empty());
+        assert_eq!(be.matmul(&[], &[], 2, 0, 3).unwrap(), vec![0.0; 6]);
+    }
+
+    #[test]
+    fn matmul_shape_and_overflow_errors() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let be = VulkanBackend::new().unwrap();
+        let err = be.matmul(&[1.0; 5], &[1.0; 6], 2, 3, 2).unwrap_err();
+        assert!(matches!(err, Error::Shape { .. }), "{err:?}");
+        let err = be.matmul(&[1.0; 6], &[1.0; 5], 2, 3, 2).unwrap_err();
+        assert!(matches!(err, Error::Shape { .. }), "{err:?}");
+        let err = be.matmul(&[], &[], usize::MAX, 2, 1).unwrap_err();
+        assert!(matches!(err, Error::Overflow), "{err:?}");
+    }
+
+    #[test]
+    fn matmul_repeated_and_interleaved_with_add() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let (m, k, n) = (33, 20, 17);
+            let a = mat(m * k, 7);
+            let b = mat(k * n, 8);
+            let want = cpu_matmul(&a, &b, m, k, n);
+            let first = be.matmul(&a, &b, m, k, n).unwrap();
+            let second = be.matmul(&a, &b, m, k, n).unwrap();
+            assert_eq!(first, second);
+            assert_close(&first, &want, "matmul");
+            let (x, y) = data(100, 1.0);
+            assert_eq!(be.add(&x, &y).unwrap(), cpu_add(&x, &y));
+            assert_close(
+                &be.matmul(&a, &b, m, k, n).unwrap(),
+                &want,
+                "matmul after add",
+            );
+        });
     }
 }

@@ -44,9 +44,14 @@ mod op {
     pub const SELECT: u32 = 169;
     pub const ULESS_THAN: u32 = 176;
     pub const FORD_GREATER_THAN: u32 = 186;
+    pub const IADD: u32 = 128;
     pub const FADD: u32 = 129;
+    pub const IMUL: u32 = 132;
     pub const FMUL: u32 = 133;
     pub const FDIV: u32 = 136;
+    pub const LOGICAL_AND: u32 = 167;
+    pub const PHI: u32 = 245;
+    pub const LOOP_MERGE: u32 = 246;
     pub const SELECTION_MERGE: u32 = 247;
     pub const LABEL: u32 = 248;
     pub const BRANCH: u32 = 249;
@@ -138,6 +143,10 @@ pub struct SpirvBuilder {
     block_open: bool,
     placed_labels: HashSet<Id>,
     referenced_labels: HashSet<Id>,
+    /// `reserve_value_id` で確保済みでまだ定義されていない ID。
+    reserved_values: HashSet<Id>,
+    /// 現在のブロックに `OpPhi` 以外の命令が既にあるか。
+    block_has_non_phi: bool,
 }
 
 impl SpirvBuilder {
@@ -167,6 +176,8 @@ impl SpirvBuilder {
             block_open: false,
             placed_labels: HashSet::new(),
             referenced_labels: HashSet::new(),
+            reserved_values: HashSet::new(),
+            block_has_non_phi: false,
         }
     }
 
@@ -415,11 +426,34 @@ impl SpirvBuilder {
         assert!(self.placed_labels.insert(label), "label placed twice");
         push_inst(&mut self.functions, op::LABEL, &[label.0]);
         self.block_open = true;
+        self.block_has_non_phi = false;
     }
 
     fn body(&mut self, opcode: u32, operands: &[u32]) {
         assert!(self.block_open, "instruction outside a basic block");
+        if opcode != op::PHI {
+            self.block_has_non_phi = true;
+        }
         push_inst(&mut self.functions, opcode, operands);
+    }
+
+    /// 後で `*_into` で定義する値 ID を前方参照用に確保する（`OpPhi` のループ搬送値用）。
+    ///
+    /// `finish` までに必ず定義すること。
+    pub fn reserve_value_id(&mut self) -> Id {
+        let id = self.fresh_id();
+        self.reserved_values.insert(id);
+        id
+    }
+
+    fn body_result_into(&mut self, id: Id, opcode: u32, ty: Id, operands: &[u32]) {
+        assert!(
+            self.reserved_values.remove(&id),
+            "id was not reserved or is already defined"
+        );
+        let mut ops = vec![ty.0, id.0];
+        ops.extend_from_slice(operands);
+        self.body(opcode, &ops);
     }
 
     fn body_result(&mut self, opcode: u32, ty: Id, operands: &[u32]) -> Id {
@@ -455,6 +489,58 @@ impl SpirvBuilder {
     /// `OpFAdd`。
     pub fn fadd(&mut self, ty: Id, a: Id, b: Id) -> Id {
         self.body_result(op::FADD, ty, &[a.0, b.0])
+    }
+
+    /// `OpIAdd`（整数）。
+    pub fn iadd(&mut self, ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::IADD, ty, &[a.0, b.0])
+    }
+
+    /// `OpIAdd`。結果 ID は [`reserve_value_id`](Self::reserve_value_id) で確保したもの。
+    pub fn iadd_into(&mut self, result: Id, ty: Id, a: Id, b: Id) {
+        self.body_result_into(result, op::IADD, ty, &[a.0, b.0]);
+    }
+
+    /// `OpIMul`（整数）。
+    pub fn imul(&mut self, ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::IMUL, ty, &[a.0, b.0])
+    }
+
+    /// `OpFAdd`。結果 ID は [`reserve_value_id`](Self::reserve_value_id) で確保したもの。
+    pub fn fadd_into(&mut self, result: Id, ty: Id, a: Id, b: Id) {
+        self.body_result_into(result, op::FADD, ty, &[a.0, b.0]);
+    }
+
+    /// `OpLogicalAnd`（bool 同士）。
+    pub fn logical_and(&mut self, bool_ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::LOGICAL_AND, bool_ty, &[a.0, b.0])
+    }
+
+    /// `OpPhi`。`incoming` は `(値, 直前ブロックのラベル)` の組。
+    /// 値はループ搬送のため [`reserve_value_id`](Self::reserve_value_id) の前方参照でもよい。
+    ///
+    /// # Panics
+    /// ブロックの先頭（他の命令より前）でない場合、または `incoming` が空の場合。
+    pub fn phi(&mut self, ty: Id, incoming: &[(Id, Id)]) -> Id {
+        assert!(!incoming.is_empty(), "phi needs at least one incoming edge");
+        assert!(
+            !self.block_has_non_phi,
+            "OpPhi must precede other instructions in a block"
+        );
+        let mut ops = Vec::with_capacity(incoming.len() * 2);
+        for &(value, parent) in incoming {
+            ops.push(value.0);
+            ops.push(parent.0);
+            self.referenced_labels.insert(parent);
+        }
+        self.body_result(op::PHI, ty, &ops)
+    }
+
+    /// `OpLoopMerge`（フラグ None）。直後に分岐命令を置くこと。
+    pub fn loop_merge(&mut self, merge: Id, continue_target: Id) {
+        self.referenced_labels.insert(merge);
+        self.referenced_labels.insert(continue_target);
+        self.body(op::LOOP_MERGE, &[merge.0, continue_target.0, 0]);
     }
 
     /// `OpFMul`。
@@ -516,6 +602,10 @@ impl SpirvBuilder {
         assert!(!self.function_open, "function still open");
         assert!(self.entry_count > 0, "module has no entry point");
         assert!(
+            self.reserved_values.is_empty(),
+            "reserved value id was never defined"
+        );
+        assert!(
             self.referenced_labels.is_subset(&self.placed_labels),
             "branch to a label that was never placed"
         );
@@ -564,6 +654,52 @@ mod tests {
         let len = b.annotations.len();
         b.decorate_binding(t, 0);
         assert_eq!(b.annotations.len(), len);
+    }
+
+    #[test]
+    #[should_panic(expected = "precede")]
+    fn phi_after_other_instruction_is_rejected() {
+        let mut b = SpirvBuilder::new(VERSION_1_3);
+        let v = b.type_void();
+        let u = b.type_u32();
+        let c = b.const_u32(1);
+        let ft = b.type_function(v, &[]);
+        b.begin_function(v, ft);
+        let l = b.new_label();
+        b.place_label(l);
+        b.iadd(u, c, c);
+        b.phi(u, &[(c, l)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "never defined")]
+    fn undefined_reserved_id_is_rejected() {
+        let mut b = SpirvBuilder::new(VERSION_1_3);
+        let v = b.type_void();
+        let ft = b.type_function(v, &[]);
+        let f = b.begin_function(v, ft);
+        let l = b.new_label();
+        b.place_label(l);
+        b.reserve_value_id();
+        b.ret();
+        b.end_function();
+        b.entry_point(f, "main", &[]);
+        b.finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "not reserved")]
+    fn into_requires_reservation() {
+        let mut b = SpirvBuilder::new(VERSION_1_3);
+        let v = b.type_void();
+        let u = b.type_u32();
+        let c = b.const_u32(1);
+        let ft = b.type_function(v, &[]);
+        b.begin_function(v, ft);
+        let l = b.new_label();
+        b.place_label(l);
+        let x = b.fresh_id();
+        b.iadd_into(x, u, c, c);
     }
 
     #[test]
