@@ -9,10 +9,11 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 複数のコンピューターがニューラルネットワークの一部を担当し、協調して 1 つの大規模言語モデルとして
 振る舞うことを目指します。名称は Nexus（接続・結合）と Neural（神経回路）に由来します。
 
-> **現在の状態: Phase 3（Language Model）進行中**
-> Phase 0–2 は完了し、Transformer の部品（Attention・FFN・RMSNorm・Embedding・Block）、
-> トークンサンプリング、チェックポイント保存まで実装済みです（テスト 133 件）。
-> LM 本体（backbone と LM head）・学習ループ・自己回帰生成は未着手です。
+> **現在の状態: Phase 3（Language Model）進行中（KV cache 以外は実装）**
+> Tokenizer → Transformer LM → 学習 → チェックポイント → 自己回帰生成までが
+> 一通り動きます（テスト 157 件）。`cargo run -p nexyra-cli --example tiny_lm` で
+> 小さなコーパスの学習と生成を実行できます。
+> 残りは KV cache・生成の高速化・batch 次元の導入です。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次

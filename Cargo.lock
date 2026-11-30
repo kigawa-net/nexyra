@@ -83,9 +83,15 @@ name = "nexyra-cli"
 version = "0.1.0"
 dependencies = [
  "nexyra-api",
+ "nexyra-autograd",
+ "nexyra-backend-cpu",
+ "nexyra-compute",
  "nexyra-core",
  "nexyra-infer",
+ "nexyra-lm",
  "nexyra-runtime",
+ "nexyra-storage",
+ "nexyra-tokenizer",
  "nexyra-train",
 ]
 
@@ -124,6 +130,9 @@ dependencies = [
 name = "nexyra-infer"
 version = "0.1.0"
 dependencies = [
+ "nexyra-autograd",
+ "nexyra-backend-cpu",
+ "nexyra-compute",
  "nexyra-core",
  "nexyra-graph",
  "nexyra-lm",
@@ -255,11 +264,17 @@ dependencies = [
 name = "nexyra-train"
 version = "0.1.0"
 dependencies = [
+ "nexyra-autograd",
+ "nexyra-backend-cpu",
  "nexyra-checkpoint",
  "nexyra-collective",
+ "nexyra-compute",
  "nexyra-core",
  "nexyra-graph",
+ "nexyra-lm",
  "nexyra-neural",
  "nexyra-optimizer",
+ "nexyra-storage",
  "nexyra-tensor",
+ "nexyra-tokenizer",
 ]

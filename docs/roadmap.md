@@ -82,12 +82,16 @@
   gather_rows・SiLU・cross entropy（いずれも backward 付き）
 - トークンサンプリング（greedy・temperature・top-k・top-p、決定的 PRNG）
 - チェックポイントのバイナリ保存・読み込み（CRC-32 による破損検出）
+- `TransformerLm`（Embedding → N×Block → final RMSNorm → LM head、tie embeddings 対応）
+- `TokenDataset` / `Trainer`（決定的なバッチ化、AdamW、損失平均、チェックポイント連携）
+- `Generator`（自己回帰生成、greedy/サンプリング、eos と最大長の制御）
+- 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
-未着手:
+残り:
 
-- Transformer backbone と LM head（`nexyra-lm`）
-- 小規模モデルの事前学習ループ（`nexyra-train`）
-- 自己回帰生成と KV cache（`nexyra-infer`）
+- KV cache（現在は毎ステップ系列全体を再計算）
+- batch 次元を持つ forward（現在は 1 系列ずつ）
+- CLI のサブコマンド化（現状は example で実行）
 
 **成果物**
 
@@ -190,3 +194,4 @@
 - WAN での実用性（帯域・遅延・パケット損失）の検証（Phase 7）
 - 分散学習の収束性（Phase 5）
 - 独自アーキテクチャの有効性をどう比較評価するか（Phase 6 以降）
+- token ID の型が `u32`（tokenizer）と `usize`（LM・train・infer）で分かれている。早めに統一する
