@@ -35,9 +35,9 @@ impl Dim3 {
         Self { x, y: 1, z: 1 }
     }
 
-    /// 総要素数。`u64` で計算するためオーバーフローしない。
+    /// 総要素数。`u64` に収まらない場合は `u64::MAX` に飽和する（0 の判定は正確）。
     pub const fn volume(self) -> u64 {
-        self.x as u64 * self.y as u64 * self.z as u64
+        (self.x as u64 * self.y as u64).saturating_mul(self.z as u64)
     }
 }
 
@@ -105,9 +105,9 @@ impl LaunchConfig {
         Self::new(Dim3::linear(groups), Dim3::linear(workgroup_size))
     }
 
-    /// 起動されるスレッドの総数。
+    /// 起動されるスレッドの総数。`u64` を超える場合は飽和する。
     pub const fn total_threads(&self) -> u64 {
-        self.grid.volume() * self.workgroup.volume()
+        self.grid.volume().saturating_mul(self.workgroup.volume())
     }
 }
 
@@ -119,7 +119,7 @@ mod tests {
     fn dim3_volume() {
         assert_eq!(Dim3::new(2, 3, 4).volume(), 24);
         assert_eq!(Dim3::linear(7).volume(), 7);
-        assert!(Dim3::new(u32::MAX, u32::MAX, u32::MAX).volume() > 0);
+        assert_eq!(Dim3::new(u32::MAX, u32::MAX, u32::MAX).volume(), u64::MAX);
     }
 
     #[test]
