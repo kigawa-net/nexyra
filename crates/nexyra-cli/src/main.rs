@@ -1,7 +1,7 @@
-//! nexyra-cli のエントリポイント。
-//!
-//! 現時点ではバージョン表示のみ。サブコマンドは実装フェーズで追加する。
+//! nexyra-cli のエントリポイント。処理は [`nexyra_cli::run`] に委譲する。
 
 fn main() {
-    println!("nexyra {}", env!("CARGO_PKG_VERSION"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = nexyra_cli::run(&args, &mut std::io::stdout(), &mut std::io::stderr());
+    std::process::exit(code);
 }

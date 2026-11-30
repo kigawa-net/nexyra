@@ -1,11 +1,227 @@
 //! # nexyra-cli
 //!
-//! CLI エントリポイント。
+//! `nexyra` コマンドの実装。`main` は [`run`] を呼ぶだけの薄い入口で、
+//! 学習は [`run_train`]、生成は [`run_generate`] としてライブラリから直接呼べる。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
-//! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
+//! ## モデルディレクトリ
+//!
+//! `train` は出力先に次の 3 ファイルを書く。
+//!
+//! | ファイル | 内容 |
+//! |---|---|
+//! | `config` | [`LmConfig`](nexyra_lm::LmConfig)。形式は [`config`] モジュール参照 |
+//! | `tokenizer.bpe` | `BpeTokenizer::save` の出力 |
+//! | `model.ckpt` | `Trainer::save`（`LocalStore` 経由）の全パラメータ |
+//!
+//! `generate` は同じ 3 ファイルを読む。
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod args;
+pub mod config;
+pub mod error;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use nexyra_autograd::Graph;
+use nexyra_backend_cpu::CpuBackend;
+use nexyra_core::Error;
+use nexyra_infer::{GenerateConfig, Generator, Sampler, SamplingConfig};
+use nexyra_lm::{LmConfig, TransformerLm};
+use nexyra_storage::LocalStore;
+use nexyra_tokenizer::BpeTokenizer;
+use nexyra_train::{TokenDataset, TrainConfig, Trainer};
+
+pub use args::{parse_args, Command, GenerateArgs, TrainArgs, USAGE};
+pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-cli";
+/// モデルディレクトリ内の設定ファイル名。
+pub const CONFIG_FILE: &str = "config";
+/// モデルディレクトリ内のトークナイザファイル名。
+pub const TOKENIZER_FILE: &str = "tokenizer.bpe";
+/// モデルディレクトリ内の重みファイル名。
+pub const CHECKPOINT_FILE: &str = "model.ckpt";
+
+/// [`run_train`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainSummary {
+    /// 実際の語彙サイズ（目標より小さくなることがある）。
+    pub vocab_size: usize,
+    /// パラメータの総要素数。
+    pub num_parameters: usize,
+    /// 最初のステップの loss。
+    pub initial_loss: f32,
+    /// 最後のステップの loss。
+    pub final_loss: f32,
+    /// 保存先ディレクトリ。
+    pub out_dir: PathBuf,
+}
+
+/// [`run_generate`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateOutput {
+    /// プロンプトを含む全トークン列。
+    pub tokens: Vec<u32>,
+    /// プロンプト部分のトークン数。
+    pub prompt_len: usize,
+    /// `tokens` をデコードしたテキスト。
+    pub text: String,
+}
+
+fn io_err(what: &str, path: &Path, e: &std::io::Error) -> Error {
+    Error::io(format!("failed to {what} {}: {e}", path.display()))
+}
+
+/// コーパスから BPE とモデルを学習し、`args.out` に保存する。
+///
+/// # Errors
+///
+/// コーパスの読み込み・保存の I/O 失敗は `Error::Io`、学習の失敗は
+/// 各クレートのエラー（いずれも [`CliError::Runtime`]）。
+pub fn run_train(args: &TrainArgs) -> Result<TrainSummary, CliError> {
+    let corpus = std::fs::read_to_string(&args.corpus)
+        .map_err(|e| io_err("read corpus", &args.corpus, &e))?;
+    let tokenizer = BpeTokenizer::train(&corpus, args.vocab)?;
+
+    let config = LmConfig {
+        vocab_size: tokenizer.vocab_size(),
+        hidden_size: args.hidden,
+        num_layers: args.layers,
+        num_heads: args.heads,
+        max_seq_len: args.seq_len,
+        rms_eps: 1e-5,
+        tie_embeddings: false,
+    };
+    let mut graph = Graph::new();
+    let lm = TransformerLm::init(&mut graph, config.clone(), args.seed)?;
+    let fixed_len = graph.len();
+    let mut num_parameters = 0;
+    for (_, id) in lm.named_params(&graph) {
+        num_parameters += graph.value(id)?.numel();
+    }
+
+    let dataset = TokenDataset::from_text(&tokenizer, &corpus)?;
+    let mut trainer = Trainer::new(TrainConfig {
+        seq_len: args.seq_len,
+        batch_size: args.batch,
+        steps: args.steps,
+        learning_rate: args.lr,
+        seed: args.seed,
+        checkpoint_every: None,
+    })?;
+    let report = trainer.run(&mut graph, &CpuBackend::new(), &lm, &dataset, fixed_len)?;
+
+    std::fs::create_dir_all(&args.out).map_err(|e| io_err("create", &args.out, &e))?;
+    let config_path = args.out.join(CONFIG_FILE);
+    std::fs::write(&config_path, config::config_to_text(&config))
+        .map_err(|e| io_err("write", &config_path, &e))?;
+    tokenizer.save(args.out.join(TOKENIZER_FILE))?;
+    trainer.save(&graph, &lm, &LocalStore::new(&args.out), CHECKPOINT_FILE)?;
+
+    Ok(TrainSummary {
+        vocab_size: tokenizer.vocab_size(),
+        num_parameters,
+        initial_loss: report.initial_loss,
+        final_loss: report.final_loss,
+        out_dir: args.out.clone(),
+    })
+}
+
+/// `args.model` のモデルを読み込み、プロンプトの続きを生成する。
+///
+/// `temperature == 0` のときは greedy。
+///
+/// # Errors
+///
+/// ファイルの欠落・破損、config とトークナイザの語彙サイズ不一致、
+/// 空プロンプトや `max_seq_len` 超過などは [`CliError::Runtime`]。
+pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
+    let config_path = args.model.join(CONFIG_FILE);
+    let config_text =
+        std::fs::read_to_string(&config_path).map_err(|e| io_err("read", &config_path, &e))?;
+    let config = config::config_from_text(&config_text)?;
+    let tokenizer = BpeTokenizer::load(args.model.join(TOKENIZER_FILE))?;
+    if tokenizer.vocab_size() != config.vocab_size {
+        return Err(Error::invalid_argument(format!(
+            "tokenizer vocab {} does not match config vocab_size {}",
+            tokenizer.vocab_size(),
+            config.vocab_size
+        ))
+        .into());
+    }
+
+    let mut graph = Graph::new();
+    // 初期値は直後の load で全パラメータが置き換わるので seed は何でもよい。
+    let lm = TransformerLm::init(&mut graph, config, 0)?;
+    Trainer::load(
+        &mut graph,
+        &lm,
+        &LocalStore::new(&args.model),
+        CHECKPOINT_FILE,
+        true,
+    )?;
+
+    let mut sampler = Sampler::new(SamplingConfig {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        seed: args.seed,
+    })?;
+    let prompt = tokenizer.encode(&args.prompt)?;
+    let mut generator = Generator::new(&graph);
+    let tokens = generator.generate(
+        &mut graph,
+        &CpuBackend::new(),
+        &lm,
+        &prompt,
+        &mut sampler,
+        &GenerateConfig::new(args.max_new),
+    )?;
+    let text = tokenizer.decode(&tokens)?;
+    Ok(GenerateOutput {
+        tokens,
+        prompt_len: prompt.len(),
+        text,
+    })
+}
+
+fn execute(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
+    let write_err = |e: std::io::Error| CliError::Runtime(Error::io(format!("stdout: {e}")));
+    match parse_args(args)? {
+        Command::Help => write!(out, "{USAGE}").map_err(write_err),
+        Command::Version => {
+            writeln!(out, "nexyra {}", env!("CARGO_PKG_VERSION")).map_err(write_err)
+        }
+        Command::Train(a) => {
+            let s = run_train(&a)?;
+            writeln!(out, "vocab: {}", s.vocab_size).map_err(write_err)?;
+            writeln!(out, "parameters: {}", s.num_parameters).map_err(write_err)?;
+            writeln!(out, "initial loss: {:.4}", s.initial_loss).map_err(write_err)?;
+            writeln!(out, "final loss: {:.4}", s.final_loss).map_err(write_err)?;
+            writeln!(out, "saved: {}", s.out_dir.display()).map_err(write_err)
+        }
+        Command::Generate(a) => {
+            let g = run_generate(&a)?;
+            writeln!(out, "{}", g.text).map_err(write_err)
+        }
+    }
+}
+
+/// `argv`（プログラム名を除く）を実行し、終了コードを返す。
+///
+/// 結果は `out`、エラーメッセージは `err` に書く。
+/// 成功 0、実行時エラー [`EXIT_RUNTIME`]、使い方の誤り [`EXIT_USAGE`]。
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match execute(args, out) {
+        Ok(()) => 0,
+        Err(e) => {
+            // stderr が書けない場合にできることはない。
+            let _ = writeln!(err, "{e}");
+            e.exit_code()
+        }
+    }
+}

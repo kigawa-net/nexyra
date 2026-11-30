@@ -17,8 +17,6 @@ nexyra-api.workspace = true
 nexyra-train.workspace = true
 nexyra-infer.workspace = true
 nexyra-runtime.workspace = true
-
-[dev-dependencies]
 nexyra-autograd.workspace = true
 nexyra-backend-cpu.workspace = true
 nexyra-compute.workspace = true
