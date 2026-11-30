@@ -346,6 +346,35 @@ impl Graph {
         self.nodes.get(id.0).and_then(|n| n.grad.as_ref())
     }
 
+    /// ノードの勾配を取り出して消す。無い・範囲外なら `None`。
+    pub fn take_grad(&mut self, id: NodeId) -> Option<Tensor> {
+        self.nodes.get_mut(id.0).and_then(|n| n.grad.take())
+    }
+
+    /// ノードの勾配を書き換える（勾配クリップ用）。`None` で消す。
+    ///
+    /// `Some` の形状はノードの値と同じでなければならず、違えば形状エラー。
+    /// 範囲外の `id` はエラー。
+    pub fn set_grad(&mut self, id: NodeId, grad: Option<Tensor>) -> Result<()> {
+        if let Some(g) = &grad {
+            require_same("set_grad", &self.node(id)?.value, g)?;
+        } else {
+            self.node(id)?;
+        }
+        self.nodes[id.0].grad = grad;
+        Ok(())
+    }
+
+    /// 勾配を持つノードの id（昇順）。
+    pub fn grad_ids(&self) -> Vec<NodeId> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.grad.is_some())
+            .map(|(i, _)| NodeId(i))
+            .collect()
+    }
+
     /// 葉ノードの値を差し替える（最適化器が使う）。形状は変えられない。
     ///
     /// 葉以外のノードは forward の結果と食い違うため `Error::Unsupported`。

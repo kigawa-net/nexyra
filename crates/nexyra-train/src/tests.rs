@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
 use nexyra_lm::{LmConfig, TransformerLm};
+use nexyra_optimizer::LrSchedule;
 use nexyra_storage::Store;
 
 use super::*;
@@ -101,6 +102,8 @@ fn config_validation() {
         learning_rate: 0.01,
         seed: 0,
         checkpoint_every: Some(1),
+        schedule: LrSchedule::Constant,
+        max_grad_norm: None,
     };
     assert!(ok.validate().is_ok());
     for bad in [
@@ -127,6 +130,21 @@ fn config_validation() {
     ] {
         assert!(Trainer::new(bad).is_err());
     }
+    for max in [0.0, -1.0, f32::NAN] {
+        let bad = TrainConfig {
+            max_grad_norm: Some(max),
+            ..ok.clone()
+        };
+        assert!(Trainer::new(bad).is_err());
+    }
+    let bad = TrainConfig {
+        schedule: LrSchedule::Cosine {
+            warmup_steps: 0,
+            min_lr: -1.0,
+        },
+        ..ok
+    };
+    assert!(Trainer::new(bad).is_err());
 }
 
 fn tiny_lm(g: &mut Graph) -> TransformerLm {
@@ -149,6 +167,8 @@ fn cfg(steps: usize) -> TrainConfig {
         learning_rate: 0.02,
         seed: 5,
         checkpoint_every: None,
+        schedule: LrSchedule::Constant,
+        max_grad_norm: None,
     }
 }
 
@@ -249,4 +269,44 @@ fn batch_loss_matches_forward_batch_cross_entropy() {
         "{} vs {want}",
         r.initial_loss
     );
+}
+
+#[test]
+fn clip_and_cosine_schedule_still_reduce_loss() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut c = cfg(40);
+    c.schedule = LrSchedule::Cosine {
+        warmup_steps: 5,
+        min_lr: 0.002,
+    };
+    c.max_grad_norm = Some(1.0);
+    let mut t = Trainer::new(c).unwrap();
+    let r = t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    eprintln!(
+        "clip+cosine initial {} final {}",
+        r.initial_loss, r.final_loss
+    );
+    assert!(r.final_loss < r.initial_loss * 0.7);
+    assert_eq!(r.learning_rates.len(), 40);
+    // warmup 中は単調増加し、5 ステップ目でピーク
+    for w in r.learning_rates[..5].windows(2) {
+        assert!(w[0] < w[1]);
+    }
+    assert!((r.learning_rates[4] - 0.02).abs() < 1e-7);
+    assert!((r.learning_rates[39] - 0.002).abs() < 1e-6);
+    assert_eq!(g.len(), fixed);
+}
+
+#[test]
+fn constant_schedule_reports_constant_rates() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut t = Trainer::new(cfg(3)).unwrap();
+    let r = t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    assert_eq!(r.learning_rates, vec![0.02; 3]);
 }

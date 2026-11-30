@@ -5,7 +5,7 @@ use nexyra_checkpoint::Checkpoint;
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_lm::TransformerLm;
-use nexyra_optimizer::{AdamW, Optimizer};
+use nexyra_optimizer::{clip_grad_norm, AdamW, LrSchedule, Optimizer};
 use nexyra_storage::Store;
 
 use crate::dataset::TokenDataset;
@@ -25,6 +25,10 @@ pub struct TrainConfig {
     pub seed: u64,
     /// `Some(n)` なら [`Trainer::run_with_checkpoint`] が `n` ステップごとに保存する。
     pub checkpoint_every: Option<usize>,
+    /// 学習率スケジュール。`learning_rate` がピーク（base）値。
+    pub schedule: LrSchedule,
+    /// `Some(n)` なら各ステップで勾配の全体 L2 ノルムを `n` 以下にクリップする。
+    pub max_grad_norm: Option<f32>,
 }
 
 impl TrainConfig {
@@ -48,6 +52,14 @@ impl TrainConfig {
         if self.checkpoint_every == Some(0) {
             return Err(zero("checkpoint_every"));
         }
+        self.schedule.validate()?;
+        if let Some(n) = self.max_grad_norm {
+            if !n.is_finite() || n <= 0.0 {
+                return Err(Error::invalid_argument(
+                    "TrainConfig: max_grad_norm must be finite and > 0",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -63,6 +75,8 @@ pub struct TrainReport {
     pub final_loss: f32,
     /// 各ステップの損失（更新前の値）。
     pub losses: Vec<f32>,
+    /// 各ステップで optimizer に適用した学習率。
+    pub learning_rates: Vec<f32>,
 }
 
 /// AdamW による学習ループ。
@@ -130,6 +144,7 @@ impl Trainer {
         let c = self.config.clone();
         let params = lm.params();
         let mut losses = Vec::with_capacity(c.steps);
+        let mut learning_rates = Vec::with_capacity(c.steps);
         let mut epoch = 0u64;
         let mut batches = c_batches(&c, dataset, epoch)?;
         let mut idx = 0;
@@ -160,6 +175,12 @@ impl Trainer {
             }
             losses.push(value);
             graph.backward(be, mean)?;
+            if let Some(max_norm) = c.max_grad_norm {
+                clip_grad_norm(graph, &params, max_norm)?;
+            }
+            let lr = c.schedule.learning_rate(c.learning_rate, step - 1, c.steps);
+            self.optimizer.set_lr(lr)?;
+            learning_rates.push(lr);
             self.optimizer.step(graph, &params)?;
 
             if let Some((store, key)) = ckpt {
@@ -176,6 +197,7 @@ impl Trainer {
             initial_loss: losses[0],
             final_loss: losses[losses.len() - 1],
             losses,
+            learning_rates,
         })
     }
 
