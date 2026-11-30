@@ -1,0 +1,318 @@
+//! テンソルのメタデータとチャンク転送。
+//!
+//! 1 つのストリーム上で、`TensorMeta` フレームの後に `TensorChunk` フレームを
+//! 並べる。最後のチャンクには `FLAG_FINAL_CHUNK` を立てる。フロー制御はまだ無い。
+
+use nexyra_core::{Error, Result};
+
+use crate::mux::MuxConnection;
+use crate::{
+    get_string, get_u32, get_u64, put_string, put_u32, put_u64, Frame, MessageType,
+    FLAG_FINAL_CHUNK, MAX_PAYLOAD,
+};
+
+/// 1 テンソルあたりの最大バイト数（1 GiB）。
+pub const MAX_TENSOR_BYTES: u64 = 1 << 30;
+/// 形状の最大次元数。
+pub const MAX_TENSOR_RANK: usize = 8;
+/// 名前の最大バイト数。
+pub const MAX_NAME_LEN: usize = 256;
+
+/// `TensorMeta` フレームの情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorMeta {
+    /// テンソル名（1..=256 バイト）。
+    pub name: String,
+    /// データ型のコード（解釈は上位層に任せる）。
+    pub dtype: u8,
+    /// 形状。
+    pub shape: Vec<u64>,
+    /// データの総バイト数。
+    pub data_len: u64,
+    /// 1 チャンクあたりのバイト数（1..=MAX_PAYLOAD）。
+    pub chunk_size: u32,
+}
+
+impl TensorMeta {
+    /// チャンク数（空データは 1）。
+    pub fn num_chunks(&self) -> u64 {
+        if self.data_len == 0 {
+            1
+        } else {
+            self.data_len.div_ceil(u64::from(self.chunk_size))
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > MAX_NAME_LEN {
+            return Err(Error::invalid_argument(
+                "tensor: name must be 1..=256 bytes",
+            ));
+        }
+        if self.shape.len() > MAX_TENSOR_RANK {
+            return Err(Error::invalid_argument("tensor: rank is too large"));
+        }
+        if self.data_len > MAX_TENSOR_BYTES {
+            return Err(Error::invalid_argument("tensor: data is too large"));
+        }
+        if self.chunk_size == 0 || self.chunk_size as usize > MAX_PAYLOAD {
+            return Err(Error::invalid_argument(
+                "tensor: chunk_size must be 1..=MAX_PAYLOAD",
+            ));
+        }
+        if self.num_chunks() > u64::from(u32::MAX) {
+            return Err(Error::invalid_argument("tensor: too many chunks"));
+        }
+        Ok(())
+    }
+
+    /// `TensorMeta` のペイロードへ符号化する。
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = Vec::new();
+        put_string(&mut out, &self.name)?;
+        out.push(self.dtype);
+        put_u32(&mut out, self.shape.len() as u32);
+        for dim in &self.shape {
+            put_u64(&mut out, *dim);
+        }
+        put_u64(&mut out, self.data_len);
+        put_u32(&mut out, self.chunk_size);
+        Ok(out)
+    }
+
+    /// `TensorMeta` のペイロードを読む。
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut pos = 0;
+        let name = get_string(bytes, &mut pos)?;
+        let dtype = *bytes
+            .get(pos)
+            .ok_or_else(|| Error::invalid_argument("tensor: truncated dtype"))?;
+        pos += 1;
+        let rank = get_u32(bytes, &mut pos)? as usize;
+        if rank > MAX_TENSOR_RANK {
+            return Err(Error::invalid_argument("tensor: rank is too large"));
+        }
+        let mut shape = Vec::with_capacity(rank);
+        for _ in 0..rank {
+            shape.push(get_u64(bytes, &mut pos)?);
+        }
+        let data_len = get_u64(bytes, &mut pos)?;
+        let chunk_size = get_u32(bytes, &mut pos)?;
+        if pos != bytes.len() {
+            return Err(Error::invalid_argument("tensor: trailing bytes in meta"));
+        }
+        let meta = Self {
+            name,
+            dtype,
+            shape,
+            data_len,
+            chunk_size,
+        };
+        meta.validate()?;
+        Ok(meta)
+    }
+}
+
+fn chunk_payload(index: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + data.len());
+    put_u32(&mut out, index);
+    out.extend_from_slice(data);
+    out
+}
+
+/// `meta` と `data` を `stream` に送る。
+///
+/// `data.len()` が `meta.data_len` と違う場合は `Error::Shape`。
+pub fn send_tensor(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+) -> Result<()> {
+    if data.len() as u64 != meta.data_len {
+        return Err(Error::shape(format!(
+            "tensor: meta says {} bytes, got {}",
+            meta.data_len,
+            data.len()
+        )));
+    }
+    mux.send(stream, MessageType::TensorMeta, meta.encode()?)?;
+    if data.is_empty() {
+        return mux.send_with_flags(
+            stream,
+            MessageType::TensorChunk,
+            FLAG_FINAL_CHUNK,
+            chunk_payload(0, &[]),
+        );
+    }
+    let chunk_size = meta.chunk_size as usize;
+    let chunks: Vec<&[u8]> = data.chunks(chunk_size).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let flags = if index + 1 == chunks.len() {
+            FLAG_FINAL_CHUNK
+        } else {
+            0
+        };
+        mux.send_with_flags(
+            stream,
+            MessageType::TensorChunk,
+            flags,
+            chunk_payload(index as u32, chunk),
+        )?;
+    }
+    Ok(())
+}
+
+/// `stream` から 1 テンソルを受信する。
+///
+/// 先頭は `TensorMeta`、続いて `TensorChunk` が番号順に並んでいること。
+/// 番号の不一致・長さの不一致・最終フラグの欠落はエラー。
+pub fn recv_tensor(mux: &mut MuxConnection, stream: u32) -> Result<(TensorMeta, Vec<u8>)> {
+    let frame: Frame = mux.recv(stream)?;
+    if frame.kind != MessageType::TensorMeta {
+        return Err(Error::invalid_argument(format!(
+            "tensor: expected meta, got {:?}",
+            frame.kind
+        )));
+    }
+    let meta = TensorMeta::decode(&frame.payload)?;
+    let capacity = usize::try_from(meta.data_len.min(MAX_PAYLOAD as u64)).unwrap_or(0);
+    let mut out = Vec::with_capacity(capacity);
+    let mut expected = 0u32;
+    loop {
+        let frame = mux.recv(stream)?;
+        if frame.kind != MessageType::TensorChunk {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected chunk, got {:?}",
+                frame.kind
+            )));
+        }
+        let mut pos = 0;
+        let index = get_u32(&frame.payload, &mut pos)?;
+        if index != expected {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected chunk {expected}, got {index}"
+            )));
+        }
+        let chunk = &frame.payload[pos..];
+        if chunk.len() > meta.chunk_size as usize {
+            return Err(Error::invalid_argument("tensor: chunk is too large"));
+        }
+        if out.len() as u64 + chunk.len() as u64 > meta.data_len {
+            return Err(Error::invalid_argument("tensor: data exceeds meta length"));
+        }
+        out.extend_from_slice(chunk);
+        expected = expected.saturating_add(1);
+        if frame.flags & FLAG_FINAL_CHUNK != 0 {
+            break;
+        }
+    }
+    if out.len() as u64 != meta.data_len {
+        return Err(Error::invalid_argument(format!(
+            "tensor: expected {} bytes, got {}",
+            meta.data_len,
+            out.len()
+        )));
+    }
+    Ok((meta, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mux::MuxConnection;
+    use crate::Connection;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn pair() -> (MuxConnection, MuxConnection) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            MuxConnection::new(
+                Connection::connect(&addr.to_string(), Duration::from_secs(5)).unwrap(),
+            )
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let server = MuxConnection::new(Connection::new(stream).unwrap());
+        (client.join().unwrap(), server)
+    }
+
+    fn meta(data_len: u64, chunk_size: u32) -> TensorMeta {
+        TensorMeta {
+            name: "w1".into(),
+            dtype: 0,
+            shape: vec![2, 3],
+            data_len,
+            chunk_size,
+        }
+    }
+
+    #[test]
+    fn meta_roundtrip_and_chunk_count() {
+        let m = meta(2500, 1000);
+        assert_eq!(m.num_chunks(), 3);
+        let bytes = m.encode().unwrap();
+        assert_eq!(TensorMeta::decode(&bytes).unwrap(), m);
+        assert_eq!(meta(0, 10).num_chunks(), 1);
+
+        let mut bad = bytes;
+        bad.push(0);
+        assert!(TensorMeta::decode(&bad).is_err());
+        assert!(TensorMeta {
+            name: String::new(),
+            ..meta(1, 1)
+        }
+        .encode()
+        .is_err());
+        assert!(meta(1, 0).encode().is_err());
+    }
+
+    #[test]
+    fn sends_and_receives_in_chunks() {
+        let (mut a, mut b) = pair();
+        let data: Vec<u8> = (0..2500).map(|i| (i * 13 % 251) as u8).collect();
+        let m = meta(data.len() as u64, 1000);
+        let handle = thread::spawn(move || {
+            send_tensor(&mut a, 1, &m, &data).unwrap();
+        });
+        let (got_meta, got) = recv_tensor(&mut b, 1).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got_meta.data_len, 2500);
+        assert_eq!(
+            got,
+            (0..2500).map(|i| (i * 13 % 251) as u8).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn sends_empty_tensor_as_one_final_chunk() {
+        let (mut a, mut b) = pair();
+        let m = meta(0, 10);
+        let handle = thread::spawn(move || {
+            send_tensor(&mut a, 1, &m, &[]).unwrap();
+        });
+        let (_, got) = recv_tensor(&mut b, 1).unwrap();
+        handle.join().unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn rejects_wrong_chunk_order() {
+        let (mut a, mut b) = pair();
+        let m = meta(4, 2);
+        a.send(1, MessageType::TensorMeta, m.encode().unwrap())
+            .unwrap();
+        // 0 ではなく 1 を送る。
+        a.send_with_flags(
+            1,
+            MessageType::TensorChunk,
+            FLAG_FINAL_CHUNK,
+            chunk_payload(1, b"abcd"),
+        )
+        .unwrap();
+        assert!(recv_tensor(&mut b, 1).is_err());
+    }
+}

@@ -38,10 +38,21 @@ impl MuxConnection {
         kind: MessageType,
         payload: impl Into<Vec<u8>>,
     ) -> Result<()> {
+        self.send_with_flags(stream, kind, 0, payload)
+    }
+
+    /// フラグ付きでフレームを送る。
+    pub fn send_with_flags(
+        &mut self,
+        stream: u32,
+        kind: MessageType,
+        flags: u16,
+        payload: impl Into<Vec<u8>>,
+    ) -> Result<()> {
         if stream == 0 {
             return Err(Error::invalid_argument("mux: stream 0 is reserved"));
         }
-        let frame = Frame::new(kind, stream, payload)?;
+        let frame = Frame::new(kind, stream, payload)?.with_flags(flags)?;
         self.conn.send(&frame)
     }
 

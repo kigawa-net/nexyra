@@ -21,6 +21,7 @@ use nexyra_core::{Error, Result};
 
 mod messages;
 mod mux;
+mod tensor;
 mod transport;
 
 pub use messages::{
@@ -28,6 +29,7 @@ pub use messages::{
     encode_node_info, Hello,
 };
 pub use mux::MuxConnection;
+pub use tensor::{recv_tensor, send_tensor, TensorMeta, MAX_TENSOR_BYTES, MAX_TENSOR_RANK};
 pub use transport::Connection;
 
 /// クレート名。
