@@ -1,11 +1,315 @@
 //! # nexyra-api
 //!
-//! OpenAI 互換 API サーバー。
+//! OpenAI 互換の最小 HTTP API サーバー。外部 crate を使わず、HTTP/1.1 と JSON を自前で扱う。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
+//! モデルの読み込みや LM との接続はこのクレートでは行わず、[`Completer`] トレイトで抽象化する。
+//! 実装は CLI 側などで提供する。
+//!
+//! 対応エンドポイント: `GET /v1/models`、`POST /v1/completions`、`GET /health`。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![forbid(unsafe_code)]
 
+mod http;
+pub mod json;
+
+use std::io::ErrorKind;
+use std::marker::PhantomData;
+use std::net::{SocketAddr, TcpListener};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use nexyra_core::{Error, Result};
+
+use json::{escape, Json};
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-api";
+
+/// API が公開するモデル ID。
+pub const MODEL_ID: &str = "nexyra-lm";
+
+/// 同時に処理する接続数の上限。超過分は 503 で即時に断る。
+const MAX_CONNECTIONS: usize = 64;
+
+/// テキスト補完リクエスト。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionRequest {
+    /// プロンプト。
+    pub prompt: String,
+    /// 生成する最大トークン数。
+    pub max_tokens: usize,
+    /// サンプリング温度（0.0 は貪欲）。
+    pub temperature: f32,
+}
+
+/// テキスト補完レスポンス。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionResponse {
+    /// 生成されたテキスト。
+    pub text: String,
+    /// 使用したモデル名。
+    pub model: String,
+}
+
+/// 補完を行うバックエンド。複数の接続スレッドから同時に呼ばれる。
+pub trait Completer: Send + Sync {
+    /// プロンプトを補完する。エラーは HTTP 500 として返される。
+    fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse>;
+}
+
+/// HTTP サーバー。[`Server::bind`] で起動する。
+pub struct Server<C: Completer> {
+    _marker: PhantomData<fn() -> C>,
+}
+
+impl<C: Completer + 'static> Server<C> {
+    /// `addr` に bind してバックグラウンドで待ち受けを始める。
+    ///
+    /// ポート 0 を指定すると空きポートが割り当てられる（[`RunningServer::addr`] で取得）。
+    pub fn bind(addr: &str, completer: C) -> Result<RunningServer> {
+        let listener =
+            TcpListener::bind(addr).map_err(|e| Error::io(format!("bind {addr}: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| Error::io(e.to_string()))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| Error::io(e.to_string()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let completer: Arc<dyn Completer> = Arc::new(completer);
+        let accept_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("nexyra-api-accept".into())
+            .spawn(move || accept_loop(&listener, &completer, &accept_stop))
+            .map_err(|e| Error::io(e.to_string()))?;
+        Ok(RunningServer {
+            addr: local,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+/// 起動中のサーバー。Drop で待ち受けを止め、全スレッドを join する。
+pub struct RunningServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunningServer {
+    /// 実際に待ち受けているアドレス。
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// 停止を要求して終了を待つ（Drop と同じ。明示的に呼んでもよい）。
+    pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn accept_loop(listener: &TcpListener, completer: &Arc<dyn Completer>, stop: &Arc<AtomicBool>) {
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                // accept した socket が nonblocking を引き継ぐ環境があるため明示する。
+                let _ = stream.set_nonblocking(false);
+                handles.retain(|h| !h.is_finished());
+                if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    http::write_response(
+                        &mut stream,
+                        503,
+                        &[],
+                        &error_body("server busy", "server_error"),
+                    );
+                    continue;
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let completer = Arc::clone(completer);
+                let stop = Arc::clone(stop);
+                let active_c = Arc::clone(&active);
+                let spawned =
+                    thread::Builder::new()
+                        .name("nexyra-api-conn".into())
+                        .spawn(move || {
+                            handle_connection(&mut stream, completer.as_ref(), &stop);
+                            active_c.fetch_sub(1, Ordering::SeqCst);
+                        });
+                match spawned {
+                    Ok(h) => handles.push(h),
+                    Err(_) => {
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // 接続単位の一時的エラー等。ビジーループを避けて継続する。
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+fn error_body(message: &str, kind: &str) -> String {
+    format!(
+        "{{\"error\":{{\"message\":{},\"type\":{}}}}}",
+        escape(message),
+        escape(kind)
+    )
+}
+
+fn handle_connection(
+    stream: &mut std::net::TcpStream,
+    completer: &dyn Completer,
+    stop: &AtomicBool,
+) {
+    let req = match http::read_request(stream, stop) {
+        Ok(r) => r,
+        Err(e) => {
+            let kind = if e.status >= 500 {
+                "server_error"
+            } else {
+                "invalid_request_error"
+            };
+            http::write_response(stream, e.status, &[], &error_body(&e.message, kind));
+            return;
+        }
+    };
+    let (status, headers, body) = route(&req, completer);
+    http::write_response(stream, status, &headers, &body);
+}
+
+type Reply = (u16, Vec<(&'static str, &'static str)>, String);
+
+fn bad(status: u16, message: &str) -> Reply {
+    let kind = if status >= 500 {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    (status, Vec::new(), error_body(message, kind))
+}
+
+fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
+    let allow = match req.path.as_str() {
+        "/v1/models" | "/health" => "GET",
+        "/v1/completions" => "POST",
+        _ => return bad(404, "not found"),
+    };
+    if req.method != allow {
+        let mut r = bad(405, "method not allowed");
+        r.1.push(("Allow", allow));
+        return r;
+    }
+    match req.path.as_str() {
+        "/v1/models" => (
+            200,
+            Vec::new(),
+            format!(
+                "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"nexyra\"}}]}}",
+                escape(MODEL_ID)
+            ),
+        ),
+        "/health" => (200, Vec::new(), "{\"status\":\"ok\"}".to_string()),
+        _ => completions(req, completer),
+    }
+}
+
+fn parse_completion_request(req: &http::Request) -> std::result::Result<CompletionRequest, String> {
+    if !req.has_content_length {
+        return Err("Content-Length header is required".into());
+    }
+    let text = std::str::from_utf8(&req.body).map_err(|_| "body is not valid UTF-8".to_string())?;
+    let json = Json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    if !matches!(json, Json::Object(_)) {
+        return Err("request body must be a JSON object".into());
+    }
+    let prompt = match json.get("prompt") {
+        Some(Json::String(s)) => s.clone(),
+        Some(_) => return Err("'prompt' must be a string".into()),
+        None => return Err("'prompt' is required".into()),
+    };
+    let max_tokens = match json.get("max_tokens") {
+        None | Some(Json::Null) => 16,
+        Some(Json::Number(n)) => {
+            if n.fract() != 0.0 || *n < 0.0 || *n > f64::from(u32::MAX) {
+                return Err("'max_tokens' must be an integer in 0..=4294967295".into());
+            }
+            *n as usize
+        }
+        Some(_) => return Err("'max_tokens' must be a number".into()),
+    };
+    let temperature = match json.get("temperature") {
+        None | Some(Json::Null) => 0.0,
+        Some(Json::Number(n)) => {
+            let t = *n as f32;
+            if !t.is_finite() || t < 0.0 {
+                return Err("'temperature' must be a finite number >= 0".into());
+            }
+            t
+        }
+        Some(_) => return Err("'temperature' must be a number".into()),
+    };
+    Ok(CompletionRequest {
+        prompt,
+        max_tokens,
+        temperature,
+    })
+}
+
+fn next_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("cmpl-{nanos:x}{n:04x}")
+}
+
+fn completions(req: &http::Request, completer: &dyn Completer) -> Reply {
+    let creq = match parse_completion_request(req) {
+        Ok(r) => r,
+        Err(m) => return bad(400, &m),
+    };
+    let resp = match catch_unwind(AssertUnwindSafe(|| completer.complete(&creq))) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return bad(500, &format!("completion failed: {e}")),
+        Err(_) => return bad(500, "completion failed: internal error"),
+    };
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let body = format!(
+        "{{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}}}",
+        escape(&next_id()),
+        escape(MODEL_ID),
+        escape(&resp.text)
+    );
+    (200, Vec::new(), body)
+}
+
+#[cfg(test)]
+mod tests;

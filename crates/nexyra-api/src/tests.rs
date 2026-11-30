@@ -1,0 +1,403 @@
+use super::*;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Instant;
+
+struct Fixed(String);
+
+impl Completer for Fixed {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        Ok(CompletionResponse {
+            text: self.0.clone(),
+            model: "x".into(),
+        })
+    }
+}
+
+struct Failing;
+
+impl Completer for Failing {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        Err(Error::invalid_argument("boom \"quoted\""))
+    }
+}
+
+struct Panicking;
+
+impl Completer for Panicking {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        panic!("test panic");
+    }
+}
+
+/// 受け取った引数をそのまま JSON で返す Completer。
+struct Inspect;
+
+impl Completer for Inspect {
+    fn complete(&self, r: &CompletionRequest) -> Result<CompletionResponse> {
+        Ok(CompletionResponse {
+            text: format!("{}|{}|{}", r.prompt, r.max_tokens, r.temperature),
+            model: "x".into(),
+        })
+    }
+}
+
+struct Resp {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+fn raw(addr: SocketAddr, request: &[u8]) -> Resp {
+    raw_with(addr, request, false)
+}
+
+fn raw_with(addr: SocketAddr, request: &[u8], half_close: bool) -> Resp {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(request).unwrap();
+    if half_close {
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8(buf).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").expect("response has head/body");
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    Resp {
+        status,
+        head: head.to_string(),
+        body: body.to_string(),
+    }
+}
+
+fn post(addr: SocketAddr, path: &str, body: &str) -> Resp {
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    raw(addr, req.as_bytes())
+}
+
+fn get(addr: SocketAddr, path: &str) -> Resp {
+    raw(
+        addr,
+        format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+    )
+}
+
+fn start(c: impl Completer + 'static) -> RunningServer {
+    Server::bind("127.0.0.1:0", c).unwrap()
+}
+
+fn is_error_json(r: &Resp) {
+    let j = Json::parse(&r.body).unwrap();
+    assert!(
+        j.get("error").and_then(|e| e.get("message")).is_some(),
+        "{}",
+        r.body
+    );
+}
+
+#[test]
+fn get_models() {
+    let s = start(Fixed("a".into()));
+    let r = get(s.addr(), "/v1/models");
+    assert_eq!(r.status, 200);
+    assert!(r
+        .head
+        .to_ascii_lowercase()
+        .contains("content-type: application/json"));
+    assert!(r.head.contains("Connection: close"));
+    assert_eq!(
+        r.body,
+        r#"{"object":"list","data":[{"id":"nexyra-lm","object":"model","owned_by":"nexyra"}]}"#
+    );
+    let j = Json::parse(&r.body).unwrap();
+    assert_eq!(j.get("object").and_then(Json::as_str), Some("list"));
+}
+
+#[test]
+fn get_health_and_query_string() {
+    let s = start(Fixed("a".into()));
+    let r = get(s.addr(), "/health?x=1");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, r#"{"status":"ok"}"#);
+}
+
+#[test]
+fn completions_ok_and_content_length_matches() {
+    let s = start(Fixed("ok".into()));
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"hi","max_tokens":5,"temperature":0.7,"stream":false}"#,
+    );
+    assert_eq!(r.status, 200);
+    let cl: usize = r
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(cl, r.body.len());
+    let j = Json::parse(&r.body).unwrap();
+    assert_eq!(
+        j.get("object").and_then(Json::as_str),
+        Some("text_completion")
+    );
+    assert!(j
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap()
+        .starts_with("cmpl-"));
+    assert!(j.get("created").and_then(Json::as_f64).unwrap() > 1.0e9);
+    assert_eq!(j.get("model").and_then(Json::as_str), Some("nexyra-lm"));
+    let Some(Json::Array(choices)) = j.get("choices") else {
+        panic!("choices")
+    };
+    assert_eq!(choices[0].get("text").and_then(Json::as_str), Some("ok"));
+    assert_eq!(choices[0].get("index").and_then(Json::as_f64), Some(0.0));
+    assert_eq!(
+        choices[0].get("finish_reason").and_then(Json::as_str),
+        Some("stop")
+    );
+    assert_eq!(
+        j.get("usage")
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(Json::as_f64),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn response_escapes_strings() {
+    let text = "He said \"hi\"\nline2\\ tab\t 日本語 😀 \u{01}";
+    let s = start(Fixed(text.into()));
+    let r = post(s.addr(), "/v1/completions", r#"{"prompt":"p"}"#);
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("\\\"hi\\\"") && r.body.contains("\\n") && r.body.contains("\\u0001"));
+    assert!(!r.body.contains('\n'));
+    let j = Json::parse(&r.body).unwrap();
+    let Some(Json::Array(c)) = j.get("choices") else {
+        panic!()
+    };
+    assert_eq!(c[0].get("text").and_then(Json::as_str), Some(text));
+}
+
+#[test]
+fn request_defaults_and_unicode_prompt() {
+    let s = start(Inspect);
+    let r = post(s.addr(), "/v1/completions", r#"{"prompt":"日😀\"q\"\n"}"#);
+    assert_eq!(r.status, 200);
+    let j = Json::parse(&r.body).unwrap();
+    let Some(Json::Array(c)) = j.get("choices") else {
+        panic!()
+    };
+    assert_eq!(
+        c[0].get("text").and_then(Json::as_str),
+        Some("日😀\"q\"\n|16|0")
+    );
+    // 生の UTF-8 と null のデフォルト扱い。
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"絵😀","max_tokens":null,"temperature":1.5}"#,
+    );
+    assert!(r.body.contains("絵😀|16|1.5"), "{}", r.body);
+}
+
+#[test]
+fn unknown_path_404() {
+    let s = start(Fixed("a".into()));
+    let r = get(s.addr(), "/nope");
+    assert_eq!(r.status, 404);
+    is_error_json(&r);
+}
+
+#[test]
+fn wrong_method_405_with_allow() {
+    let s = start(Fixed("a".into()));
+    let r = get(s.addr(), "/v1/completions");
+    assert_eq!(r.status, 405);
+    assert!(r.head.contains("Allow: POST"));
+    is_error_json(&r);
+    let r = post(s.addr(), "/v1/models", "{}");
+    assert_eq!(r.status, 405);
+    assert!(r.head.contains("Allow: GET"));
+}
+
+#[test]
+fn invalid_json_400() {
+    let s = start(Fixed("a".into()));
+    for body in ["{", "not json", "[]", "\"x\"", r#"{"prompt":"\ud800"}"#, ""] {
+        let r = post(s.addr(), "/v1/completions", body);
+        assert_eq!(r.status, 400, "body {body:?}");
+        is_error_json(&r);
+    }
+    // 不正 UTF-8
+    let mut req = b"POST /v1/completions HTTP/1.1\r\nContent-Length: 3\r\n\r\n".to_vec();
+    req.extend_from_slice(&[b'{', 0xff, b'}']);
+    assert_eq!(raw(s.addr(), &req).status, 400);
+}
+
+#[test]
+fn missing_content_length_400() {
+    let s = start(Fixed("a".into()));
+    let r = raw(
+        s.addr(),
+        b"POST /v1/completions HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert_eq!(r.status, 400);
+    is_error_json(&r);
+}
+
+#[test]
+fn chunked_and_bad_content_length_400() {
+    let s = start(Fixed("a".into()));
+    let r = raw(
+        s.addr(),
+        b"POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+    );
+    assert_eq!(r.status, 400);
+    for cl in ["abc", "-1", "+3", "1 2", ""] {
+        let req = format!("POST /v1/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n{{}}");
+        assert_eq!(raw(s.addr(), req.as_bytes()).status, 400, "cl {cl:?}");
+    }
+    let r = raw(
+        s.addr(),
+        b"POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+    );
+    assert_eq!(r.status, 400);
+}
+
+#[test]
+fn malformed_requests_400() {
+    let s = start(Fixed("a".into()));
+    assert_eq!(raw(s.addr(), b"garbage\r\n\r\n").status, 400);
+    assert_eq!(raw(s.addr(), b"GET / HTTP/2.0\r\n\r\n").status, 400);
+    assert_eq!(
+        raw(s.addr(), b"GET /health HTTP/1.1\r\nbad header\r\n\r\n").status,
+        400
+    );
+    // ボディ途中で切断されても、サーバーは落ちずに次の接続を処理できる。
+    let truncated = b"POST /v1/completions HTTP/1.1\r\nContent-Length: 50\r\n\r\n{";
+    assert_eq!(raw_with(s.addr(), truncated, true).status, 400);
+    assert_eq!(get(s.addr(), "/health").status, 200);
+}
+
+#[test]
+fn body_too_large_413() {
+    let s = start(Fixed("a".into()));
+    let req = format!(
+        "POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        http::MAX_BODY + 1
+    );
+    assert_eq!(raw(s.addr(), req.as_bytes()).status, 413);
+    // 上限ちょうどは受理される（prompt 文字列で埋める）。
+    let overhead = r#"{"prompt":""}"#.len();
+    let body = format!(
+        r#"{{"prompt":"{}"}}"#,
+        "a".repeat(http::MAX_BODY - overhead)
+    );
+    assert_eq!(body.len(), http::MAX_BODY);
+    assert_eq!(post(s.addr(), "/v1/completions", &body).status, 200);
+}
+
+#[test]
+fn field_type_validation_400() {
+    let s = start(Fixed("a".into()));
+    for body in [
+        r#"{}"#,
+        r#"{"prompt":1}"#,
+        r#"{"prompt":null}"#,
+        r#"{"prompt":["a"]}"#,
+        r#"{"prompt":"a","max_tokens":"5"}"#,
+        r#"{"prompt":"a","max_tokens":-1}"#,
+        r#"{"prompt":"a","max_tokens":1.5}"#,
+        r#"{"prompt":"a","max_tokens":4294967296}"#,
+        r#"{"prompt":"a","max_tokens":1e20}"#,
+        r#"{"prompt":"a","temperature":"hot"}"#,
+        r#"{"prompt":"a","temperature":-0.5}"#,
+        r#"{"prompt":"a","temperature":1e300}"#,
+    ] {
+        let r = post(s.addr(), "/v1/completions", body);
+        assert_eq!(r.status, 400, "body {body}");
+        is_error_json(&r);
+    }
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"a","max_tokens":4294967295,"temperature":0}"#,
+    );
+    assert_eq!(r.status, 200);
+}
+
+#[test]
+fn completer_error_is_500_json() {
+    let s = start(Failing);
+    let r = post(s.addr(), "/v1/completions", r#"{"prompt":"a"}"#);
+    assert_eq!(r.status, 500);
+    let j = Json::parse(&r.body).unwrap();
+    let msg = j
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Json::as_str)
+        .unwrap();
+    assert!(msg.contains("boom \"quoted\""));
+}
+
+#[test]
+fn completer_panic_is_500_and_server_survives() {
+    let s = start(Panicking);
+    let r = post(s.addr(), "/v1/completions", r#"{"prompt":"a"}"#);
+    assert_eq!(r.status, 500);
+    assert_eq!(get(s.addr(), "/health").status, 200);
+}
+
+#[test]
+fn concurrent_requests() {
+    let s = start(Fixed("c".into()));
+    let addr = s.addr();
+    let hs: Vec<_> = (0..16)
+        .map(|_| thread::spawn(move || post(addr, "/v1/completions", r#"{"prompt":"a"}"#).status))
+        .collect();
+    for h in hs {
+        assert_eq!(h.join().unwrap(), 200);
+    }
+}
+
+#[test]
+fn drop_stops_server_promptly() {
+    let s = start(Fixed("a".into()));
+    let addr = s.addr();
+    assert_eq!(get(addr, "/health").status, 200);
+    // 何も送らない接続が残っていても Drop は短時間で終わる。
+    let _idle = TcpStream::connect(addr).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let t = Instant::now();
+    drop(s);
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "drop took {:?}",
+        t.elapsed()
+    );
+    assert!(
+        TcpStream::connect(addr).is_err(),
+        "listener should be closed"
+    );
+}
+
+#[test]
+fn shutdown_method_works() {
+    let s = start(Fixed("a".into()));
+    let addr = s.addr();
+    s.shutdown();
+    assert!(TcpStream::connect(addr).is_err());
+}
+
+#[test]
+fn bind_error_is_reported() {
+    assert!(Server::bind("not an address", Fixed("a".into())).is_err());
+}
