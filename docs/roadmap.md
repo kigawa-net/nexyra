@@ -179,6 +179,7 @@
   TCP 2 ランクで同一パラメータになることを検証）
 - 分散評価（`Trainer::evaluate_distributed`。シャードの損失をトークン数で重み付けして平均）
 - 分散チェックポイント（`Trainer::run_distributed_with_checkpoint`。rank 0 のみ保存）
+- 3 ランクのデータ並列学習と、rank 0 のチェックポイントからの再開（TCP で検証）
 - TCP 上の 3 ランク AllReduce の検証
 - ローカルストレージ抽象（`Store` / `LocalStore`、原子的書き込み）
 - チェックポイント形式 v1（名前付き f32 テンソル、リトルエンディアン、CRC-32）

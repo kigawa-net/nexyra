@@ -89,6 +89,7 @@ mod tests {
     use nexyra_lm::{LmConfig, TransformerLm};
     use nexyra_storage::{LocalStore, Store};
     use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
 
     struct NoopLink;
 
@@ -375,6 +376,171 @@ mod tests {
         assert_eq!(t0, re0, "checkpoint must round-trip rank 0 params");
         assert_eq!(t0.len(), t1.len());
         for (a, b) in t0.iter().zip(&t1) {
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn three_ranks_train_identical_models_over_tcp() {
+        let (out0, in1) = pair();
+        let (out1, in2) = pair();
+        let (out2, in0) = pair();
+
+        let run = |rank: usize, out: Connection, inc: Connection| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let mut graph = Graph::new();
+                let cfg = LmConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    num_layers: 1,
+                    num_heads: 2,
+                    max_seq_len: 16,
+                    rms_eps: 1e-5,
+                    tie_embeddings: false,
+                };
+                let lm = TransformerLm::init(&mut graph, cfg, 7).unwrap();
+                let fixed = graph.len();
+                let tokens: Vec<u32> = (0..64).map(|i| ((i * 7 + rank) % 30) as u32).collect();
+                let dataset = TokenDataset::from_tokens(tokens);
+                let config = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 2,
+                    learning_rate: 0.01,
+                    seed: 1,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer = Trainer::new(config).unwrap();
+                let mut link = FrameLink::new(out, inc);
+                let report = trainer
+                    .run_distributed(&mut graph, &be, &lm, &dataset, fixed, &mut link, rank, 3)
+                    .unwrap();
+                let params: Vec<Vec<f32>> = lm
+                    .params()
+                    .iter()
+                    .map(|&p| graph.value(p).unwrap().to_vec())
+                    .collect();
+                (report, params)
+            })
+        };
+        let h0 = run(0, out0, in0);
+        let h1 = run(1, out1, in1);
+        let h2 = run(2, out2, in2);
+        let results = [h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap()];
+        for (report, params) in &results {
+            assert_eq!(report.steps, 2);
+            assert!(report.final_loss.is_finite());
+            assert_eq!(params.len(), results[0].1.len());
+            for (a, b) in params.iter().zip(&results[0].1) {
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distributed_resume_continues_from_rank_zero_checkpoint() {
+        let (out0, in1) = pair();
+        let (out1, in0) = pair();
+        let base = std::env::temp_dir().join(format!("nexyra-dist-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let run = |rank: usize,
+                   out: Connection,
+                   inc: Connection,
+                   dir: PathBuf,
+                   gate: Arc<Barrier>| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let cfg = LmConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    num_layers: 1,
+                    num_heads: 2,
+                    max_seq_len: 16,
+                    rms_eps: 1e-5,
+                    tie_embeddings: false,
+                };
+                let tokens: Vec<u32> = (0..64).map(|i| ((i * 5 + rank) % 30) as u32).collect();
+                let dataset = TokenDataset::from_tokens(tokens);
+                let store = LocalStore::new(dir);
+                let mut link = FrameLink::new(out, inc);
+
+                // 1 ステップ学習して rank 0 が保存する。
+                let mut graph = Graph::new();
+                let lm = TransformerLm::init(&mut graph, cfg.clone(), 7).unwrap();
+                let fixed = graph.len();
+                let config = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 1,
+                    learning_rate: 0.02,
+                    seed: 1,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer = Trainer::new(config).unwrap();
+                trainer
+                    .run_distributed_with_checkpoint(
+                        &mut graph,
+                        &be,
+                        &lm,
+                        &dataset,
+                        fixed,
+                        &mut link,
+                        rank,
+                        2,
+                        (&store, "resume.ckpt"),
+                    )
+                    .unwrap();
+
+                // rank 0 の保存が終わるのを待ってから、全ランクが読み込む。
+                gate.wait();
+                let mut graph2 = Graph::new();
+                let lm2 = TransformerLm::init(&mut graph2, cfg, 7).unwrap();
+                let fixed2 = graph2.len();
+                assert!(Trainer::load(&mut graph2, &lm2, &store, "resume.ckpt", true).unwrap());
+
+                let config2 = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 1,
+                    learning_rate: 0.02,
+                    seed: 2,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer2 = Trainer::new(config2).unwrap();
+                let report = trainer2
+                    .run_distributed(&mut graph2, &be, &lm2, &dataset, fixed2, &mut link, rank, 2)
+                    .unwrap();
+                let params: Vec<Vec<f32>> = lm2
+                    .params()
+                    .iter()
+                    .map(|&p| graph2.value(p).unwrap().to_vec())
+                    .collect();
+                (report, params)
+            })
+        };
+        let h0 = run(0, out0, in0, base.join("shared"), Arc::clone(&barrier));
+        let h1 = run(1, out1, in1, base.join("shared"), Arc::clone(&barrier));
+        let (r0, p0) = h0.join().unwrap();
+        let (r1, p1) = h1.join().unwrap();
+        assert_eq!(r0.steps, 1);
+        assert_eq!(r1.steps, 1);
+        assert!(r0.final_loss.is_finite());
+        assert_eq!(p0.len(), p1.len());
+        for (a, b) in p0.iter().zip(&p1) {
             for (x, y) in a.iter().zip(b) {
                 assert!((x - y).abs() < 1e-6, "{x} vs {y}");
             }
