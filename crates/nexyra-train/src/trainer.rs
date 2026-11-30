@@ -88,8 +88,10 @@ impl Trainer {
     /// `config.steps` ステップ学習する。
     ///
     /// `fixed_len` は LM 初期化直後の `graph.len()`（パラメータ葉の数）。毎ステップ
-    /// `graph.truncate(fixed_len)` で演算ノードを捨てる。損失はバッチ内サンプルの
-    /// cross_entropy の平均。バッチは epoch ごとに [`TokenDataset::batches`] で作り直し、
+    /// `graph.truncate(fixed_len)` で演算ノードを捨てる。バッチ内の全サンプルを flatten して
+    /// [`TransformerLm::forward_batch`] を 1 回呼び、損失は **全トークン平均**
+    /// （従来は「サンプルごとの平均損失」の平均。全サンプルの系列長が `seq_len` で揃うため
+    /// 数値は一致するが、定義はトークン単位の平均になる）。バッチは epoch ごとに [`TokenDataset::batches`] で作り直し、
     /// 使い切ったら次の epoch へ進む。
     pub fn run(
         &mut self,
@@ -141,18 +143,15 @@ impl Trainer {
             idx += 1;
 
             graph.truncate(fixed_len);
-            let inv = 1.0 / batch.len() as f32;
-            let mut total = None;
+            let seq = batch[0].0.len();
+            let mut tokens = Vec::with_capacity(batch.len() * seq);
+            let mut targets = Vec::with_capacity(batch.len() * seq);
             for (input, target) in batch {
-                let logits = lm.forward(graph, be, input)?;
-                let loss = graph.cross_entropy(be, logits, target)?;
-                total = Some(match total {
-                    None => loss,
-                    Some(t) => graph.add(be, t, loss)?,
-                });
+                tokens.extend_from_slice(input);
+                targets.extend_from_slice(target);
             }
-            let total = total.ok_or_else(|| Error::invalid_argument("empty batch"))?;
-            let mean = graph.scale(be, total, inv)?;
+            let logits = lm.forward_batch(graph, be, &tokens, batch.len(), seq)?;
+            let mean = graph.cross_entropy(be, logits, &targets)?;
             let value = graph.value(mean)?.to_vec()[0];
             if !value.is_finite() {
                 return Err(Error::invalid_argument(format!(

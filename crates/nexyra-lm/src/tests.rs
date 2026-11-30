@@ -217,3 +217,52 @@ fn forward_step_errors_leave_cache_untouched() {
     assert!(lm.forward_step(&mut g, &be, &[1], &mut cache).is_err());
     assert_eq!(cache.len(), lm.config().max_seq_len);
 }
+
+fn close(a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert!((x - y).abs() <= 1e-4 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+}
+
+#[test]
+fn forward_batch_matches_individual_forwards() {
+    let be = CpuBackend::new();
+    for tie in [false, true] {
+        let (mut g, lm) = setup(tie);
+        let (a, b) = ([1u32, 2, 3, 4, 5], [7u32, 6, 5, 4, 3]);
+        let mut expect = Vec::new();
+        for s in [&a, &b] {
+            let y = lm.forward(&mut g, &be, s).unwrap();
+            expect.extend(g.value(y).unwrap().to_vec());
+        }
+        let toks: Vec<u32> = a.iter().chain(&b).copied().collect();
+        let y = lm.forward_batch(&mut g, &be, &toks, 2, 5).unwrap();
+        assert_eq!(g.value(y).unwrap().shape().dims(), &[10, 20]);
+        close(&g.value(y).unwrap().to_vec(), &expect);
+        // batch=1 は forward と一致
+        let y1 = lm.forward_batch(&mut g, &be, &a, 1, 5).unwrap();
+        let y0 = lm.forward(&mut g, &be, &a).unwrap();
+        close(
+            &g.value(y1).unwrap().to_vec(),
+            &g.value(y0).unwrap().to_vec(),
+        );
+    }
+}
+
+#[test]
+fn forward_batch_errors() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    let toks = [1u32; 6];
+    assert!(lm.forward_batch(&mut g, &be, &toks, 2, 4).is_err());
+    assert!(lm.forward_batch(&mut g, &be, &[], 0, 0).is_err());
+    let long = vec![1u32; 2 * 65];
+    assert!(lm.forward_batch(&mut g, &be, &long, 2, 65).is_err());
+    let mut bad = toks;
+    bad[4] = 20;
+    assert!(matches!(
+        lm.forward_batch(&mut g, &be, &bad, 2, 3),
+        Err(Error::IndexOutOfBounds { .. })
+    ));
+}

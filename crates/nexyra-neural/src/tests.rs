@@ -220,3 +220,74 @@ fn forward_step_start_pos_mismatch_errors() {
     ));
     assert_eq!(cache.len, 0);
 }
+
+#[test]
+fn batched_batch1_matches_forward() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let blk = TransformerBlock::init(&mut g, 8, 2, true, 5).unwrap();
+    let x = input(&mut g, 5, 8, |i| ((i * 7 % 13) as f32) * 0.1 - 0.5);
+    let a = blk.forward(&mut g, &be, x).unwrap();
+    let b = blk.forward_batched(&mut g, &be, x, 1, 5).unwrap();
+    close(&vals(&g, b), &vals(&g, a));
+}
+
+#[test]
+fn batched_matches_individual_and_isolates_samples() {
+    let be = CpuBackend::new();
+    let (hidden, seq) = (8, 5);
+    let mut g = Graph::new();
+    let blk = TransformerBlock::init(&mut g, hidden, 2, true, 5).unwrap();
+    let f0 = |i: usize| ((i * 7 % 13) as f32) * 0.1 - 0.5;
+    let f1 = |i: usize| ((i * 5 % 11) as f32) * 0.2 - 1.0;
+    let x0 = input(&mut g, seq, hidden, f0);
+    let x1 = input(&mut g, seq, hidden, f1);
+    let e0 = blk.forward(&mut g, &be, x0).unwrap();
+    let e1 = blk.forward(&mut g, &be, x1).unwrap();
+    let mut expect = vals(&g, e0);
+    expect.extend(vals(&g, e1));
+    let both = input(&mut g, 2 * seq, hidden, |i| {
+        if i < seq * hidden {
+            f0(i)
+        } else {
+            f1(i - seq * hidden)
+        }
+    });
+    let y = blk.forward_batched(&mut g, &be, both, 2, seq).unwrap();
+    assert_eq!(g.value(y).unwrap().shape().dims(), &[2 * seq, hidden]);
+    let y = vals(&g, y);
+    close(&y, &expect);
+
+    // サンプル 0 を変えてもサンプル 1 は変わらない
+    let changed = input(&mut g, 2 * seq, hidden, |i| {
+        if i < seq * hidden {
+            f0(i) + 3.0
+        } else {
+            f1(i - seq * hidden)
+        }
+    });
+    let y2 = blk.forward_batched(&mut g, &be, changed, 2, seq).unwrap();
+    let y2 = vals(&g, y2);
+    assert_eq!(&y2[seq * hidden..], &y[seq * hidden..]);
+    assert_ne!(&y2[..seq * hidden], &y[..seq * hidden]);
+}
+
+#[test]
+fn batched_errors() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let blk = TransformerBlock::init(&mut g, 8, 2, true, 5).unwrap();
+    let x = input(&mut g, 6, 8, |_| 0.1);
+    assert!(matches!(
+        blk.forward_batched(&mut g, &be, x, 2, 4),
+        Err(Error::Shape { .. })
+    ));
+    assert!(matches!(
+        blk.forward_batched(&mut g, &be, x, 0, 6),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        blk.forward_batched(&mut g, &be, x, 6, 0),
+        Err(Error::InvalidArgument { .. })
+    ));
+}

@@ -225,3 +225,28 @@ fn run_with_checkpoint_saves() {
         .unwrap();
     assert!(store.get("k").unwrap().is_some());
 }
+
+#[test]
+fn batch_loss_matches_forward_batch_cross_entropy() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let mut c = cfg(1);
+    c.batch_size = 1;
+    let mut t = Trainer::new(c).unwrap();
+    let r = t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    // 同じ初期重みで再構築し、先頭バッチ（batch=1）の損失を直接計算して比較する
+    let mut g2 = Graph::new();
+    let lm2 = tiny_lm(&mut g2);
+    let batches = repeating().batches(8, 1, 5, 0).unwrap();
+    let (inp, tgt) = &batches[0][0];
+    let logits = lm2.forward_batch(&mut g2, &be, inp, 1, 8).unwrap();
+    let l = g2.cross_entropy(&be, logits, tgt).unwrap();
+    let want = g2.value(l).unwrap().to_vec()[0];
+    assert!(
+        (r.initial_loss - want).abs() < 1e-5,
+        "{} vs {want}",
+        r.initial_loss
+    );
+}

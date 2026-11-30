@@ -358,14 +358,60 @@ impl Attention {
                 )))
             }
         };
-        let mask = if self.causal {
-            let mut m = vec![0.0; seq * seq];
-            for i in 0..seq {
-                for j in i + 1..seq {
-                    m[i * seq + j] = MASK_VALUE;
+        self.forward_masked(graph, be, x, 1, seq)
+    }
+
+    /// batch 対応の forward。`x[batch*seq, hidden]`（flattened）→ 同形状。
+    ///
+    /// scores は `[B*S, B*S]`。ブロック対角マスクで、サンプル b のクエリは
+    /// サンプル b のキーだけを見る（`causal` なら各サンプル内で下三角）。
+    /// メモリは O(B²S²)。`batch == 1` のとき [`Self::forward`] と同じ計算。
+    pub fn forward_batched(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        batch: usize,
+        seq: usize,
+    ) -> Result<NodeId> {
+        if batch == 0 || seq == 0 {
+            return Err(Error::invalid_argument(format!(
+                "Attention: batch {batch} and seq {seq} must be non-zero"
+            )));
+        }
+        match graph.value(x)?.shape().dims() {
+            &[n, _] if n == batch * seq => {}
+            d => {
+                return Err(Error::shape(format!(
+                    "Attention: expected [{}, hidden] for batch {batch} x seq {seq}, got {d:?}",
+                    batch * seq
+                )))
+            }
+        }
+        self.forward_masked(graph, be, x, batch, seq)
+    }
+
+    fn forward_masked(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        batch: usize,
+        seq: usize,
+    ) -> Result<NodeId> {
+        let n = batch * seq;
+        let mask = if self.causal || batch > 1 {
+            let mut m = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let same = i / seq == j / seq;
+                    let visible = same && (!self.causal || j % seq <= i % seq);
+                    if !visible {
+                        m[i * n + j] = MASK_VALUE;
+                    }
                 }
             }
-            Some(graph.leaf(tensor(&[seq, seq], m)?, false))
+            Some(graph.leaf(tensor(&[n, n], m)?, false))
         } else {
             None
         };
@@ -381,7 +427,7 @@ impl Attention {
             if let Some(m) = mask {
                 scores = graph.add(be, scores, m)?;
             }
-            let probs = graph.softmax(be, scores, seq, seq)?;
+            let probs = graph.softmax(be, scores, n, n)?;
             let ctx = graph.matmul(be, probs, v)?;
             let out = head.wo.forward(graph, be, ctx)?;
             acc = Some(match acc {
@@ -540,6 +586,25 @@ impl TransformerBlock {
     pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
         let n1 = self.norm1.forward(graph, be, x)?;
         let a = self.attn.forward(graph, be, n1)?;
+        let x = graph.add(be, x, a)?;
+        let n2 = self.norm2.forward(graph, be, x)?;
+        let f = self.ff.forward(graph, be, n2)?;
+        graph.add(be, x, f)
+    }
+
+    /// batch 対応の forward。`x[batch*seq, hidden]`（flattened）→ 同形状。
+    /// Attention のみ系列境界を意識し（[`Attention::forward_batched`]）、
+    /// RMSNorm / FFN は行単位。
+    pub fn forward_batched(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        batch: usize,
+        seq: usize,
+    ) -> Result<NodeId> {
+        let n1 = self.norm1.forward(graph, be, x)?;
+        let a = self.attn.forward_batched(graph, be, n1, batch, seq)?;
         let x = graph.add(be, x, a)?;
         let n2 = self.norm2.forward(graph, be, x)?;
         let f = self.ff.forward(graph, be, n2)?;

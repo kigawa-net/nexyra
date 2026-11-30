@@ -212,6 +212,55 @@ impl TransformerLm {
         }
     }
 
+    /// batch 対応の forward。`tokens` は長さ `batch*seq` の flattened 配列
+    /// （サンプル b は `tokens[b*seq..(b+1)*seq]`）。logits は `[batch*seq, vocab_size]`。
+    ///
+    /// `seq <= max_seq_len`、各 token は `< vocab_size`、`tokens.len() == batch*seq`
+    /// （違反は `Error`）。アテンションはサンプル間でブロック対角に分離される
+    /// （メモリ O(B²S²)）。`batch == 1` は [`Self::forward`] と同じ結果。
+    pub fn forward_batch(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        tokens: &[u32],
+        batch: usize,
+        seq: usize,
+    ) -> Result<NodeId> {
+        if batch == 0 || seq == 0 || seq > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: batch {batch} must be > 0 and seq {seq} in 1..={}",
+                self.config.max_seq_len
+            )));
+        }
+        if tokens.len() != batch * seq {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: {} tokens for batch {batch} x seq {seq}",
+                tokens.len()
+            )));
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+        let mut x = self.embedding.forward(graph, be, tokens)?;
+        for b in &self.blocks {
+            x = b.forward_batched(graph, be, x, batch, seq)?;
+        }
+        let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+        match &self.head {
+            Some(head) => head.forward(graph, be, x),
+            None => {
+                let wt = graph.transpose(be, self.embedding_table())?;
+                graph.matmul(be, x, wt)
+            }
+        }
+    }
+
     /// 空の KV cache を作る。
     pub fn new_cache(&self) -> LmCache {
         LmCache {
