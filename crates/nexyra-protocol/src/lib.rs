@@ -37,10 +37,12 @@ pub use tensor::{
 pub use transport::Connection;
 
 pub mod crypto;
+pub mod handshake;
 pub mod sha256;
 pub mod x25519;
 
 pub use crypto::{decrypt, encrypt};
+pub use handshake::{handshake, public_key, Session};
 pub use sha256::{derive_session, sha256};
 pub use x25519::x25519;
 
