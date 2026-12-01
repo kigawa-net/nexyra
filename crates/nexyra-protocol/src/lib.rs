@@ -37,8 +37,10 @@ pub use tensor::{
 pub use transport::Connection;
 
 pub mod crypto;
+pub mod x25519;
 
 pub use crypto::{decrypt, encrypt};
+pub use x25519::x25519;
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-protocol";
