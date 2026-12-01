@@ -153,6 +153,8 @@
 - Vulkan Compute バックエンド（デバイス列挙・バッファ・パイプライン）
 - Level Zero のローダとデバイス列挙（`nexyra-backend-levelzero`。`libze_loader` を dlopen。
   カーネル実行は未実装）
+- HIP のローダとデバイス列挙（`nexyra-backend-hip`。`libamdhip64` を dlopen。
+  カーネル実行は未実装）
 - SPIR-V カーネル（`kernels/vulkan/`）
 - CPU バックエンドとの結果一致テスト
 - Kernel Fusion の初期実装
