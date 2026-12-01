@@ -17,6 +17,10 @@ use nexyra_graph::{Graph, NodeId};
 use nexyra_neural::Linear;
 use nexyra_tensor::{Shape, Tensor};
 
+pub mod moe;
+
+pub use moe::Moe;
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-router";
 

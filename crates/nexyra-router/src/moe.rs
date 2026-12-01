@@ -1,0 +1,223 @@
+//! Expert 混合層（Mixture of Experts）。
+//!
+//! ゲートでトークンごとの Expert を選び、選ばれた Expert の出力を重み付きで
+//! 足し合わせる。ここでは全 Expert を同じデバイスで計算する参照実装で、
+//! Expert の分散配置（dispatch/combine）はまだ行わない。
+//!
+//! 出力の重みはホスト側で計算した定数なので、**出力からゲートへの勾配は流れない**。
+//! ゲートを学習するときは `logits` に対して [`Router::aux_loss`] を使う。
+
+use nexyra_compute::Backend;
+use nexyra_core::{Error, Result};
+use nexyra_graph::{Graph, NodeId};
+use nexyra_neural::{FeedForward, Linear};
+use nexyra_tensor::{Shape, Tensor};
+
+use crate::{route, RouterConfig, Routing};
+
+/// ゲート付きの Expert 混合層。
+#[derive(Debug, Clone)]
+pub struct Moe {
+    experts: Vec<FeedForward>,
+    gate: Linear,
+    config: RouterConfig,
+    hidden: usize,
+}
+
+impl Moe {
+    /// `hidden` 次元の入力を `config.experts` 個の Expert に振り分ける。
+    pub fn init(graph: &mut Graph, hidden: usize, config: RouterConfig, seed: u64) -> Result<Self> {
+        config.validate()?;
+        if hidden == 0 {
+            return Err(Error::invalid_argument(
+                "moe: hidden must be greater than 0",
+            ));
+        }
+        let mut experts = Vec::with_capacity(config.experts);
+        for e in 0..config.experts as u64 {
+            experts.push(FeedForward::init(graph, hidden, seed.wrapping_add(e + 1))?);
+        }
+        let gate = Linear::init_no_bias(graph, hidden, config.experts, seed)?;
+        Ok(Self {
+            experts,
+            gate,
+            config,
+            hidden,
+        })
+    }
+
+    /// 設定。
+    pub fn config(&self) -> &RouterConfig {
+        &self.config
+    }
+
+    /// Expert 一覧。
+    pub fn experts(&self) -> &[FeedForward] {
+        &self.experts
+    }
+
+    /// 学習対象のパラメータ（Expert すべてとゲート）。
+    pub fn params(&self) -> Vec<NodeId> {
+        let mut p = Vec::new();
+        for e in &self.experts {
+            p.extend(e.params());
+        }
+        p.extend(self.gate.params());
+        p
+    }
+
+    /// ゲートの logits `[tokens, experts]`。
+    pub fn logits(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        self.gate.forward(graph, be, x)
+    }
+
+    /// `x[tokens, hidden]` → `[tokens, hidden]`。
+    ///
+    /// 戻り値は（出力, ルーティング, logits）。logits は補助損失に使う。
+    pub fn forward(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+    ) -> Result<(NodeId, Routing, NodeId)> {
+        let dims = graph.value(x)?.shape().dims().to_vec();
+        if dims.len() != 2 || dims[1] != self.hidden {
+            return Err(Error::shape(format!(
+                "moe: expected [tokens, {}], got {dims:?}",
+                self.hidden
+            )));
+        }
+        let tokens = dims[0];
+        let logits = self.logits(graph, be, x)?;
+        let routing = route(&graph.value(logits)?.to_vec(), tokens, &self.config)?;
+
+        // Expert ごとの定数重み `[tokens, hidden]`。
+        let mut weights = vec![vec![0.0f32; tokens * self.hidden]; self.config.experts];
+        for (t, scores) in routing.assignments.iter().enumerate() {
+            for score in scores {
+                let row = &mut weights[score.expert][t * self.hidden..(t + 1) * self.hidden];
+                row.fill(score.weight);
+            }
+        }
+
+        let mut out: Option<NodeId> = None;
+        for (e, expert) in self.experts.iter().enumerate() {
+            if routing.load[e] == 0 {
+                continue;
+            }
+            let y = expert.forward(graph, be, x)?;
+            let w = graph.leaf(
+                Tensor::from_vec(Shape::new(vec![tokens, self.hidden])?, weights[e].clone())?,
+                false,
+            );
+            let scaled = graph.mul(be, y, w)?;
+            out = Some(match out {
+                None => scaled,
+                Some(prev) => graph.add(be, prev, scaled)?,
+            });
+        }
+        let out = out.ok_or_else(|| Error::invalid_argument("moe: no experts selected"))?;
+        Ok((out, routing, logits))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexyra_backend_cpu::CpuBackend;
+
+    fn tensor(dims: &[usize], data: Vec<f32>) -> Tensor {
+        Tensor::from_vec(Shape::new(dims.to_vec()).unwrap(), data).unwrap()
+    }
+
+    #[test]
+    fn top1_matches_selected_expert() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(2, 1).unwrap();
+        let moe = Moe::init(&mut graph, 8, config, 5).unwrap();
+        let x = graph.leaf(
+            tensor(&[3, 8], (0..24).map(|i| (i as f32) * 0.1 - 1.0).collect()),
+            false,
+        );
+        let (out, routing, _logits) = moe.forward(&mut graph, &be, x).unwrap();
+        assert_eq!(graph.value(out).unwrap().shape().dims(), &[3, 8]);
+
+        // 各トークンは選ばれた Expert の出力そのもの（top-1 なので重み 1）。
+        for (t, scores) in routing.assignments.iter().enumerate() {
+            assert_eq!(scores.len(), 1);
+            let expected = moe.experts()[scores[0].expert]
+                .forward(&mut graph, &be, x)
+                .unwrap();
+            let got = graph.value(out).unwrap().to_vec();
+            let want = graph.value(expected).unwrap().to_vec();
+            for h in 0..8 {
+                assert!((got[t * 8 + h] - want[t * 8 + h]).abs() < 1e-6);
+            }
+        }
+        // FeedForward は up/down それぞれ重み + バイアスで 4 本。
+        assert_eq!(moe.params().len(), 2 * 4 + 1);
+    }
+
+    #[test]
+    fn top2_is_weighted_sum() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(3, 2).unwrap();
+        let moe = Moe::init(&mut graph, 4, config, 9).unwrap();
+        let x = graph.leaf(
+            tensor(&[2, 4], (0..8).map(|i| (i as f32) * 0.2 - 0.7).collect()),
+            false,
+        );
+        let (out, routing, _) = moe.forward(&mut graph, &be, x).unwrap();
+        let got = graph.value(out).unwrap().to_vec();
+        let mut want = [0.0f32; 8];
+        for (t, scores) in routing.assignments.iter().enumerate() {
+            for score in scores {
+                let y = moe.experts()[score.expert]
+                    .forward(&mut graph, &be, x)
+                    .unwrap();
+                let yv = graph.value(y).unwrap().to_vec();
+                for h in 0..4 {
+                    want[t * 4 + h] += score.weight * yv[t * 4 + h];
+                }
+            }
+        }
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn backward_reaches_experts() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let moe = Moe::init(&mut graph, 4, RouterConfig::new(2, 2).unwrap(), 3).unwrap();
+        let x = graph.leaf(
+            tensor(&[2, 4], vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6, -0.7, 0.8]),
+            false,
+        );
+        let (out, _, _) = moe.forward(&mut graph, &be, x).unwrap();
+        graph.backward(&be, out).unwrap();
+        let mut seen = 0;
+        for p in moe.params() {
+            if let Some(g) = graph.grad(p) {
+                assert!(g.to_vec().iter().all(|v| v.is_finite()));
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn rejects_bad_inputs() {
+        let mut graph = Graph::new();
+        assert!(Moe::init(&mut graph, 0, RouterConfig::new(2, 1).unwrap(), 1).is_err());
+        let moe = Moe::init(&mut graph, 4, RouterConfig::new(2, 1).unwrap(), 1).unwrap();
+        let be = CpuBackend::new();
+        let wrong = graph.leaf(tensor(&[2, 3], vec![0.0; 6]), false);
+        assert!(moe.forward(&mut graph, &be, wrong).is_err());
+        let rank1 = graph.leaf(tensor(&[4], vec![0.0; 4]), false);
+        assert!(moe.forward(&mut graph, &be, rank1).is_err());
+    }
+}
