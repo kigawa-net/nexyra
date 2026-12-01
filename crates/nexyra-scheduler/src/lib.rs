@@ -79,6 +79,39 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_argument(format!("scheduler: {}", message.into()))
 }
 
+/// ノード間の遅延（ミリ秒）。未登録の組は既定値を使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatencyTable {
+    default_ms: u32,
+    entries: BTreeMap<(NodeId, NodeId), u32>,
+}
+
+impl LatencyTable {
+    /// 未登録の組に使う既定の遅延で作る。
+    pub fn new(default_ms: u32) -> Self {
+        Self {
+            default_ms,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// `a` と `b` の遅延を登録する（対称）。
+    pub fn set(&mut self, a: NodeId, b: NodeId, ms: u32) {
+        self.entries.insert((a.min(b), a.max(b)), ms);
+    }
+
+    /// `a` と `b` の遅延。未登録なら既定値。
+    pub fn get(&self, a: NodeId, b: NodeId) -> u32 {
+        if a == b {
+            return 0;
+        }
+        self.entries
+            .get(&(a.min(b), a.max(b)))
+            .copied()
+            .unwrap_or(self.default_ms)
+    }
+}
+
 /// モジュールをノードへ配置する。
 ///
 /// - メモリ要求の大きいモジュールから順に、レプリカを別ノードへ置く。
@@ -88,6 +121,26 @@ fn invalid(message: impl Into<String>) -> Error {
 ///
 /// 貪欲法のため、配置可能でも失敗する組み合わせはあり得る。
 pub fn plan(modules: &[ModuleDemand], nodes: &[NodeCapacity]) -> Result<Placement> {
+    plan_inner(modules, nodes, None)
+}
+
+/// 遅延を考慮した配置。レプリカは、同じモジュールの既存レプリカに近いノードを優先する。
+///
+/// それ以外の規則は [`plan`] と同じ。最初のレプリカは近さの項が 0 なので、
+/// アフィニティ → 残りメモリ → ID で選ぶ。
+pub fn plan_with_latency(
+    modules: &[ModuleDemand],
+    nodes: &[NodeCapacity],
+    latencies: &LatencyTable,
+) -> Result<Placement> {
+    plan_inner(modules, nodes, Some(latencies))
+}
+
+fn plan_inner(
+    modules: &[ModuleDemand],
+    nodes: &[NodeCapacity],
+    latencies: Option<&LatencyTable>,
+) -> Result<Placement> {
     let mut remaining: BTreeMap<NodeId, (u64, Option<String>)> = BTreeMap::new();
     for node in nodes {
         if node.id == 0 {
@@ -139,6 +192,12 @@ pub fn plan(modules: &[ModuleDemand], nodes: &[NodeCapacity]) -> Result<Placemen
                 .copied()
                 .filter(|id| !placed.contains(id))
                 .collect();
+            let near = |id: &NodeId| -> u32 {
+                match latencies {
+                    Some(t) => placed.iter().map(|p| t.get(*p, *id)).sum(),
+                    None => 0,
+                }
+            };
             candidates.sort_by(|a, b| {
                 let (am, ag) = &remaining[a];
                 let (bm, bg) = &remaining[b];
@@ -148,6 +207,7 @@ pub fn plan(modules: &[ModuleDemand], nodes: &[NodeCapacity]) -> Result<Placemen
                     module.affinity.is_some() && module.affinity.as_deref() == bg.as_deref();
                 b_match
                     .cmp(&a_match)
+                    .then_with(|| near(a).cmp(&near(b)))
                     .then_with(|| bm.cmp(am))
                     .then_with(|| a.cmp(b))
             });
@@ -239,5 +299,58 @@ mod tests {
         assert!(plan(&[], &[]).unwrap().is_empty());
         assert!(plan(&[], &[node(0, 1, None)]).is_err());
         assert!(plan(&[], &[node(1, 1, None), node(1, 1, None)]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    fn node(id: NodeId, memory: u64) -> NodeCapacity {
+        NodeCapacity {
+            id,
+            memory_bytes: memory,
+            gpu: None,
+        }
+    }
+
+    fn module(name: &str, memory: u64, replicas: u16) -> ModuleDemand {
+        ModuleDemand {
+            name: name.into(),
+            memory_bytes: memory,
+            replicas,
+            affinity: None,
+        }
+    }
+
+    #[test]
+    fn latency_table_is_symmetric_and_defaulted() {
+        let mut t = LatencyTable::new(50);
+        t.set(3, 1, 7);
+        assert_eq!(t.get(1, 3), 7);
+        assert_eq!(t.get(3, 1), 7);
+        assert_eq!(t.get(1, 2), 50);
+        assert_eq!(t.get(2, 2), 0);
+    }
+
+    #[test]
+    fn second_replica_prefers_low_latency_node() {
+        let nodes = [node(1, 100), node(2, 200), node(3, 300)];
+        let modules = [module("m", 50, 2)];
+        let mut t = LatencyTable::new(100);
+        t.set(3, 1, 1);
+        t.set(2, 3, 90);
+        let placement = plan_with_latency(&modules, &nodes, &t).unwrap();
+        // 1 つ目は残りメモリ最大の 3。2 つ目は 3 に近い 2 より 1 を選ぶ。
+        assert_eq!(placement.nodes("m").unwrap(), &[3, 1]);
+    }
+
+    #[test]
+    fn without_latency_matches_plan() {
+        let nodes = [node(1, 100), node(2, 200), node(3, 300)];
+        let modules = [module("m", 50, 3)];
+        let a = plan(&modules, &nodes).unwrap();
+        let b = plan_with_latency(&modules, &nodes, &LatencyTable::new(1)).unwrap();
+        assert_eq!(a, b);
     }
 }

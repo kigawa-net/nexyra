@@ -176,6 +176,8 @@
 - ノード管理（参加・離脱・ハートビート・期限切れ・トポロジ。`nexyra-mesh`）
 - モジュール配置（メモリ容量・GPU アフィニティ・レプリカ、決定的な貪欲法。
   `nexyra-scheduler`）
+- 遅延を考慮した配置（`LatencyTable` / `plan_with_latency`。レプリカを既存レプリカに
+  近いノードへ置く。WAN の地理分散の土台）
 - ランタイムの再計画（ノード離脱・期限切れで配置を計算し直し、失敗時は旧配置を保持。
   `nexyra-runtime`）
 - リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
