@@ -212,6 +212,45 @@ impl QuantizedI4 {
         }
         Ok(())
     }
+
+    /// 量子化した活性と INT4 重みの行列積（INT8 × INT4 → i32 → f32）。
+    ///
+    /// 引数と形は [`QuantizedI8::matmul_activations`] と同じ。
+    pub fn matmul_activations(
+        &self,
+        x: &QuantizedRows,
+        out: &mut [f32],
+        tokens: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let cols = x.cols;
+        if x.rows() != tokens || x.data.len() != tokens * cols {
+            return Err(Error::shape(format!(
+                "quant: activations have {} rows x {cols}, expected {tokens}",
+                x.rows()
+            )));
+        }
+        if self.data.len() != self.len.div_ceil(2) {
+            return Err(Error::invalid_argument(format!(
+                "quant: i4 data length {} does not match len {}",
+                self.data.len(),
+                self.len
+            )));
+        }
+        check_matmul(x.data.len(), out.len(), self.len, tokens, rows, cols)?;
+        for t in 0..tokens {
+            let xrow = &x.data[t * cols..(t + 1) * cols];
+            let scale = x.scales[t] * self.scale;
+            for r in 0..rows {
+                let mut acc = 0i32;
+                for (c, &a) in xrow.iter().enumerate() {
+                    acc += i32::from(a) * i32::from(unpack_i4(&self.data, r * cols + c));
+                }
+                out[t * rows + r] = acc as f32 * scale;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 行ごとのスケールを持つ INT8 活性。
@@ -507,6 +546,20 @@ mod tests {
         let mut out = vec![0.0f32; 8];
         w.matmul_activations(&a, &mut out, 2, 4).unwrap();
         let want = reference(&a.dequantize(), &w.dequantize(), 2, 4, 3);
+        for (got, want) in out.iter().zip(want.iter()) {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn i4_activation_matmul_matches_dequantized_reference() {
+        let weights: Vec<f32> = (0..12).map(|i| (i as f32) * 0.1 - 0.5).collect();
+        let w = QuantizedI4::quantize(&weights).unwrap();
+        let x: Vec<f32> = (0..6).map(|i| (i as f32) * 0.25 - 0.75).collect();
+        let a = QuantizedRows::quantize(&x, 2, 3).unwrap();
+        let mut out = vec![0.0f32; 8];
+        w.matmul_activations(&a, &mut out, 2, 4).unwrap();
+        let want = reference(&a.dequantize(), &w.dequantize().unwrap(), 2, 4, 3);
         for (got, want) in out.iter().zip(want.iter()) {
             assert!((got - want).abs() < 1e-5, "{got} vs {want}");
         }
