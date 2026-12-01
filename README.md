@@ -16,10 +16,11 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 > 256³ matmul は Arc A750 で約 90 GFLOP/s、512³ で約 240 GFLOP/s（32×32 タイル）。
 > `relu(A@B + bias)` の融合カーネル、小さな演算の一括 submit（`add_batch`、単発比 6.3 倍）、
 > 学習の batch・勾配クリップ・warmup/cosine・検証損失・ベスト保存、
-> OpenAI 互換 API の SSE ストリーミングに対応しています（テスト 348 件）。
+> OpenAI 互換 API の SSE ストリーミングに対応しています（テスト 353 件）。
 > Phase 5 は TCP トランスポート・多重化・テンソルのチャンク転送（ACK 付きウィンドウ・
 > 再送）・集合通信・モジュール配置・2〜3 ランクのデータ並列学習・分散評価・
-> チェックポイントのネットワーク配布と再開まで実装を進めています。
+> チェックポイントのネットワーク配布と再開まで実装済みです。
+> Phase 6 は Neural Router のルーティング計算から着手しています。
 > 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
 
 ## 目次
@@ -224,7 +225,7 @@ Vulkan のテストはデバイスが無い環境では自動的にスキップ�
 | 3 | Language Model（Tokenizer・Transformer・小規模学習） | 完了 |
 | 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 進行中 |
 | 5 | Distributed Runtime（プロトコル・P2P・分散学習） | 未着手 |
-| 6 | Dynamic Neural Graph（Router・動的経路） | 未着手 |
+| 6 | Dynamic Neural Graph（Router・動的経路） | 進行中 |
 | 7 | WAN Optimization（圧縮・地理分散・障害復旧） | 未着手 |
 | 8 | Large Language Model（大規模学習・Expert・記憶・API） | 未着手 |
 

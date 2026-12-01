@@ -210,7 +210,19 @@
 - ノードを 1 台落としても学習が再開する
 - 通信量・RTT・待機時間を計測できる
 
-## Phase 6 — Dynamic Neural Graph
+## Phase 6 — Dynamic Neural Graph（進行中）
+
+実装済み:
+
+- Neural Router のルーティング計算（`RouterConfig` / `route`。softmax → top-k →
+  再正規化、同値は Expert 番号の小さい方）と負荷分散損失
+
+未着手:
+
+- 学習済みゲート（Linear）との接続
+- 動的計算深度（入力難易度・計算予算に応じた反復）
+- モジュールの分散配置と Expert Parallelism
+- モジュール単位の学習と潜在表現の整合性チェック
 
 **成果物**
 
