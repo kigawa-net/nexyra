@@ -26,10 +26,11 @@
 - `CpuBackend`（要素演算・matmul・転置・リダクション・活性化・softmax・RMSNorm・LayerNorm）
 - x86_64 の AVX2/FMA カーネル（matmul・add/sub/mul/div、実行時検出とスカラーフォールバック）
 - 単体テスト 48 件（SIMD 追加後は backend-cpu 31 件）
+- 対称量子化（`QuantizedI8` / `QuantizedI4`。テンソルごとのスケール、INT4 は 2 値パック）
 
 未着手（完了条件の外のフォローアップ）:
 
-- 量子化（INT8 / INT4）
+- 量子化カーネル（量子化 matmul・活性化の on-the-fly 量子化）
 - Kernel Fusion
 - ベンチマークの自動化（現在は `matmul_bench` を手動実行）
 

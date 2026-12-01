@@ -11,6 +11,10 @@
 
 use nexyra_core::{Error, Result};
 
+pub mod quant;
+
+pub use quant::{QuantizedI4, QuantizedI8};
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-tensor";
 
