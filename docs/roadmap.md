@@ -161,6 +161,9 @@
   `hipMalloc` / `hipFree` / `hipMemcpyHtoD` / `hipMemcpyDtoH`）
 - HIP のモジュール実行（外部 HSACO を `hipModuleLoadData` で読み込み、
   `hipModuleGetFunction` / `hipModuleLaunchKernel` で起動。`hipcc --genco` 前提）
+- HIP の行列積ハーネス（`Hip::matmul_hsaco`。A/B/C + m/k/n の契約、
+  `kernels/hip/matmul_f32.hip` の参照カーネル、CPU 一致テストとベンチ。
+  `NEXYRA_HIP_HSACO` を設定したときだけ実機で実行）
 - SPIR-V カーネル（`kernels/vulkan/`）
 - CPU バックエンドとの結果一致テスト
 - Kernel Fusion の初期実装
