@@ -262,6 +262,33 @@ pub fn send_tensor_acked_retry(
     )
 }
 
+/// 複数のテンソルを同じストリームへ順に送る。
+///
+/// 受信側は [`recv_tensors`] で同じ個数を読む。各テンソルは [`send_tensor`] と同じ形式。
+pub fn send_tensors(
+    mux: &mut MuxConnection,
+    stream: u32,
+    tensors: &[(TensorMeta, Vec<u8>)],
+) -> Result<()> {
+    for (meta, data) in tensors {
+        send_tensor(mux, stream, meta, data)?;
+    }
+    Ok(())
+}
+
+/// [`send_tensors`] の受信側。`count` 個のテンソルを順に読む。
+pub fn recv_tensors(
+    mux: &mut MuxConnection,
+    stream: u32,
+    count: usize,
+) -> Result<Vec<(TensorMeta, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(recv_tensor(mux, stream)?);
+    }
+    Ok(out)
+}
+
 /// チャンクごとのノンス。ベースノンスの末尾 4 バイトに index を足す。
 fn chunk_nonce(base: &[u8; 12], index: usize) -> [u8; 12] {
     let mut nonce = *base;
@@ -1001,5 +1028,54 @@ mod encrypted_tests {
         let result = recv_tensor_encrypted(&mut b, 1, &[2u8; 32], &[0u8; 12]);
         handle.join().unwrap();
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod tensor_list_tests {
+    use super::*;
+    use crate::mux::MuxConnection;
+    use crate::Connection;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn pair() -> (MuxConnection, MuxConnection) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            MuxConnection::new(
+                Connection::connect(&addr.to_string(), Duration::from_secs(5)).unwrap(),
+            )
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let server = MuxConnection::new(Connection::new(stream).unwrap());
+        (client.join().unwrap(), server)
+    }
+
+    #[test]
+    fn sends_and_receives_a_list() {
+        let (mut a, mut b) = pair();
+        let list: Vec<(TensorMeta, Vec<u8>)> = (0..3u8)
+            .map(|i| {
+                let data = vec![i + 1; 300 + i as usize];
+                (
+                    TensorMeta {
+                        name: format!("t{i}"),
+                        dtype: 0,
+                        shape: vec![data.len() as u64],
+                        data_len: data.len() as u64,
+                        chunk_size: 128,
+                    },
+                    data,
+                )
+            })
+            .collect();
+        let expected = list.clone();
+        let handle = thread::spawn(move || {
+            send_tensors(&mut a, 1, &list).unwrap();
+        });
+        let got = recv_tensors(&mut b, 1, 3).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, expected);
     }
 }

@@ -30,9 +30,9 @@ pub use messages::{
 };
 pub use mux::MuxConnection;
 pub use tensor::{
-    recv_tensor, recv_tensor_acked, recv_tensor_encrypted, send_tensor, send_tensor_acked,
-    send_tensor_acked_adaptive, send_tensor_acked_retry, send_tensor_encrypted, CongestionWindow,
-    TensorMeta, MAX_TENSOR_BYTES, MAX_TENSOR_RANK,
+    recv_tensor, recv_tensor_acked, recv_tensor_encrypted, recv_tensors, send_tensor,
+    send_tensor_acked, send_tensor_acked_adaptive, send_tensor_acked_retry, send_tensor_encrypted,
+    send_tensors, CongestionWindow, TensorMeta, MAX_TENSOR_BYTES, MAX_TENSOR_RANK,
 };
 pub use transport::Connection;
 

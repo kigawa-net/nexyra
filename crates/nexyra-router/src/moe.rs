@@ -125,6 +125,73 @@ impl Moe {
         Ok((out, routing, logits))
     }
 
+    /// パラメータを名前付きテンソルとして取り出す（Expert の転送用）。
+    ///
+    /// 名前は `gate.weight`、`gate.bias`、`expert.{e}.up.weight` などの形。
+    pub fn export_params(&self, graph: &Graph) -> Result<Vec<(String, Tensor)>> {
+        let mut out = Vec::new();
+        for (e, expert) in self.experts.iter().enumerate() {
+            push_linear(&mut out, graph, &format!("expert.{e}.up"), expert.up())?;
+            push_linear(&mut out, graph, &format!("expert.{e}.down"), expert.down())?;
+        }
+        push_linear(&mut out, graph, "gate", &self.gate)?;
+        Ok(out)
+    }
+
+    /// [`Self::export_params`] の逆。名前と形が一致するパラメータだけを書き換える。
+    pub fn import_params(&self, graph: &mut Graph, params: &[(String, Tensor)]) -> Result<()> {
+        for (name, tensor) in params {
+            let node = self.node_for(name)?;
+            let current = graph.value(node)?.shape().dims().to_vec();
+            if current != tensor.shape().dims() {
+                return Err(Error::shape(format!(
+                    "moe: {name} has shape {current:?}, got {:?}",
+                    tensor.shape().dims()
+                )));
+            }
+            graph.set_value(node, tensor.clone())?;
+        }
+        Ok(())
+    }
+
+    fn node_for(&self, name: &str) -> Result<NodeId> {
+        let parts: Vec<&str> = name.split('.').collect();
+        let linear = match parts.as_slice() {
+            ["gate", _] => &self.gate,
+            ["expert", e, role, _] => {
+                let index: usize = e.parse().map_err(|_| {
+                    Error::invalid_argument(format!("moe: bad expert index in {name}"))
+                })?;
+                let expert = self.experts.get(index).ok_or_else(|| {
+                    Error::invalid_argument(format!("moe: unknown expert in {name}"))
+                })?;
+                match *role {
+                    "up" => expert.up(),
+                    "down" => expert.down(),
+                    _ => {
+                        return Err(Error::invalid_argument(format!(
+                            "moe: unknown projection in {name}"
+                        )))
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::invalid_argument(format!(
+                    "moe: unknown parameter {name}"
+                )))
+            }
+        };
+        match parts.last() {
+            Some(&"weight") => Ok(linear.weight()),
+            Some(&"bias") => linear
+                .bias()
+                .ok_or_else(|| Error::invalid_argument(format!("moe: {name} has no bias"))),
+            _ => Err(Error::invalid_argument(format!(
+                "moe: unknown parameter {name}"
+            ))),
+        }
+    }
+
     /// ゲート学習用の負荷分散補助損失。
     ///
     /// `logits` は [`Self::logits`] か [`Self::forward`] の戻り値。タスク損失に
@@ -187,6 +254,22 @@ impl Moe {
         let out = out.ok_or_else(|| Error::invalid_argument("moe: no experts selected"))?;
         Ok((out, routing, logits))
     }
+}
+
+fn push_linear(
+    out: &mut Vec<(String, Tensor)>,
+    graph: &Graph,
+    prefix: &str,
+    linear: &Linear,
+) -> Result<()> {
+    out.push((
+        format!("{prefix}.weight"),
+        graph.value(linear.weight())?.clone(),
+    ));
+    if let Some(b) = linear.bias() {
+        out.push((format!("{prefix}.bias"), graph.value(b)?.clone()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,6 +407,36 @@ mod tests {
 
         // routing と合わない logits は拒否。
         assert!(moe.aux_loss(&mut graph, &be, x, &routing).is_err());
+    }
+
+    #[test]
+    fn export_import_moves_parameters() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(2, 1).unwrap();
+        let a = Moe::init(&mut graph, 4, config.clone(), 1).unwrap();
+        let b = Moe::init(&mut graph, 4, config, 2).unwrap();
+        let x = graph.leaf(
+            tensor(&[2, 4], vec![0.1, -0.2, 0.3, -0.4, 0.5, 0.6, -0.7, 0.8]),
+            false,
+        );
+        let (out_a, _, _) = a.forward(&mut graph, &be, x).unwrap();
+        let (out_b, _, _) = b.forward(&mut graph, &be, x).unwrap();
+        let va = graph.value(out_a).unwrap().to_vec();
+        let vb = graph.value(out_b).unwrap().to_vec();
+        assert_ne!(va, vb);
+
+        let params = a.export_params(&graph).unwrap();
+        assert!(!params.is_empty());
+        b.import_params(&mut graph, &params).unwrap();
+        let (out_b2, _, _) = b.forward(&mut graph, &be, x).unwrap();
+        let vb2 = graph.value(out_b2).unwrap().to_vec();
+        for (p, q) in va.iter().zip(vb2.iter()) {
+            assert!((p - q).abs() < 1e-6, "{p} vs {q}");
+        }
+
+        let bad = vec![("bogus.weight".to_string(), tensor(&[1], vec![0.0]))];
+        assert!(b.import_params(&mut graph, &bad).is_err());
     }
 
     #[test]

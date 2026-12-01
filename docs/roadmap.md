@@ -238,6 +238,7 @@
   出力からゲートへの勾配は流れないため、ゲートは `aux_loss` で学習する）
 - dispatch/combine（`Moe::forward_dispatched`。`gather_rows` で Expert ごとにトークンを集め、
   `scatter_add_rows` で戻す。`scatter_add_rows` は autograd の演算として追加）
+- Expert の重み転送（`Moe::export_params` / `import_params` と `send_tensors` / `recv_tensors`）
 - 潜在表現の整合性損失（`latent_consistency_loss`。2 つの潜在表現の MSE、両方へ勾配が流れる）
 - Expert 混合層の補助損失（`Moe::aux_loss`。`load_balance_loss` を共通化し、ゲートへ勾配）
 
