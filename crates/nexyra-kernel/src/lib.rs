@@ -63,9 +63,9 @@ pub mod kernels;
 pub mod spirv;
 
 pub use kernels::{
-    elementwise_add, elementwise_add_kernel, elementwise_add_vec4, elementwise_mul,
-    elementwise_mul_kernel, matmul_f32, matmul_f32_kernel, relu, relu_kernel, scale, scale_kernel,
-    LOCAL_SIZE_X, MATMUL_LOCAL_X, MATMUL_LOCAL_Y,
+    elementwise_add, elementwise_add_kernel, elementwise_add_relu, elementwise_add_vec4,
+    elementwise_mul, elementwise_mul_kernel, matmul_f32, matmul_f32_kernel, relu, relu_kernel,
+    scale, scale_kernel, LOCAL_SIZE_X, MATMUL_LOCAL_X, MATMUL_LOCAL_Y,
 };
 
 use nexyra_core::{Error, Result};

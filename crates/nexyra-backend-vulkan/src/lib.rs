@@ -178,10 +178,16 @@ pub struct VulkanBackend {
     set_layout: Handle,
     pipeline_layout: Handle,
     pipeline: Handle,
+    add_relu_pipeline_layout: Handle,
+    add_relu_pipeline: Handle,
     vec4_pipeline_layout: Handle,
     vec4_pipeline: Handle,
     matmul_pipeline_layout: Handle,
     matmul_pipeline: Handle,
+    matmul_bk8_pipeline_layout: Handle,
+    matmul_bk8_pipeline: Handle,
+    matmul_bk32_pipeline_layout: Handle,
+    matmul_bk32_pipeline: Handle,
     fused_set_layout: Handle,
     fused_pipeline_layout: Handle,
     fused_pipeline: Handle,
@@ -299,10 +305,16 @@ impl VulkanBackend {
             set_layout: 0,
             pipeline_layout: 0,
             pipeline: 0,
+            add_relu_pipeline_layout: 0,
+            add_relu_pipeline: 0,
             vec4_pipeline_layout: 0,
             vec4_pipeline: 0,
             matmul_pipeline_layout: 0,
             matmul_pipeline: 0,
+            matmul_bk8_pipeline_layout: 0,
+            matmul_bk8_pipeline: 0,
+            matmul_bk32_pipeline_layout: 0,
+            matmul_bk32_pipeline: 0,
             fused_set_layout: 0,
             fused_pipeline_layout: 0,
             fused_pipeline: 0,
@@ -423,6 +435,10 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &add_code, 4)?;
         self.pipeline_layout = layout;
         self.pipeline = pipeline;
+        let add_relu_code = nexyra_kernel::kernels::elementwise_add_relu();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &add_relu_code, 4)?;
+        self.add_relu_pipeline_layout = layout;
+        self.add_relu_pipeline = pipeline;
         let vec4_code = nexyra_kernel::kernels::elementwise_add_vec4();
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &vec4_code, 4)?;
         self.vec4_pipeline_layout = layout;
@@ -432,6 +448,14 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &mm_code, 12)?;
         self.matmul_pipeline_layout = layout;
         self.matmul_pipeline = pipeline;
+        let bk8_code = nexyra_kernel::kernels::matmul_f32_tile32_bk8();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &bk8_code, 12)?;
+        self.matmul_bk8_pipeline_layout = layout;
+        self.matmul_bk8_pipeline = pipeline;
+        let bk32_code = nexyra_kernel::kernels::matmul_f32_tile32_bk32();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &bk32_code, 12)?;
+        self.matmul_bk32_pipeline_layout = layout;
+        self.matmul_bk32_pipeline = pipeline;
 
         // 融合カーネル用の 4 binding（A, B, bias, C）の set layout。
         let fused_bindings: [ffi::DescriptorSetLayoutBinding; 4] =
@@ -893,9 +917,31 @@ impl VulkanBackend {
     /// `a` と `b` の長さが違う場合は `Error::Shape`。長さ 0 は GPU を使わず空の結果を返す。
     /// バッファ・descriptor set・command buffer・fence はプールして再利用する（パイプラインも再利用）。
     pub fn add(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
+        self.add_with(a, b, (self.pipeline, self.pipeline_layout), "add")
+    }
+
+    /// GPU 上で `out[i] = max(a[i] + b[i], 0)` を計算して返す。
+    ///
+    /// 加算と ReLU を 1 カーネルに融合する。長さは `add` と同じ制約。
+    pub fn add_relu(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
+        self.add_with(
+            a,
+            b,
+            (self.add_relu_pipeline, self.add_relu_pipeline_layout),
+            "add_relu",
+        )
+    }
+
+    fn add_with(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        (pipeline, layout): (Handle, Handle),
+        label: &str,
+    ) -> Result<Vec<f32>> {
         if a.len() != b.len() {
             return Err(Error::Shape {
-                message: format!("add: length mismatch ({} vs {})", a.len(), b.len()),
+                message: format!("{label}: length mismatch ({} vs {})", a.len(), b.len()),
             });
         }
         let n = a.len();
@@ -918,7 +964,7 @@ impl VulkanBackend {
         let set = call.st.descriptor_set;
         call.record_and_submit(
             set,
-            (self.pipeline, self.pipeline_layout),
+            (pipeline, layout),
             &count.to_ne_bytes(),
             [groups, 1, 1],
         )?;
@@ -1016,18 +1062,81 @@ impl VulkanBackend {
     /// - `m*k` / `k*n` / `m*n` や `u32` に収まらない次元は `Error::Overflow`。
     /// - `m == 0` または `n == 0` は空の結果、`k == 0` は 0 埋めの `m*n` 要素を返す
     ///   （いずれも GPU を使わない）。
-    /// - ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。どちらかが 65535 を超える場合は
+    /// - ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。どちらかが 65535 を超える場合は
     ///   `Error::Unsupported`。
     ///
     /// バッファ・descriptor set・command buffer・fence はプールして再利用する（パイプラインも再利用）。
+    /// `BK = 16`。比較用に [`Self::matmul_bk8`] / [`Self::matmul_bk32`] もある。
     pub fn matmul(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+        self.matmul_with(
+            a,
+            b,
+            m,
+            k,
+            n,
+            (self.matmul_pipeline, self.matmul_pipeline_layout),
+            "matmul",
+        )
+    }
+
+    /// `BK = 8` の行列積。共有メモリが半分になる代わりに k ループが増える。
+    pub fn matmul_bk8(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        self.matmul_with(
+            a,
+            b,
+            m,
+            k,
+            n,
+            (self.matmul_bk8_pipeline, self.matmul_bk8_pipeline_layout),
+            "matmul_bk8",
+        )
+    }
+
+    /// `BK = 32` の行列積。共有メモリは 8 KiB。
+    pub fn matmul_bk32(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        self.matmul_with(
+            a,
+            b,
+            m,
+            k,
+            n,
+            (self.matmul_bk32_pipeline, self.matmul_bk32_pipeline_layout),
+            "matmul_bk32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_with(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        (pipeline, layout): (Handle, Handle),
+        label: &str,
+    ) -> Result<Vec<f32>> {
         let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
         let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
         let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
         if a.len() != mk || b.len() != kn {
             return Err(Error::Shape {
                 message: format!(
-                    "matmul: expected a.len()={mk} (m*k), b.len()={kn} (k*n), got {} and {}",
+                    "{label}: expected a.len()={mk} (m*k), b.len()={kn} (k*n), got {} and {}",
                     a.len(),
                     b.len()
                 ),
@@ -1063,12 +1172,7 @@ impl VulkanBackend {
         call.write(0, a);
         call.write(1, b);
         let set = call.st.descriptor_set;
-        call.record_and_submit(
-            set,
-            (self.matmul_pipeline, self.matmul_pipeline_layout),
-            &push,
-            [groups_x, groups_y, 1],
-        )?;
+        call.record_and_submit(set, (pipeline, layout), &push, [groups_x, groups_y, 1])?;
         Ok(call.read(2, mn))
     }
 
@@ -1185,8 +1289,11 @@ impl Drop for VulkanBackend {
             }
             for pipeline in [
                 self.pipeline,
+                self.add_relu_pipeline,
                 self.vec4_pipeline,
                 self.matmul_pipeline,
+                self.matmul_bk8_pipeline,
+                self.matmul_bk32_pipeline,
                 self.fused_pipeline,
             ] {
                 if pipeline != 0 {
@@ -1195,8 +1302,11 @@ impl Drop for VulkanBackend {
             }
             for layout in [
                 self.pipeline_layout,
+                self.add_relu_pipeline_layout,
                 self.vec4_pipeline_layout,
                 self.matmul_pipeline_layout,
+                self.matmul_bk8_pipeline_layout,
+                self.matmul_bk32_pipeline_layout,
                 self.fused_pipeline_layout,
             ] {
                 if layout != 0 {
@@ -1837,6 +1947,25 @@ mod tests {
     }
 
     #[test]
+    fn add_relu_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for n in [0usize, 1, 63, 64, 65, 1000] {
+                let (a, b) = data(n, 0.5);
+                let mut want = cpu_add(&a, &b);
+                for v in &mut want {
+                    if v.is_nan() || *v <= 0.0 {
+                        *v = 0.0;
+                    }
+                }
+                assert_eq!(be.add_relu(&a, &b).unwrap(), want, "n = {n}");
+            }
+        });
+    }
+
+    #[test]
     fn add_vec4_matches_cpu() {
         if !VulkanBackend::is_available() {
             return;
@@ -2082,6 +2211,23 @@ mod tests {
                 let got = be.matmul(&a, &b, m, k, n).unwrap();
                 let err = assert_close(&got, &cpu_matmul(&a, &b, m, k, n), "matmul");
                 println!("matmul {m}x{k}x{n}: max abs err {err:e}");
+            }
+        });
+    }
+
+    #[test]
+    fn matmul_bk_variants_match_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for (m, k, n) in [(1usize, 1usize, 1usize), (33, 35, 37), (64, 64, 64)] {
+                let a = mat(m * k, 1);
+                let b = mat(k * n, 2);
+                let want = cpu_matmul(&a, &b, m, k, n);
+                let e8 = assert_close(&be.matmul_bk8(&a, &b, m, k, n).unwrap(), &want, "bk8");
+                let e32 = assert_close(&be.matmul_bk32(&a, &b, m, k, n).unwrap(), &want, "bk32");
+                println!("matmul_bk {m}x{k}x{n}: bk8 {e8:e}, bk32 {e32:e}");
             }
         });
     }

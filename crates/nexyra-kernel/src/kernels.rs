@@ -14,13 +14,14 @@ pub const MATMUL_LOCAL_Y: u32 = 16;
 enum Kind {
     Add,
     Mul,
+    AddRelu,
     Relu,
     Scale,
 }
 
 impl Kind {
     fn has_b(self) -> bool {
-        matches!(self, Kind::Add | Kind::Mul)
+        matches!(self, Kind::Add | Kind::Mul | Kind::AddRelu)
     }
 }
 
@@ -201,13 +202,19 @@ fn build(kind: Kind, target: Target) -> Vec<u32> {
     let a_p = elem(&mut b, buf_a, gid);
     let a = b.load(f32t, a_p);
     let result = match kind {
-        Kind::Add | Kind::Mul => {
+        Kind::Add | Kind::Mul | Kind::AddRelu => {
             let b_p = elem(&mut b, buf_b.expect("binding 1"), gid);
             let bv = b.load(f32t, b_p);
-            if kind == Kind::Add {
-                b.fadd(f32t, a, bv)
-            } else {
+            let sum = if kind == Kind::Mul {
                 b.fmul(f32t, a, bv)
+            } else {
+                b.fadd(f32t, a, bv)
+            };
+            if kind == Kind::AddRelu {
+                let positive = b.ford_greater_than(boolean, sum, zero_f);
+                b.select(f32t, positive, sum, zero_f)
+            } else {
+                sum
             }
         }
         Kind::Relu => {
@@ -424,20 +431,20 @@ fn build_matmul() -> Vec<u32> {
 pub const MATMUL32_LOCAL: u32 = 16;
 /// 32x32 タイル版 matmul のワークグループあたりの出力タイル辺長。
 pub const MATMUL32_TILE: u32 = 32;
-/// 32x32 タイル版 matmul の k 方向ステップ。
-const MATMUL32_BK: u32 = 16;
+/// 32x32 タイル版 matmul の k 方向ステップ（既定値）。
+pub const MATMUL32_BK: u32 = 16;
 
 fn build_matmul32() -> Vec<u32> {
-    build_matmul32_impl(false, Target::Shader)
+    build_matmul32_impl(false, Target::Shader, MATMUL32_BK)
 }
 
 /// `fused` が真なら binding 2 = bias、binding 3 = C で `relu(sum + bias[col])` を書く。
 /// `target` が [`Target::Kernel`] のときは引数を `(A, B, C, m, k, n)` の 6 つにする
-/// （融合版は Vulkan 専用）。
-fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
+/// （融合版は Vulkan 専用）。`bk` は k 方向のタイル幅。
+fn build_matmul32_impl(fused: bool, target: Target, bk: u32) -> Vec<u32> {
     const L: u32 = MATMUL32_LOCAL;
     const TILE: u32 = MATMUL32_TILE;
-    const BK: u32 = MATMUL32_BK;
+    assert!(bk > 0 && bk <= TILE, "matmul32: BK must be in 1..=TILE");
     assert!(!(fused && target == Target::Kernel));
     let mut b = target.builder();
 
@@ -492,7 +499,7 @@ fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
     let c_l = b.const_u32(L);
-    let c_bk = b.const_u32(BK);
+    let c_bk = b.const_u32(bk);
     let c_tile = b.const_u32(TILE);
     // バッファ内の 1 要素へのポインタ。
     let elem = |b: &mut SpirvBuilder, base: Id, index: Id| -> Id {
@@ -505,8 +512,8 @@ fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
     let c_scope_wg = b.const_u32(2); // Scope::Workgroup
     let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
     let zero_f = b.const_f32(0.0);
-    // 共有メモリ: A[TILE][BK] と B[BK][TILE]（各 512 float、行優先）。
-    let c_sh = b.const_u32(TILE * BK);
+    // 共有メモリ: A[TILE][BK] と B[BK][TILE]（行優先）。
+    let c_sh = b.const_u32(TILE * bk);
     let tile_ty = b.type_array(f32t, c_sh);
     let tile_ptr = b.type_pointer(StorageClass::Workgroup, tile_ty);
     let tile_f32_ptr = b.type_pointer(StorageClass::Workgroup, f32t);
@@ -605,12 +612,9 @@ fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
     let row_ok = [b.ult(boolean, rows[0], m), b.ult(boolean, rows[1], m)];
     let col_ok = [b.ult(boolean, cols[0], n), b.ult(boolean, cols[1], n)];
     let row_k = [b.imul(u32t, rows[0], k), b.imul(u32t, rows[1], k)];
-    // 共有メモリのスロット。A[(ly + 16h) * BK + lx]、B[ly * TILE + lx + 16h]。
+    // 共有メモリのスロット（計算用）。A[(ly + 16h) * BK + j]、B[j * TILE + lx + 16w]。
     let ly_bk = b.imul(u32t, ly, c_bk);
     let ly_h_bk = b.imul(u32t, ly_h, c_bk);
-    let a_slot = [b.iadd(u32t, ly_bk, lx), b.iadd(u32t, ly_h_bk, lx)];
-    let ly_tile = b.imul(u32t, ly, c_tile);
-    let b_slot = [b.iadd(u32t, ly_tile, lx), b.iadd(u32t, ly_tile, lx_h)];
     b.branch(header);
 
     b.place_label(header);
@@ -621,38 +625,105 @@ fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
     b.loop_merge(after, cont);
     b.branch_conditional(more, loop_body, after);
 
-    // body: A[32,16] と B[16,32] を 2 要素ずつ共有メモリへ。範囲外は index 0 を読んで 0 に置換。
+    // body: A[TILE,BK] と B[BK,TILE] を共有メモリへ。範囲外は index 0 を読んで 0 に置換。
     b.place_label(loop_body);
-    let a_col = b.iadd(u32t, kb, lx);
-    let a_col_ok = b.ult(boolean, a_col, k);
-    for h in 0..2 {
-        let ok = b.logical_and(boolean, row_ok[h], a_col_ok);
-        let idx = b.iadd(u32t, row_k[h], a_col);
+    let stage = |b: &mut SpirvBuilder, buf: Id, tile: Id, ok: Id, idx: Id, slot: Id| {
         let safe = b.select(u32t, ok, idx, c0);
-        let p = elem(&mut b, buf_a, safe);
+        let p = elem(b, buf, safe);
         let raw = b.load(f32t, p);
         let v = b.select(f32t, ok, raw, zero_f);
-        let sp = b.access_chain(tile_f32_ptr, tile_a, &[a_slot[h]]);
+        let sp = b.access_chain(tile_f32_ptr, tile, &[slot]);
         b.store(sp, v);
-    }
-    let b_row = b.iadd(u32t, kb, ly);
-    let b_row_ok = b.ult(boolean, b_row, k);
-    let b_rn = b.imul(u32t, b_row, n);
-    for h in 0..2 {
-        let ok = b.logical_and(boolean, b_row_ok, col_ok[h]);
-        let idx = b.iadd(u32t, b_rn, cols[h]);
-        let safe = b.select(u32t, ok, idx, c0);
-        let p = elem(&mut b, buf_b, safe);
-        let raw = b.load(f32t, p);
-        let v = b.select(f32t, ok, raw, zero_f);
-        let sp = b.access_chain(tile_f32_ptr, tile_b, &[b_slot[h]]);
-        b.store(sp, v);
+    };
+    match bk {
+        8 => {
+            let c8 = b.const_u32(8);
+            let c_neg8 = b.const_u32(0u32.wrapping_sub(8));
+            // A: 1 要素/スレッド。lx<8 は行 ly、lx>=8 は行 ly+16。
+            let small = b.ult(boolean, lx, c8);
+            let a_row_off = b.select(u32t, small, c0, c_l);
+            let a_row_local = b.iadd(u32t, ly, a_row_off);
+            let a_row = b.iadd(u32t, row0, a_row_local);
+            let a_sub = b.iadd(u32t, lx, c_neg8);
+            let a_col_local = b.select(u32t, small, lx, a_sub);
+            let a_col = b.iadd(u32t, kb, a_col_local);
+            let a_row_ok = b.ult(boolean, a_row, m);
+            let a_col_ok = b.ult(boolean, a_col, k);
+            let a_ok = b.logical_and(boolean, a_row_ok, a_col_ok);
+            let a_rk = b.imul(u32t, a_row, k);
+            let a_idx = b.iadd(u32t, a_rk, a_col);
+            let a_rs = b.imul(u32t, a_row_local, c_bk);
+            let a_slot = b.iadd(u32t, a_rs, a_col_local);
+            stage(&mut b, buf_a, tile_a, a_ok, a_idx, a_slot);
+
+            // B: 1 要素/スレッド。ly<8 は列 lx、ly>=8 は列 lx+16。
+            let small_y = b.ult(boolean, ly, c8);
+            let b_sub = b.iadd(u32t, ly, c_neg8);
+            let b_row_local = b.select(u32t, small_y, ly, b_sub);
+            let b_col_off = b.select(u32t, small_y, c0, c_l);
+            let b_col_local = b.iadd(u32t, lx, b_col_off);
+            let b_row_abs = b.iadd(u32t, kb, b_row_local);
+            let b_col_abs = b.iadd(u32t, col0, b_col_local);
+            let b_row_ok = b.ult(boolean, b_row_abs, k);
+            let b_col_ok = b.ult(boolean, b_col_abs, n);
+            let b_ok = b.logical_and(boolean, b_row_ok, b_col_ok);
+            let b_rn = b.imul(u32t, b_row_abs, n);
+            let b_idx = b.iadd(u32t, b_rn, b_col_abs);
+            let b_rs = b.imul(u32t, b_row_local, c_tile);
+            let b_slot = b.iadd(u32t, b_rs, b_col_local);
+            stage(&mut b, buf_b, tile_b, b_ok, b_idx, b_slot);
+        }
+        16 => {
+            let a_slot = [b.iadd(u32t, ly_bk, lx), b.iadd(u32t, ly_h_bk, lx)];
+            let a_col = b.iadd(u32t, kb, lx);
+            let a_col_ok = b.ult(boolean, a_col, k);
+            for h in 0..2 {
+                let ok = b.logical_and(boolean, row_ok[h], a_col_ok);
+                let idx = b.iadd(u32t, row_k[h], a_col);
+                stage(&mut b, buf_a, tile_a, ok, idx, a_slot[h]);
+            }
+            let ly_tile = b.imul(u32t, ly, c_tile);
+            let b_slot = [b.iadd(u32t, ly_tile, lx), b.iadd(u32t, ly_tile, lx_h)];
+            let b_row = b.iadd(u32t, kb, ly);
+            let b_row_ok = b.ult(boolean, b_row, k);
+            let b_rn = b.imul(u32t, b_row, n);
+            for h in 0..2 {
+                let ok = b.logical_and(boolean, b_row_ok, col_ok[h]);
+                let idx = b.iadd(u32t, b_rn, cols[h]);
+                stage(&mut b, buf_b, tile_b, ok, idx, b_slot[h]);
+            }
+        }
+        32 => {
+            let lx_pair = [lx, lx_h];
+            let ly_pair = [ly, ly_h];
+            for h in 0..2 {
+                for w in 0..2 {
+                    let a_col = b.iadd(u32t, kb, lx_pair[w]);
+                    let a_col_ok = b.ult(boolean, a_col, k);
+                    let ok = b.logical_and(boolean, row_ok[h], a_col_ok);
+                    let a_rk = b.imul(u32t, ly_pair[h], c_bk);
+                    let a_slot = b.iadd(u32t, a_rk, lx_pair[w]);
+                    let idx = b.iadd(u32t, row_k[h], a_col);
+                    stage(&mut b, buf_a, tile_a, ok, idx, a_slot);
+
+                    let b_row = b.iadd(u32t, kb, ly_pair[h]);
+                    let b_row_ok = b.ult(boolean, b_row, k);
+                    let ok = b.logical_and(boolean, b_row_ok, col_ok[w]);
+                    let b_rn = b.imul(u32t, b_row, n);
+                    let idx = b.iadd(u32t, b_rn, cols[w]);
+                    let b_rs = b.imul(u32t, ly_pair[h], c_tile);
+                    let b_slot = b.iadd(u32t, b_rs, lx_pair[w]);
+                    stage(&mut b, buf_b, tile_b, ok, idx, b_slot);
+                }
+            }
+        }
+        _ => unreachable!("matmul32: unsupported BK"),
     }
     b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
 
     // 内側 16 回を 2x2 アキュムレータへ完全展開（k 昇順）。
     let mut acc = sums;
-    for j in 0..BK {
+    for j in 0..bk {
         let cj = b.const_u32(j);
         let cjt = b.const_u32(j * TILE);
         let a_off = [b.iadd(u32t, ly_bk, cj), b.iadd(u32t, ly_h_bk, cj)];
@@ -669,7 +740,7 @@ fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
             for (w, &b_val) in bv.iter().enumerate() {
                 let i = h * 2 + w;
                 let prod = b.fmul(f32t, a_val, b_val);
-                if j + 1 == BK {
+                if j + 1 == bk {
                     b.fadd_into(sum_next[i], f32t, acc[i], prod);
                     acc[i] = sum_next[i];
                 } else {
@@ -727,13 +798,23 @@ pub fn matmul_f32_tile32() -> Vec<u32> {
     build_matmul32()
 }
 
+/// `BK = 8` の 32x32 タイル版行列積。共有メモリは半分になるが、k ループの回数が増える。
+pub fn matmul_f32_tile32_bk8() -> Vec<u32> {
+    build_matmul32_impl(false, Target::Shader, 8)
+}
+
+/// `BK = 32` の 32x32 タイル版行列積。共有メモリは 8 KiB。
+pub fn matmul_f32_tile32_bk32() -> Vec<u32> {
+    build_matmul32_impl(false, Target::Shader, 32)
+}
+
 /// Level Zero 用の 32x32 タイル版行列積。数式・タイル構成は [`matmul_f32_tile32`] と同じ。
 ///
 /// カーネル引数は `(A, B, C, uint m, uint k, uint n)` の 6 つ
 /// （A/B/C は `CrossWorkgroup` の `float` バッファ）。
 /// `LocalSize = 16, 16, 1`、ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
 pub fn matmul_f32_kernel() -> Vec<u32> {
-    build_matmul32_impl(false, Target::Kernel)
+    build_matmul32_impl(false, Target::Kernel, MATMUL32_BK)
 }
 
 /// 融合カーネル `C[M,N] = relu(A[M,K] * B[K,N] + bias[N])`。32x32 タイル版と同じ構造。
@@ -743,7 +824,7 @@ pub fn matmul_f32_kernel() -> Vec<u32> {
 ///   ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
 /// - 範囲内の出力だけ `max(sum + bias[col], 0)` を書く（NaN は 0）。
 pub fn matmul_bias_relu_f32() -> Vec<u32> {
-    build_matmul32_impl(true, Target::Shader)
+    build_matmul32_impl(true, Target::Shader, MATMUL32_BK)
 }
 
 /// 行優先 f32 の行列積 `C[M,N] = A[M,K] * B[K,N]`（16x16 タイル・1 出力/スレッドの基準実装）。
@@ -766,6 +847,13 @@ pub fn matmul_f32() -> Vec<u32> {
 /// `out[i] = a[i] + b[i]`（binding 0/1/2、push constant `{ uint count; }`）。
 pub fn elementwise_add() -> Vec<u32> {
     build(Kind::Add, Target::Shader)
+}
+
+/// `out[i] = max(a[i] + b[i], 0)`（binding 0/1/2、push constant `{ uint count; }`）。
+///
+/// 残差 + 活性化を 1 カーネルに融合する。NaN は 0。
+pub fn elementwise_add_relu() -> Vec<u32> {
+    build(Kind::AddRelu, Target::Shader)
 }
 
 /// `out[i..i+4] += ...` を `vec4` 単位で行う要素加算。
@@ -992,6 +1080,7 @@ mod tests {
         };
         assert_eq!(bindings(&elementwise_add()), vec![0, 1, 2]);
         assert_eq!(bindings(&elementwise_mul()), vec![0, 1, 2]);
+        assert_eq!(bindings(&elementwise_add_relu()), vec![0, 1, 2]);
         assert_eq!(bindings(&relu()), vec![0, 2]);
         assert_eq!(bindings(&scale()), vec![0, 2]);
     }
@@ -1153,6 +1242,40 @@ mod tests {
     }
 
     #[test]
+    fn matmul32_bk_variants() {
+        let variants = [
+            ("bk8", matmul_f32_tile32_bk8()),
+            ("bk16", matmul_f32_tile32()),
+            ("bk32", matmul_f32_tile32_bk32()),
+        ];
+        for (name, w) in &variants {
+            assert_eq!(w[0], MAGIC, "{name}");
+            let insts = parse(w);
+            let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+            assert_eq!(modes.len(), 1, "{name}");
+            assert_eq!(
+                modes[0].1[1..],
+                [17, MATMUL32_LOCAL, MATMUL32_LOCAL, 1],
+                "{name}"
+            );
+            let mut binds = decorations(&insts, 33);
+            binds.sort_by_key(|&(_, n)| n);
+            assert_eq!(
+                binds.iter().map(|&(_, n)| n).collect::<Vec<_>>(),
+                vec![0, 1, 2],
+                "{name}"
+            );
+            assert_eq!(insts.iter().filter(|(op, _)| *op == 246).count(), 1);
+            assert_eq!(insts.iter().filter(|(op, _)| *op == 245).count(), 5);
+        }
+        assert_ne!(variants[0].1, variants[1].1);
+        assert_ne!(variants[1].1, variants[2].1);
+        assert_ne!(variants[0].1, variants[2].1);
+        assert_eq!(matmul_f32_tile32_bk8(), matmul_f32_tile32_bk8());
+        assert_eq!(matmul_f32_tile32_bk32(), matmul_f32_tile32_bk32());
+    }
+
+    #[test]
     fn matmul_bias_relu_structure() {
         let w = matmul_bias_relu_f32();
         assert_eq!(w[0], MAGIC);
@@ -1203,6 +1326,17 @@ mod tests {
         }
         assert_eq!(matmul_bias_relu_f32(), matmul_bias_relu_f32());
         assert_ne!(matmul_bias_relu_f32(), matmul_f32_tile32());
+    }
+
+    #[test]
+    fn add_relu_structure() {
+        let w = elementwise_add_relu();
+        assert_eq!(w[0], MAGIC);
+        let insts = parse(&w);
+        let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+        assert_eq!(modes[0].1[1..], [17, LOCAL_SIZE_X, 1, 1]);
+        assert_eq!(elementwise_add_relu(), elementwise_add_relu());
+        assert_ne!(elementwise_add_relu(), elementwise_add());
     }
 
     #[test]

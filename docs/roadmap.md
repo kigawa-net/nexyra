@@ -127,7 +127,8 @@
 - FP32 matmul カーネル（`VulkanBackend::matmul`、16×16 スレッドの 32×32 タイル、
   共有メモリ・Workgroup 同期）。端数形状を含む 16 形状で CPU と一致。
   Arc A750 で 256³ 約 90 GFLOP/s、512³ 約 240 GFLOP/s（16×16 タイル比 512³ で約 15% 向上）
-- 融合カーネル `relu(A@B + bias)`（`VulkanBackend::matmul_bias_relu`）
+- 融合カーネル `relu(A@B + bias)`（`VulkanBackend::matmul_bias_relu`）と
+  `relu(A + B)`（`elementwise_add_relu` / `VulkanBackend::add_relu`。残差 + 活性化を 1 回で）
 - `nexyra serve`: 保存済みモデルを OpenAI 互換 API（`/v1/completions`）として配信
 - batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）と
   Trainer のバッチ学習（損失は全トークン平均）
@@ -143,13 +144,15 @@
 - timestamp query（`VulkanBackend::last_kernel_ns`。`timestampPeriod` で ns に変換。
   Arc A750 の 1024³ でカーネル約 3 ms / 全体約 5 ms。固定オーバーヘッドを分離できる。
   `NEXYRA_VULKAN_TIMESTAMPS=0` で無効化）
+- `matmul` の BK 比較（`matmul_f32_tile32_bk8` / `_bk32`、`VulkanBackend::matmul_bk8` /
+  `matmul_bk32`、`matmul_bk_bench`）。Arc A750 ではカーネル時間はほぼ同等
+  （1024³ で 2.9〜3.1 ms）で、既定の BK=16 を維持
 - `vec4` 版 add（`elementwise_add_vec4` / `VulkanBackend::add_vec4`）を実装して評価。
   Arc A750 では 1024〜4M 要素で約 2〜8% 遅く、採用せず（`add_vec4_bench`）
 
 未着手:
 
-- matmul の BK 変更とダブルバッファ
-- Kernel Fusion の拡張（現状は matmul + bias + relu のみ）
+- ダブルバッファ（現状の `add_batch` は 1 submit + device-local staging で十分なため保留）
 
 検討済み（不採用）:
 
