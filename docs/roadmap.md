@@ -167,7 +167,8 @@
 - TCP トランスポート（`Connection::connect/send/recv`、タイムアウト、フレーム境界の復元）
 - ストリーム多重化（`MuxConnection`。1 接続で複数ストリーム、受信バッファ 16 MiB）
 - テンソルのチャンク転送（`TensorMeta` + `TensorChunk`、最終チャンクフラグ）
-- ACK 付きウィンドウ送信（`send_tensor_acked` / `recv_tensor_acked`）
+- ACK 付きウィンドウ送信（`send_tensor_acked` / `recv_tensor_acked`）と
+  タイムアウト再送（`send_tensor_acked_retry`。重複チャンクは ACK のみ返す）
 - Hello・ノード情報・ハートビートのペイロード符号化
 - ノード管理（参加・離脱・ハートビート・期限切れ・トポロジ。`nexyra-mesh`）
 - モジュール配置（メモリ容量・GPU アフィニティ・レプリカ、決定的な貪欲法。
@@ -190,7 +191,7 @@
 
 未着手:
 
-- 再送・輻輳制御、チャンクの暗号化
+- 輻輳制御、チャンクの暗号化
 - 公開鍵認証と暗号化
 - 分散テンソル（分割・再配置）と、集合通信の複数ランク・WAN 対応
 - 3 ノード以上の分散学習、非同期実行、障害復旧

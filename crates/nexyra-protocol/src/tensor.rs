@@ -3,6 +3,8 @@
 //! 1 つのストリーム上で、`TensorMeta` フレームの後に `TensorChunk` フレームを
 //! 並べる。最後のチャンクには `FLAG_FINAL_CHUNK` を立てる。フロー制御はまだ無い。
 
+use std::time::Duration;
+
 use nexyra_core::{Error, Result};
 
 use crate::mux::MuxConnection;
@@ -229,6 +231,74 @@ pub fn send_tensor_acked(
     data: &[u8],
     window: usize,
 ) -> Result<()> {
+    send_tensor_acked_inner(mux, stream, meta, data, window, None)
+}
+
+/// タイムアウト時に未 ACK のチャンクを再送する版。
+///
+/// `timeout` は ACK 待ちの読み取りタイムアウト。再送は `max_retries` 回まで。
+/// 終了時に読み取りタイムアウトを `None` に戻す。
+pub fn send_tensor_acked_retry(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+    window: usize,
+    timeout: Duration,
+    max_retries: u32,
+) -> Result<()> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_argument(
+            "tensor: timeout must be greater than 0",
+        ));
+    }
+    send_tensor_acked_inner(
+        mux,
+        stream,
+        meta,
+        data,
+        window,
+        Some((timeout, max_retries)),
+    )
+}
+
+fn send_chunk(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+    chunks: usize,
+    index: usize,
+) -> Result<()> {
+    let start = index * meta.chunk_size as usize;
+    let end = (start + meta.chunk_size as usize).min(data.len());
+    let chunk = if data.is_empty() {
+        &[][..]
+    } else {
+        &data[start..end]
+    };
+    let flags = if index + 1 == chunks {
+        FLAG_FINAL_CHUNK
+    } else {
+        0
+    };
+    mux.send_with_flags(
+        stream,
+        MessageType::TensorChunk,
+        flags,
+        chunk_payload(index as u32, chunk),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_tensor_acked_inner(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+    window: usize,
+    retry: Option<(Duration, u32)>,
+) -> Result<()> {
     if window == 0 {
         return Err(Error::invalid_argument(
             "tensor: window must be greater than 0",
@@ -248,50 +318,61 @@ pub fn send_tensor_acked(
     } else {
         data.len().div_ceil(meta.chunk_size as usize)
     };
-    let mut sent = 0usize;
-    let mut acked = 0usize;
-    while acked < chunks {
-        while sent < chunks && sent - acked < window {
-            let start = sent * meta.chunk_size as usize;
-            let end = (start + meta.chunk_size as usize).min(data.len());
-            let chunk = if data.is_empty() {
-                &[][..]
-            } else {
-                &data[start..end]
-            };
-            let flags = if sent + 1 == chunks {
-                FLAG_FINAL_CHUNK
-            } else {
-                0
-            };
-            mux.send_with_flags(
-                stream,
-                MessageType::TensorChunk,
-                flags,
-                chunk_payload(sent as u32, chunk),
-            )?;
-            sent += 1;
-        }
-        let frame = mux.recv(stream)?;
-        if frame.kind != MessageType::TensorAck {
-            return Err(Error::invalid_argument(format!(
-                "tensor: expected ack, got {:?}",
-                frame.kind
-            )));
-        }
-        let mut pos = 0;
-        let ack = get_u32(&frame.payload, &mut pos)? as usize;
-        if pos != frame.payload.len() {
-            return Err(Error::invalid_argument("tensor: trailing bytes in ack"));
-        }
-        if ack >= chunks || ack < acked {
-            return Err(Error::invalid_argument(format!(
-                "tensor: invalid ack {ack} (acked {acked})"
-            )));
-        }
-        acked = ack + 1;
+    if let Some((timeout, _)) = retry {
+        mux.set_read_timeout(Some(timeout))?;
     }
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut sent = 0usize;
+        let mut acked = 0usize;
+        let mut retries = 0u32;
+        while acked < chunks {
+            while sent < chunks && sent - acked < window {
+                send_chunk(mux, stream, meta, data, chunks, sent)?;
+                sent += 1;
+            }
+            let frame = match mux.recv(stream) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    if let Some((_, max)) = retry {
+                        if retries < max {
+                            retries += 1;
+                            for index in acked..sent {
+                                send_chunk(mux, stream, meta, data, chunks, index)?;
+                            }
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            if frame.kind != MessageType::TensorAck {
+                return Err(Error::invalid_argument(format!(
+                    "tensor: expected ack, got {:?}",
+                    frame.kind
+                )));
+            }
+            let mut pos = 0;
+            let ack = get_u32(&frame.payload, &mut pos)? as usize;
+            if pos != frame.payload.len() {
+                return Err(Error::invalid_argument("tensor: trailing bytes in ack"));
+            }
+            if ack >= chunks {
+                return Err(Error::invalid_argument(format!(
+                    "tensor: invalid ack {ack}"
+                )));
+            }
+            if ack < acked {
+                // 再送に対する古い ACK。無視する。
+                continue;
+            }
+            acked = ack + 1;
+        }
+        Ok(())
+    })();
+    if retry.is_some() {
+        let _ = mux.set_read_timeout(None);
+    }
+    result
 }
 
 /// `send_tensor_acked` の受信側。各チャンクを受けたら `TensorAck` を返す。
@@ -317,6 +398,13 @@ pub fn recv_tensor_acked(mux: &mut MuxConnection, stream: u32) -> Result<(Tensor
         }
         let mut pos = 0;
         let index = get_u32(&frame.payload, &mut pos)?;
+        if index < expected {
+            // 再送された重複チャンク。データは捨て、ACK だけ返す。
+            let mut ack = Vec::new();
+            put_u32(&mut ack, index);
+            mux.send(stream, MessageType::TensorAck, ack)?;
+            continue;
+        }
         if index != expected {
             return Err(Error::invalid_argument(format!(
                 "tensor: expected chunk {expected}, got {index}"
@@ -468,5 +556,41 @@ mod tests {
         let (mut a, _b) = pair();
         let m = meta(1, 1);
         assert!(send_tensor_acked(&mut a, 1, &m, &[1], 0).is_err());
+    }
+
+    #[test]
+    fn acked_receiver_ignores_duplicate_chunks() {
+        let (mut a, mut b) = pair();
+        let m = meta(4, 2);
+        a.send(1, MessageType::TensorMeta, m.encode().unwrap())
+            .unwrap();
+        a.send_with_flags(1, MessageType::TensorChunk, 0, chunk_payload(0, b"ab"))
+            .unwrap();
+        // 再送された重複。
+        a.send_with_flags(1, MessageType::TensorChunk, 0, chunk_payload(0, b"ab"))
+            .unwrap();
+        a.send_with_flags(
+            1,
+            MessageType::TensorChunk,
+            FLAG_FINAL_CHUNK,
+            chunk_payload(1, b"cd"),
+        )
+        .unwrap();
+        let (_, got) = recv_tensor_acked(&mut b, 1).unwrap();
+        assert_eq!(got, b"abcd");
+    }
+
+    #[test]
+    fn retry_gives_up_when_peer_never_acks() {
+        let (mut a, mut b) = pair();
+        let data: Vec<u8> = (0..1000).map(|i| i as u8).collect();
+        let m = meta(data.len() as u64, 100);
+        let peer = thread::spawn(move || {
+            // ACK を返さない受信側。
+            let _ = recv_tensor(&mut b, 1);
+        });
+        let result = send_tensor_acked_retry(&mut a, 1, &m, &data, 2, Duration::from_millis(20), 1);
+        assert!(result.is_err());
+        peer.join().unwrap();
     }
 }

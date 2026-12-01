@@ -5,6 +5,7 @@
 //! フロー制御（ウィンドウ）はまだ無く、バッファ上限を超えたらエラーにする。
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use nexyra_core::{Error, Result};
 
@@ -104,6 +105,16 @@ impl MuxConnection {
     /// 元の接続を取り出す。バッファ済みフレームは失われる。
     pub fn into_inner(self) -> Connection {
         self.conn
+    }
+
+    /// 読み取りタイムアウトを設定する。`None` で無期限。
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.conn.set_read_timeout(timeout)
+    }
+
+    /// 書き込みタイムアウトを設定する。`None` で無期限。
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.conn.set_write_timeout(timeout)
     }
 
     fn pop_queued(&mut self, stream: u32) -> Option<Frame> {
