@@ -385,6 +385,51 @@ impl DepthPolicy {
         }
         Ok(steps)
     }
+
+    /// 難易度と予算から決めた回数だけ `step` を繰り返す。
+    ///
+    /// 戻り値は（実行したステップ数, 各ステップの結果）。`step` には 0 始まりの
+    /// ステップ番号を渡す。難易度・予算の検証は [`Self::choose_depth`] と同じ。
+    pub fn run_with_depth<T>(
+        &self,
+        difficulty: f32,
+        budget: f32,
+        mut step: impl FnMut(u32) -> Result<T>,
+    ) -> Result<(u32, Vec<T>)> {
+        let steps = self.choose_depth(difficulty, budget)?;
+        let mut results = Vec::with_capacity(steps as usize);
+        for i in 0..steps {
+            results.push(step(i)?);
+        }
+        Ok((steps, results))
+    }
+}
+
+/// 2 つの潜在表現の平均二乗誤差。
+///
+/// モジュール単位の学習で、同じ入力を別モジュールに通した表現が
+/// 離れすぎないようにするための正則化項。形状は一致していること。
+pub fn latent_consistency_loss(
+    graph: &mut Graph,
+    be: &impl Backend,
+    a: NodeId,
+    b: NodeId,
+) -> Result<NodeId> {
+    let da = graph.value(a)?.shape().dims().to_vec();
+    let db = graph.value(b)?.shape().dims().to_vec();
+    if da != db {
+        return Err(Error::shape(format!(
+            "latent: shapes differ {da:?} vs {db:?}"
+        )));
+    }
+    let count: usize = da.iter().product();
+    if count == 0 {
+        return Err(Error::invalid_argument("latent: tensors must not be empty"));
+    }
+    let diff = graph.sub(be, a, b)?;
+    let squared = graph.mul(be, diff, diff)?;
+    let sum = graph.sum_all(be, squared)?;
+    graph.scale(be, sum, 1.0 / count as f32)
 }
 
 #[cfg(test)]
@@ -585,5 +630,78 @@ mod tests {
 
         // 形状が routing と合わない logits は拒否。
         assert!(router.aux_loss(&mut graph, &be, x, &routing).is_err());
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use nexyra_backend_cpu::CpuBackend;
+    use nexyra_tensor::{Shape, Tensor};
+
+    fn tensor(dims: &[usize], data: Vec<f32>) -> Tensor {
+        Tensor::from_vec(Shape::new(dims.to_vec()).unwrap(), data).unwrap()
+    }
+
+    #[test]
+    fn run_with_depth_repeats_chosen_steps() {
+        let policy = DepthPolicy::new(1, 5, 2, 2.0, 1.0).unwrap();
+        let (steps, out) = policy.run_with_depth(0.5, 100.0, Ok).unwrap();
+        assert_eq!(steps, 3);
+        assert_eq!(out, vec![0, 1, 2]);
+
+        // 予算 1.5 では 1 ステップまで。
+        let (steps, out) = policy.run_with_depth(0.5, 1.5, Ok).unwrap();
+        assert_eq!(steps, 1);
+        assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn run_with_depth_propagates_errors() {
+        let policy = DepthPolicy::new(1, 5, 3, 0.0, 1.0).unwrap();
+        let result: Result<(u32, Vec<u32>)> = policy.run_with_depth(0.0, 100.0, |i| {
+            if i == 1 {
+                Err(Error::invalid_argument("boom"))
+            } else {
+                Ok(i)
+            }
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn latent_loss_is_zero_for_identical() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let a = graph.leaf(tensor(&[2, 3], vec![1.0, -2.0, 0.5, 0.0, 3.0, -1.0]), false);
+        let b = graph.leaf(tensor(&[2, 3], vec![1.0, -2.0, 0.5, 0.0, 3.0, -1.0]), false);
+        let loss = latent_consistency_loss(&mut graph, &be, a, b).unwrap();
+        assert_eq!(graph.value(loss).unwrap().to_vec(), vec![0.0]);
+    }
+
+    #[test]
+    fn latent_loss_value_and_gradients() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let a = graph.leaf(tensor(&[2], vec![1.0, 2.0]), true);
+        let b = graph.leaf(tensor(&[2], vec![0.0, 0.0]), true);
+        let loss = latent_consistency_loss(&mut graph, &be, a, b).unwrap();
+        assert!((graph.value(loss).unwrap().to_vec()[0] - 2.5).abs() < 1e-6);
+        graph.backward(&be, loss).unwrap();
+        let ga = graph.grad(a).unwrap().to_vec();
+        let gb = graph.grad(b).unwrap().to_vec();
+        assert!(ga.iter().all(|v| v.is_finite()));
+        for (x, y) in ga.iter().zip(gb.iter()) {
+            assert!((x + y).abs() < 1e-6, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn latent_loss_rejects_mismatched_shapes() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let a = graph.leaf(tensor(&[2], vec![0.0; 2]), false);
+        let b = graph.leaf(tensor(&[3], vec![0.0; 3]), false);
+        assert!(latent_consistency_loss(&mut graph, &be, a, b).is_err());
     }
 }

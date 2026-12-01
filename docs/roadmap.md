@@ -224,18 +224,18 @@
 - 学習済みゲート付き Router（`Router::init/logits/routing`。`neural::Linear` の
   `[tokens, hidden] → [tokens, experts]` を top-k に変換）
 - ゲート学習用の微分可能な負荷分散補助損失（`Router::aux_loss`）
-- 動的計算深度（`DepthPolicy::choose_depth`。難易度と計算予算からステップ数を決定）
+- 動的計算深度（`DepthPolicy::choose_depth`。難易度と計算予算からステップ数を決定。
+  `run_with_depth` で決めた回数だけ任意のステップを繰り返す）
 - Expert 混合層（`Moe`。ゲート top-k の重み付きで全 Expert を同一デバイスで計算。
   出力からゲートへの勾配は流れないため、ゲートは `aux_loss` で学習する）
 - dispatch/combine（`Moe::forward_dispatched`。`gather_rows` で Expert ごとにトークンを集め、
   `scatter_add_rows` で戻す。`scatter_add_rows` は autograd の演算として追加）
+- 潜在表現の整合性損失（`latent_consistency_loss`。2 つの潜在表現の MSE、両方へ勾配が流れる）
 
 未着手:
 
-- 学習済みゲート（Linear）との接続
-- 動的計算深度（入力難易度・計算予算に応じた反復）
-- ランク間の Expert 配置とトークン転送、モジュール単位の学習
-- モジュール単位の学習と潜在表現の整合性チェック
+- ランク間の Expert 配置とトークン転送
+- モジュール単位の学習ループへの統合（整合性損失は実装済み）
 
 **成果物**
 
