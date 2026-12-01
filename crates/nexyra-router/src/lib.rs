@@ -175,6 +175,96 @@ pub fn route(logits: &[f32], tokens: usize, config: &RouterConfig) -> Result<Rou
     })
 }
 
+/// 動的計算深度のポリシー。
+///
+/// 難易度に応じて基本ステップ数を増やし、計算予算（`steps * step_cost`）を超えない
+/// 範囲に収める。`min_steps` は予算を超えても必ず実行する下限。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepthPolicy {
+    /// 最小ステップ数（1 以上）。
+    pub min_steps: u32,
+    /// 最大ステップ数。
+    pub max_steps: u32,
+    /// 難易度 0 のときのステップ数。
+    pub base_steps: u32,
+    /// 難易度 1 あたりに増やすステップ数。
+    pub difficulty_scale: f32,
+    /// 1 ステップあたりの計算コスト。
+    pub step_cost: f32,
+}
+
+impl DepthPolicy {
+    /// 設定を作り、検証する。
+    pub fn new(
+        min_steps: u32,
+        max_steps: u32,
+        base_steps: u32,
+        difficulty_scale: f32,
+        step_cost: f32,
+    ) -> Result<Self> {
+        let policy = Self {
+            min_steps,
+            max_steps,
+            base_steps,
+            difficulty_scale,
+            step_cost,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// `min_steps > 0`、`min <= base <= max`、有限で非負の `difficulty_scale`、
+    /// 有限で正の `step_cost` を要求する。
+    pub fn validate(&self) -> Result<()> {
+        if self.min_steps == 0 {
+            return Err(Error::invalid_argument(
+                "router: min_steps must be greater than 0",
+            ));
+        }
+        if self.min_steps > self.base_steps || self.base_steps > self.max_steps {
+            return Err(Error::invalid_argument(
+                "router: require min_steps <= base_steps <= max_steps",
+            ));
+        }
+        if !self.difficulty_scale.is_finite() || self.difficulty_scale < 0.0 {
+            return Err(Error::invalid_argument(
+                "router: difficulty_scale must be finite and >= 0",
+            ));
+        }
+        if !self.step_cost.is_finite() || self.step_cost <= 0.0 {
+            return Err(Error::invalid_argument(
+                "router: step_cost must be finite and > 0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 難易度と計算予算からステップ数を決める。
+    ///
+    /// `base_steps + round(difficulty_scale * difficulty)` を `[min, max]` に収め、
+    /// `steps * step_cost <= budget` になるまで減らす（`min_steps` 未満にはしない）。
+    /// 難易度・予算は有限で 0 以上であること。
+    pub fn choose_depth(&self, difficulty: f32, budget: f32) -> Result<u32> {
+        self.validate()?;
+        if !difficulty.is_finite() || difficulty < 0.0 {
+            return Err(Error::invalid_argument(
+                "router: difficulty must be finite and >= 0",
+            ));
+        }
+        if !budget.is_finite() || budget < 0.0 {
+            return Err(Error::invalid_argument(
+                "router: budget must be finite and >= 0",
+            ));
+        }
+        let raw = self.base_steps as f32 + (self.difficulty_scale * difficulty).round();
+        let mut steps = raw.clamp(self.min_steps as f32, self.max_steps as f32) as u32;
+        while steps > self.min_steps && steps as f32 * self.step_cost > budget {
+            steps -= 1;
+        }
+        Ok(steps)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +331,49 @@ mod tests {
         assert!(route(&[0.0; 8], 0, &config).is_err());
         assert!(route(&[f32::NAN; 8], 2, &config).is_err());
         assert!(route(&[f32::NEG_INFINITY; 8], 2, &config).is_err());
+    }
+
+    #[test]
+    fn depth_policy_validation() {
+        assert!(DepthPolicy::new(1, 12, 3, 6.0, 1.0).is_ok());
+        assert!(DepthPolicy::new(0, 12, 3, 6.0, 1.0).is_err());
+        assert!(DepthPolicy::new(4, 12, 3, 6.0, 1.0).is_err());
+        assert!(DepthPolicy::new(1, 12, 13, 6.0, 1.0).is_err());
+        assert!(DepthPolicy::new(1, 12, 3, -1.0, 1.0).is_err());
+        assert!(DepthPolicy::new(1, 12, 3, 6.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn depth_scales_with_difficulty_and_budget() {
+        let policy = DepthPolicy::new(2, 12, 3, 6.0, 1.0).unwrap();
+        assert_eq!(policy.choose_depth(0.0, 100.0).unwrap(), 3);
+        assert_eq!(policy.choose_depth(1.0, 100.0).unwrap(), 9);
+        assert_eq!(policy.choose_depth(10.0, 100.0).unwrap(), 12);
+
+        // 予算 5 なら 5 ステップまで（下限 2 は守る）。
+        assert_eq!(policy.choose_depth(1.0, 5.0).unwrap(), 5);
+        assert_eq!(policy.choose_depth(1.0, 0.0).unwrap(), 2);
+        // 下限を下回らない。
+        assert_eq!(policy.choose_depth(1.0, 1.0).unwrap(), 2);
+    }
+
+    #[test]
+    fn depth_is_monotonic_in_difficulty() {
+        let policy = DepthPolicy::new(2, 12, 3, 4.0, 1.0).unwrap();
+        let mut previous = 0;
+        for i in 0..=10 {
+            let steps = policy.choose_depth(i as f32 / 10.0, 100.0).unwrap();
+            assert!(steps >= previous);
+            previous = steps;
+        }
+    }
+
+    #[test]
+    fn depth_rejects_bad_inputs() {
+        let policy = DepthPolicy::new(2, 12, 3, 6.0, 1.0).unwrap();
+        assert!(policy.choose_depth(-1.0, 10.0).is_err());
+        assert!(policy.choose_depth(f32::NAN, 10.0).is_err());
+        assert!(policy.choose_depth(0.5, -1.0).is_err());
+        assert!(policy.choose_depth(0.5, f32::INFINITY).is_err());
     }
 }
