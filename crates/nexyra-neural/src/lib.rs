@@ -182,6 +182,11 @@ impl RmsNorm {
         vec![self.weight]
     }
 
+    /// 重みノード `[hidden]`。
+    pub fn weight(&self) -> NodeId {
+        self.weight
+    }
+
     /// `x[seq, hidden]` → 同形状。
     pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
         graph.rms_norm(be, x, self.weight, self.eps)
@@ -211,6 +216,11 @@ impl Embedding {
     /// 学習対象のパラメータノード。
     pub fn params(&self) -> Vec<NodeId> {
         vec![self.table]
+    }
+
+    /// 埋め込み表ノード `[vocab, hidden]`。
+    pub fn table(&self) -> NodeId {
+        self.table
     }
 
     /// トークン ID 列 → `[ids.len(), hidden]`。範囲外は `Error::IndexOutOfBounds`。
@@ -245,6 +255,16 @@ impl FeedForward {
         p
     }
 
+    /// 中間へ広げる射影。
+    pub fn up(&self) -> &Linear {
+        &self.up
+    }
+
+    /// 隠れ次元へ戻す射影。
+    pub fn down(&self) -> &Linear {
+        &self.down
+    }
+
     /// `x[seq, hidden]` → 同形状。
     pub fn forward(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
         let h = self.up.forward(graph, be, x)?;
@@ -255,11 +275,33 @@ impl FeedForward {
 
 /// 1 ヘッド分の射影。
 #[derive(Debug, Clone)]
-struct Head {
+pub struct Head {
     wq: Linear,
     wk: Linear,
     wv: Linear,
     wo: Linear,
+}
+
+impl Head {
+    /// クエリ射影。
+    pub fn q(&self) -> &Linear {
+        &self.wq
+    }
+
+    /// キー射影。
+    pub fn k(&self) -> &Linear {
+        &self.wk
+    }
+
+    /// バリュー射影。
+    pub fn v(&self) -> &Linear {
+        &self.wv
+    }
+
+    /// 出力射影。
+    pub fn o(&self) -> &Linear {
+        &self.wo
+    }
 }
 
 /// 1 ヘッド分の KV cache。`k`/`v` は行優先の `[len, head_dim]`（f32 のまま保持）。
@@ -338,6 +380,21 @@ impl Attention {
     /// 1 ヘッドの次元。
     pub fn head_dim(&self) -> usize {
         self.head_dim
+    }
+
+    /// ヘッド一覧。
+    pub fn heads(&self) -> &[Head] {
+        &self.heads
+    }
+
+    /// 出力バイアスノード `[hidden]`。
+    pub fn out_bias(&self) -> NodeId {
+        self.out_bias
+    }
+
+    /// 因果マスクを使うか。
+    pub fn causal(&self) -> bool {
+        self.causal
     }
 
     /// 学習対象のパラメータノード。
@@ -584,6 +641,26 @@ impl TransformerBlock {
         p.extend(self.norm2.params());
         p.extend(self.ff.params());
         p
+    }
+
+    /// 前段の RMSNorm。
+    pub fn norm1(&self) -> &RmsNorm {
+        &self.norm1
+    }
+
+    /// 自己注意。
+    pub fn attn(&self) -> &Attention {
+        &self.attn
+    }
+
+    /// 後段の RMSNorm。
+    pub fn norm2(&self) -> &RmsNorm {
+        &self.norm2
+    }
+
+    /// FFN。
+    pub fn ff(&self) -> &FeedForward {
+        &self.ff
     }
 
     /// `x[seq, hidden]` → 同形状。

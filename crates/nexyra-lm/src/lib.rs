@@ -12,8 +12,12 @@
 use nexyra_autograd::{Graph, NodeId};
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
+
+pub mod quant;
+
 use nexyra_neural::{Embedding, LayerCache, Lcg, Linear, TransformerBlock};
 use nexyra_tensor::{Shape, Tensor};
+pub use quant::QuantizedTransformerLm;
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-lm";

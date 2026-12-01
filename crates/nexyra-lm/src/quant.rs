@@ -1,0 +1,333 @@
+//! 量子化した TransformerLm の推論。
+//!
+//! 学習済みの [`TransformerLm`] から重みを取り出し、射影を
+//! [`nexyra_neural::QuantizedLinear`]（INT8）に置き換えた推論専用のモデル。
+//! RMSNorm・softmax・残差は `f32` のまま計算する。勾配は扱わない。
+
+use nexyra_autograd::Graph;
+use nexyra_core::{Error, Result};
+use nexyra_neural::{Attention, Linear, QuantizedLinear, RmsNorm};
+
+use crate::{LmConfig, TransformerLm};
+
+/// 重みを INT8 に量子化した Transformer 言語モデル。
+#[derive(Debug, Clone)]
+pub struct QuantizedTransformerLm {
+    config: LmConfig,
+    embedding: Vec<f32>,
+    blocks: Vec<QuantizedBlock>,
+    final_norm: Vec<f32>,
+    head: Option<QuantizedLinear>,
+}
+
+#[derive(Debug, Clone)]
+struct QuantizedBlock {
+    norm1: Vec<f32>,
+    attn: QuantizedAttention,
+    norm2: Vec<f32>,
+    ff: QuantizedFeedForward,
+}
+
+#[derive(Debug, Clone)]
+struct QuantizedAttention {
+    heads: Vec<QuantizedHead>,
+    out_bias: Vec<f32>,
+    head_dim: usize,
+    causal: bool,
+}
+
+#[derive(Debug, Clone)]
+struct QuantizedHead {
+    q: QuantizedLinear,
+    k: QuantizedLinear,
+    v: QuantizedLinear,
+    o: QuantizedLinear,
+}
+
+#[derive(Debug, Clone)]
+struct QuantizedFeedForward {
+    up: QuantizedLinear,
+    down: QuantizedLinear,
+}
+
+impl TransformerLm {
+    /// 重みを `graph` から読み、INT8 の推論モデルを作る。
+    pub fn quantize(&self, graph: &Graph) -> Result<QuantizedTransformerLm> {
+        let embedding = graph.value(self.embedding.table())?.to_vec();
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            blocks.push(QuantizedBlock {
+                norm1: norm_weight(graph, block.norm1())?,
+                attn: quantize_attention(graph, block.attn())?,
+                norm2: norm_weight(graph, block.norm2())?,
+                ff: QuantizedFeedForward {
+                    up: quantize_linear(graph, block.ff().up())?,
+                    down: quantize_linear(graph, block.ff().down())?,
+                },
+            });
+        }
+        let final_norm = graph.value(self.final_norm)?.to_vec();
+        let head = match &self.head {
+            Some(l) => Some(quantize_linear(graph, l)?),
+            None => None,
+        };
+        Ok(QuantizedTransformerLm {
+            config: self.config.clone(),
+            embedding,
+            blocks,
+            final_norm,
+            head,
+        })
+    }
+}
+
+fn norm_weight(graph: &Graph, norm: &RmsNorm) -> Result<Vec<f32>> {
+    Ok(graph.value(norm.weight())?.to_vec())
+}
+
+fn quantize_linear(graph: &Graph, linear: &Linear) -> Result<QuantizedLinear> {
+    let weight = graph.value(linear.weight())?.to_vec();
+    let bias = match linear.bias() {
+        Some(node) => Some(graph.value(node)?.to_vec()),
+        None => None,
+    };
+    QuantizedLinear::from_slice(
+        &weight,
+        linear.in_features(),
+        linear.out_features(),
+        bias.as_deref(),
+    )
+}
+
+fn quantize_attention(graph: &Graph, attn: &Attention) -> Result<QuantizedAttention> {
+    let mut heads = Vec::with_capacity(attn.heads().len());
+    for head in attn.heads() {
+        heads.push(QuantizedHead {
+            q: quantize_linear(graph, head.q())?,
+            k: quantize_linear(graph, head.k())?,
+            v: quantize_linear(graph, head.v())?,
+            o: quantize_linear(graph, head.o())?,
+        });
+    }
+    Ok(QuantizedAttention {
+        heads,
+        out_bias: graph.value(attn.out_bias())?.to_vec(),
+        head_dim: attn.head_dim(),
+        causal: attn.causal(),
+    })
+}
+
+impl QuantizedTransformerLm {
+    /// 設定。
+    pub fn config(&self) -> &LmConfig {
+        &self.config
+    }
+
+    /// `tokens` → logits `[tokens.len(), vocab_size]`。推論のみ。
+    pub fn forward(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() || tokens.len() > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "QuantizedTransformerLm: sequence length {} must be in 1..={}",
+                tokens.len(),
+                self.config.max_seq_len
+            )));
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+        let seq = tokens.len();
+        let hidden = self.config.hidden_size;
+        let eps = self.config.rms_eps;
+        let mut x = Vec::with_capacity(seq * hidden);
+        for &t in tokens {
+            let start = t as usize * hidden;
+            x.extend_from_slice(&self.embedding[start..start + hidden]);
+        }
+        for block in &self.blocks {
+            let n1 = rms_norm(&x, &block.norm1, seq, hidden, eps);
+            let a = attention_forward(&block.attn, &n1, seq, hidden)?;
+            for (v, a) in x.iter_mut().zip(a.iter()) {
+                *v += a;
+            }
+            let n2 = rms_norm(&x, &block.norm2, seq, hidden, eps);
+            let f = ff_forward(&block.ff, &n2, seq)?;
+            for (v, f) in x.iter_mut().zip(f.iter()) {
+                *v += f;
+            }
+        }
+        let x = rms_norm(&x, &self.final_norm, seq, hidden, eps);
+        match &self.head {
+            Some(head) => head.forward(&x, seq),
+            None => matmul_bt(&x, &self.embedding, seq, hidden, self.config.vocab_size),
+        }
+    }
+}
+
+fn rms_norm(x: &[f32], weight: &[f32], rows: usize, cols: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0; x.len()];
+    for r in 0..rows {
+        let row = &x[r * cols..(r + 1) * cols];
+        let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+        let inv = 1.0 / (mean_sq + eps).sqrt();
+        for c in 0..cols {
+            out[r * cols + c] = row[c] * inv * weight[c];
+        }
+    }
+    out
+}
+
+fn attention_forward(
+    attn: &QuantizedAttention,
+    x: &[f32],
+    seq: usize,
+    hidden: usize,
+) -> Result<Vec<f32>> {
+    let hd = attn.head_dim;
+    let inv_sqrt = 1.0 / (hd as f32).sqrt();
+    let mut out = vec![0.0; seq * hidden];
+    for head in &attn.heads {
+        let q = head.q.forward(x, seq)?;
+        let k = head.k.forward(x, seq)?;
+        let v = head.v.forward(x, seq)?;
+        let mut scores = vec![0.0f32; seq * seq];
+        for i in 0..seq {
+            for j in 0..seq {
+                if attn.causal && j > i {
+                    scores[i * seq + j] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let mut acc = 0.0f32;
+                for d in 0..hd {
+                    acc += q[i * hd + d] * k[j * hd + d];
+                }
+                scores[i * seq + j] = acc * inv_sqrt;
+            }
+        }
+        softmax_rows(&mut scores, seq);
+        let mut ctx = vec![0.0f32; seq * hd];
+        for i in 0..seq {
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for j in 0..seq {
+                    acc += scores[i * seq + j] * v[j * hd + d];
+                }
+                ctx[i * hd + d] = acc;
+            }
+        }
+        let o = head.o.forward(&ctx, seq)?;
+        for (dst, src) in out.iter_mut().zip(o.iter()) {
+            *dst += src;
+        }
+    }
+    for (i, v) in out.iter_mut().enumerate() {
+        *v += attn.out_bias[i % hidden];
+    }
+    Ok(out)
+}
+
+fn softmax_rows(scores: &mut [f32], rows: usize) {
+    for row in scores.chunks_mut(rows) {
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for v in row.iter_mut() {
+            *v = (*v - max).exp();
+            sum += *v;
+        }
+        if sum > 0.0 {
+            for v in row.iter_mut() {
+                *v /= sum;
+            }
+        }
+    }
+}
+
+fn ff_forward(ff: &QuantizedFeedForward, x: &[f32], seq: usize) -> Result<Vec<f32>> {
+    let mut h = ff.up.forward(x, seq)?;
+    for v in h.iter_mut() {
+        *v = *v / (1.0 + (-*v).exp());
+    }
+    ff.down.forward(&h, seq)
+}
+
+/// `a[m, k]` と `b[n, k]` の転置積 `[m, n]`。
+fn matmul_bt(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for c in 0..k {
+                acc += a[i * k + c] * b[j * k + c];
+            }
+            out[i * n + j] = acc;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexyra_backend_cpu::CpuBackend;
+
+    fn build(tie: bool) -> (Graph, TransformerLm, LmConfig) {
+        let mut graph = Graph::new();
+        let mut config = LmConfig::tiny(8);
+        config.tie_embeddings = tie;
+        let model = TransformerLm::init(&mut graph, config.clone(), 42).unwrap();
+        (graph, model, config)
+    }
+
+    fn logits(model: &TransformerLm, graph: &mut Graph, tokens: &[u32]) -> Vec<f32> {
+        let be = CpuBackend::new();
+        let node = model.forward(graph, &be, tokens).unwrap();
+        graph.value(node).unwrap().to_vec()
+    }
+
+    #[test]
+    fn quantized_logits_are_close_to_f32() {
+        let (mut graph, model, config) = build(false);
+        let tokens = [1u32, 3, 2, 5];
+        let want = logits(&model, &mut graph, &tokens);
+        let q = model.quantize(&graph).unwrap();
+        let got = q.forward(&tokens).unwrap();
+        assert_eq!(got.len(), tokens.len() * config.vocab_size);
+        let max_diff = got
+            .iter()
+            .zip(want.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.3, "max diff {max_diff}");
+        assert_eq!(q.config().vocab_size, config.vocab_size);
+    }
+
+    #[test]
+    fn quantized_tied_embeddings_work() {
+        let (mut graph, model, config) = build(true);
+        let tokens = [0u32, 7];
+        let want = logits(&model, &mut graph, &tokens);
+        let q = model.quantize(&graph).unwrap();
+        let got = q.forward(&tokens).unwrap();
+        assert_eq!(got.len(), tokens.len() * config.vocab_size);
+        let max_diff = got
+            .iter()
+            .zip(want.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.3, "max diff {max_diff}");
+    }
+
+    #[test]
+    fn rejects_bad_tokens() {
+        let (graph, model, config) = build(false);
+        let q = model.quantize(&graph).unwrap();
+        assert!(q.forward(&[]).is_err());
+        assert!(q.forward(&vec![1; config.max_seq_len + 1]).is_err());
+        assert!(q.forward(&[config.vocab_size as u32]).is_err());
+    }
+}

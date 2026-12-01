@@ -96,6 +96,7 @@
 - `nexyra train` の `--schedule`（constant/cosine）・`--warmup`・`--min-lr`・
   `--max-grad-norm`・`--resume`
 - 推論用の量子化線形層（`QuantizedLinear`。INT8 / INT4 重み × 行ごとの INT8 活性）
+- 量子化 Transformer 推論（`TransformerLm::quantize` → `QuantizedTransformerLm::forward`。射影のみ INT8）
 - 検証損失とベストチェックポイント（`--val-corpus`・`--val-every`・`--save-best`）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
