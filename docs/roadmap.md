@@ -267,11 +267,12 @@
 - Expert の重み転送（`Moe::export_params` / `import_params` と `send_tensors` / `recv_tensors`）
 - 潜在表現の整合性損失（`latent_consistency_loss`。2 つの潜在表現の MSE、両方へ勾配が流れる）
 - Expert 混合層の補助損失（`Moe::aux_loss`。`load_balance_loss` を共通化し、ゲートへ勾配）
+- モジュール単位の学習ループ（`forward_dispatched` + MSE + `aux_loss` を SGD で 80 ステップ回し、
+  損失が 40% 以上下がることをテストで検証）
 
 未着手:
 
 - ランク間の Expert 配置とトークン転送
-- モジュール単位の学習ループへの統合（整合性損失は実装済み）
 
 **成果物**
 

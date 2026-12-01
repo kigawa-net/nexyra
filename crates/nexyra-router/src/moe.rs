@@ -276,6 +276,7 @@ fn push_linear(
 mod tests {
     use super::*;
     use nexyra_backend_cpu::CpuBackend;
+    use nexyra_optimizer::{Optimizer, Sgd};
 
     fn tensor(dims: &[usize], data: Vec<f32>) -> Tensor {
         Tensor::from_vec(Shape::new(dims.to_vec()).unwrap(), data).unwrap()
@@ -449,5 +450,47 @@ mod tests {
         assert!(moe.forward(&mut graph, &be, wrong).is_err());
         let rank1 = graph.leaf(tensor(&[4], vec![0.0; 4]), false);
         assert!(moe.forward(&mut graph, &be, rank1).is_err());
+    }
+
+    #[test]
+    fn module_training_reduces_loss() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(4, 2).unwrap();
+        let moe = Moe::init(&mut graph, 8, config, 7).unwrap();
+        let params = moe.params();
+
+        // 入力を線形変換した目標。Expert + gate を数ステップ学習して損失が下がることを見る。
+        let input: Vec<f32> = (0..16 * 8)
+            .map(|i| ((i * 37 % 17) as f32) * 0.1 - 0.8)
+            .collect();
+        let target: Vec<f32> = input.iter().map(|v| v * 0.5 + 0.1).collect();
+        let x = graph.leaf(tensor(&[16, 8], input), false);
+        let y = graph.leaf(tensor(&[16, 8], target), false);
+        let mut opt = Sgd::with_momentum(0.05, 0.9).unwrap();
+
+        let mut first = 0.0f32;
+        let mut last = 0.0f32;
+        for step in 0..80 {
+            let (out, routing, logits) = moe.forward_dispatched(&mut graph, &be, x).unwrap();
+            let mse = graph.mse_loss(&be, out, y).unwrap();
+            let aux = moe.aux_loss(&mut graph, &be, logits, &routing).unwrap();
+            let aux = graph.scale(&be, aux, 0.01).unwrap();
+            let loss = graph.add(&be, mse, aux).unwrap();
+            let value = graph.value(loss).unwrap().to_vec()[0];
+            assert!(value.is_finite(), "step {step}: loss {value}");
+            if step == 0 {
+                first = value;
+            }
+            last = value;
+
+            graph.zero_grad();
+            graph.backward(&be, loss).unwrap();
+            opt.step(&mut graph, &params).unwrap();
+        }
+        assert!(
+            last < first * 0.6,
+            "loss did not decrease enough: {first} -> {last}"
+        );
     }
 }

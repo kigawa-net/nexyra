@@ -20,3 +20,4 @@ nexyra-tensor.workspace = true
 
 [dev-dependencies]
 nexyra-backend-cpu.workspace = true
+nexyra-optimizer.workspace = true
