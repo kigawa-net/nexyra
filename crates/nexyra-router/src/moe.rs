@@ -125,6 +125,20 @@ impl Moe {
         Ok((out, routing, logits))
     }
 
+    /// ゲート学習用の負荷分散補助損失。
+    ///
+    /// `logits` は [`Self::logits`] か [`Self::forward`] の戻り値。タスク損失に
+    /// 重みを掛けて足すと、Expert の偏りを抑えながらゲートを学習できる。
+    pub fn aux_loss(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        logits: NodeId,
+        routing: &Routing,
+    ) -> Result<NodeId> {
+        crate::load_balance_loss(graph, be, logits, routing)
+    }
+
     /// `x[tokens, hidden]` → `[tokens, hidden]`。
     ///
     /// 戻り値は（出力, ルーティング, logits）。logits は補助損失に使う。
@@ -287,6 +301,29 @@ mod tests {
                 assert!(g.to_vec().iter().all(|v| v.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn aux_loss_trains_gate() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let moe = Moe::init(&mut graph, 8, RouterConfig::new(3, 2).unwrap(), 4).unwrap();
+        let x = graph.leaf(
+            tensor(&[3, 8], (0..24).map(|i| (i as f32) * 0.1 - 0.9).collect()),
+            false,
+        );
+        let (_, routing, logits) = moe.forward(&mut graph, &be, x).unwrap();
+        let aux = moe.aux_loss(&mut graph, &be, logits, &routing).unwrap();
+        let v = graph.value(aux).unwrap().to_vec()[0];
+        assert!(v.is_finite() && v > 0.0, "{v}");
+        graph.backward(&be, aux).unwrap();
+        // ゲートの重みは params の最後。
+        let gate = *moe.params().last().unwrap();
+        let grad = graph.grad(gate).expect("gate grad");
+        assert!(grad.to_vec().iter().all(|g| g.is_finite()));
+
+        // routing と合わない logits は拒否。
+        assert!(moe.aux_loss(&mut graph, &be, x, &routing).is_err());
     }
 
     #[test]

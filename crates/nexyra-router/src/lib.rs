@@ -140,35 +140,48 @@ impl Router {
         logits: NodeId,
         routing: &Routing,
     ) -> Result<NodeId> {
-        let value = graph.value(logits)?;
-        let dims = value.shape().dims();
-        if dims.len() != 2 || dims[0] != routing.tokens || dims[1] != routing.experts {
-            return Err(Error::shape(format!(
-                "router: logits {dims:?} do not match routing {}x{}",
-                routing.tokens, routing.experts
-            )));
-        }
-        let tokens = dims[0];
-        let experts = dims[1];
-        let total: usize = routing.load.iter().sum();
-        if total == 0 {
-            return Err(Error::invalid_argument("router: empty routing load"));
-        }
-        let mut f = Vec::with_capacity(tokens * experts);
-        for _ in 0..tokens {
-            for &n in &routing.load {
-                f.push(n as f32 / total as f32);
-            }
-        }
-        let f = graph.leaf(
-            Tensor::from_vec(Shape::new(vec![tokens, experts])?, f)?,
-            false,
-        );
-        let probs = graph.softmax(be, logits, tokens, experts)?;
-        let weighted = graph.mul(be, probs, f)?;
-        let sum = graph.sum_all(be, weighted)?;
-        graph.scale(be, sum, experts as f32 / tokens as f32)
+        load_balance_loss(graph, be, logits, routing)
     }
+}
+
+/// ゲート logits とルーティングから負荷分散補助損失を作る。
+///
+/// `experts * mean_tokens(sum_i p_i * f_i)`。`p` は softmax（微分可能）、
+/// `f` は割り当て数の割合（定数）。ゲートに勾配が流れる。
+pub fn load_balance_loss(
+    graph: &mut Graph,
+    be: &impl Backend,
+    logits: NodeId,
+    routing: &Routing,
+) -> Result<NodeId> {
+    let value = graph.value(logits)?;
+    let dims = value.shape().dims();
+    if dims.len() != 2 || dims[0] != routing.tokens || dims[1] != routing.experts {
+        return Err(Error::shape(format!(
+            "router: logits {dims:?} do not match routing {}x{}",
+            routing.tokens, routing.experts
+        )));
+    }
+    let tokens = dims[0];
+    let experts = dims[1];
+    let total: usize = routing.load.iter().sum();
+    if total == 0 {
+        return Err(Error::invalid_argument("router: empty routing load"));
+    }
+    let mut f = Vec::with_capacity(tokens * experts);
+    for _ in 0..tokens {
+        for &n in &routing.load {
+            f.push(n as f32 / total as f32);
+        }
+    }
+    let f = graph.leaf(
+        Tensor::from_vec(Shape::new(vec![tokens, experts])?, f)?,
+        false,
+    );
+    let probs = graph.softmax(be, logits, tokens, experts)?;
+    let weighted = graph.mul(be, probs, f)?;
+    let sum = graph.sum_all(be, weighted)?;
+    graph.scale(be, sum, experts as f32 / tokens as f32)
 }
 
 /// 1 トークンに対する Expert の割り当て。
