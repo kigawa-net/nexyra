@@ -12,8 +12,10 @@
 use nexyra_core::{Error, Result};
 
 pub mod quant;
+pub mod shard;
 
 pub use quant::{calibrate_scale, QuantizedI4, QuantizedI8, QuantizedRows};
+pub use shard::{concat, split};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-tensor";
