@@ -262,6 +262,118 @@ pub fn send_tensor_acked_retry(
     )
 }
 
+/// チャンクごとのノンス。ベースノンスの末尾 4 バイトに index を足す。
+fn chunk_nonce(base: &[u8; 12], index: usize) -> [u8; 12] {
+    let mut nonce = *base;
+    let counter = u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]);
+    nonce[8..12].copy_from_slice(&counter.wrapping_add(index as u32).to_le_bytes());
+    nonce
+}
+
+/// ChaCha20-Poly1305 で各チャンクを暗号化してテンソルを送る。
+///
+/// ノンスはベースノンスの末尾 4 バイトをチャンク番号で進める。同じ鍵と同じ
+/// ベースノンスを別のテンソルで再利用してはいけない。チャンク番号は AAD に
+/// 含めるため、番号の付け替えも検出する。
+pub fn send_tensor_encrypted(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+) -> Result<()> {
+    if data.len() as u64 != meta.data_len {
+        return Err(Error::shape(format!(
+            "tensor: meta says {} bytes, got {}",
+            meta.data_len,
+            data.len()
+        )));
+    }
+    mux.send(stream, MessageType::TensorMeta, meta.encode()?)?;
+    let chunk_size = meta.chunk_size as usize;
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(chunk_size).collect()
+    };
+    for (index, chunk) in chunks.iter().enumerate() {
+        let flags = if index + 1 == chunks.len() {
+            FLAG_FINAL_CHUNK
+        } else {
+            0
+        };
+        let index_bytes = (index as u32).to_le_bytes();
+        let sealed = crate::crypto::encrypt(key, &chunk_nonce(nonce, index), &index_bytes, chunk);
+        let mut payload = Vec::with_capacity(4 + sealed.len());
+        payload.extend_from_slice(&index_bytes);
+        payload.extend_from_slice(&sealed);
+        mux.send_with_flags(stream, MessageType::TensorChunk, flags, payload)?;
+    }
+    Ok(())
+}
+
+/// [`send_tensor_encrypted`] の受信側。復号か認証に失敗したらエラー。
+pub fn recv_tensor_encrypted(
+    mux: &mut MuxConnection,
+    stream: u32,
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+) -> Result<(TensorMeta, Vec<u8>)> {
+    let frame: Frame = mux.recv(stream)?;
+    if frame.kind != MessageType::TensorMeta {
+        return Err(Error::invalid_argument(format!(
+            "tensor: expected meta, got {:?}",
+            frame.kind
+        )));
+    }
+    let meta = TensorMeta::decode(&frame.payload)?;
+    let capacity = usize::try_from(meta.data_len.min(MAX_PAYLOAD as u64)).unwrap_or(0);
+    let mut out = Vec::with_capacity(capacity);
+    let mut expected = 0u32;
+    loop {
+        let frame = mux.recv(stream)?;
+        if frame.kind != MessageType::TensorChunk {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected chunk, got {:?}",
+                frame.kind
+            )));
+        }
+        let mut pos = 0;
+        let index = get_u32(&frame.payload, &mut pos)?;
+        if index != expected {
+            return Err(Error::invalid_argument(format!(
+                "tensor: expected chunk {expected}, got {index}"
+            )));
+        }
+        let plain = crate::crypto::decrypt(
+            key,
+            &chunk_nonce(nonce, index as usize),
+            &index.to_le_bytes(),
+            &frame.payload[pos..],
+        )?;
+        if plain.len() > meta.chunk_size as usize {
+            return Err(Error::invalid_argument("tensor: chunk is too large"));
+        }
+        if out.len() as u64 + plain.len() as u64 > meta.data_len {
+            return Err(Error::invalid_argument("tensor: data exceeds meta length"));
+        }
+        out.extend_from_slice(&plain);
+        expected = expected.saturating_add(1);
+        if frame.flags & FLAG_FINAL_CHUNK != 0 {
+            break;
+        }
+    }
+    if out.len() as u64 != meta.data_len {
+        return Err(Error::invalid_argument(format!(
+            "tensor: expected {} bytes, got {}",
+            meta.data_len,
+            out.len()
+        )));
+    }
+    Ok((meta, out))
+}
+
 /// AIMD（加算増加・乗算減少）の輻輳ウィンドウ。
 ///
 /// ACK ごとに増やし、タイムアウトで半減させる。ウィンドウはチャンク数。
@@ -827,5 +939,67 @@ mod congestion_tests {
         assert_eq!(got_meta, expected_meta);
         assert_eq!(got, expected_data);
         assert!(current >= 1);
+    }
+}
+
+#[cfg(test)]
+mod encrypted_tests {
+    use super::*;
+    use crate::mux::MuxConnection;
+    use crate::Connection;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn pair() -> (MuxConnection, MuxConnection) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            MuxConnection::new(
+                Connection::connect(&addr.to_string(), Duration::from_secs(5)).unwrap(),
+            )
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let server = MuxConnection::new(Connection::new(stream).unwrap());
+        (client.join().unwrap(), server)
+    }
+
+    fn meta(len: u64) -> TensorMeta {
+        TensorMeta {
+            name: "enc".into(),
+            dtype: 0,
+            shape: vec![len],
+            data_len: len,
+            chunk_size: 500,
+        }
+    }
+
+    #[test]
+    fn encrypted_roundtrip_over_tcp() {
+        let (mut a, mut b) = pair();
+        let data: Vec<u8> = (0..1500).map(|i| (i * 13 % 251) as u8).collect();
+        let m = meta(data.len() as u64);
+        let key = [9u8; 32];
+        let nonce = [1u8; 12];
+        let expected = data.clone();
+        let handle = thread::spawn(move || {
+            send_tensor_encrypted(&mut a, 1, &m, &data, &key, &nonce).unwrap();
+        });
+        let (got_meta, got) = recv_tensor_encrypted(&mut b, 1, &key, &nonce).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got_meta.data_len, expected.len() as u64);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn wrong_key_is_rejected() {
+        let (mut a, mut b) = pair();
+        let data = vec![5u8; 700];
+        let m = meta(data.len() as u64);
+        let handle = thread::spawn(move || {
+            send_tensor_encrypted(&mut a, 1, &m, &data, &[1u8; 32], &[0u8; 12]).unwrap();
+        });
+        let result = recv_tensor_encrypted(&mut b, 1, &[2u8; 32], &[0u8; 12]);
+        handle.join().unwrap();
+        assert!(result.is_err());
     }
 }

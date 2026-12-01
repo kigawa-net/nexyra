@@ -193,11 +193,12 @@
 - チェックポイント形式 v1（名前付き f32 テンソル、リトルエンディアン、CRC-32）
 - 輻輳制御（`CongestionWindow` の AIMD と `send_tensor_acked_adaptive`。ACK で増加、
   タイムアウトで半減・最小へ戻す）
+- チャンク暗号化（ChaCha20-Poly1305 AEAD。RFC 8439 のテストベクトルで検証、
+  `send_tensor_encrypted` / `recv_tensor_encrypted` がチャンクごとに暗号化）
 
 未着手:
 
-- チャンクの暗号化
-- 公開鍵認証と暗号化
+- 公開鍵認証と鍵共有（現状は事前共有鍵の AEAD のみ）
 - 分散テンソル（分割・再配置）と、集合通信の複数ランク・WAN 対応
 - 3 ノード以上の分散学習、非同期実行、障害復旧
 
