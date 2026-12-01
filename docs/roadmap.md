@@ -30,10 +30,10 @@
 - 重みのみ量子化した行列積（`QuantizedI8::matmul` / `QuantizedI4::matmul`、f32 活性 × 整数重み）
 - 行ごとの活性量子化（`QuantizedRows`）と INT8 × INT8 → i32 累積（`matmul_i8` / `matmul_activations`）
 - 分位点キャリブレーション（`calibrate_scale` / `quantize_with_scale` / `QuantizedRows::quantize_calibrated`）
+- INT8 カーネル（`backend-cpu::int8` の内積・行列積。AVX2 の `vpmaddwd` とスカラーフォールバック）
 
 未着手（完了条件の外のフォローアップ）:
 
-- 量子化カーネルの SIMD 化
 - Kernel Fusion
 - ベンチマークの自動化（現在は `matmul_bench` を手動実行）
 

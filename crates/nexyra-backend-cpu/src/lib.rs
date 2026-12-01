@@ -17,6 +17,7 @@
 
 mod activation;
 mod elementwise;
+pub mod int8;
 mod matmul;
 mod norm;
 mod reduce;
