@@ -178,6 +178,8 @@ pub struct VulkanBackend {
     set_layout: Handle,
     pipeline_layout: Handle,
     pipeline: Handle,
+    vec4_pipeline_layout: Handle,
+    vec4_pipeline: Handle,
     matmul_pipeline_layout: Handle,
     matmul_pipeline: Handle,
     fused_set_layout: Handle,
@@ -185,6 +187,10 @@ pub struct VulkanBackend {
     fused_pipeline: Handle,
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
+    /// キューが timestamp query に対応しているか。
+    timestamps: bool,
+    /// 1 tick あたりのナノ秒（`timestampPeriod`）。
+    timestamp_period: f32,
     /// キューとコマンドプールは外部同期が必要なので、呼び出しを直列化する。
     /// 再利用する descriptor set / command buffer / fence とバッファプールもここに置く。
     state: Mutex<State>,
@@ -253,7 +259,8 @@ impl VulkanBackend {
             device_type: 0,
             device_name: [0; 256],
             pipeline_cache_uuid: [0; 16],
-            rest: [0; 1024],
+            limits: Default::default(),
+            tail: [0; 512],
         };
         // SAFETY: pd は有効。props はドライバの書き込み量（824 バイト）以上の領域を持つ。
         unsafe { (ctx.fns.get_physical_device_properties)(pd, &mut props) };
@@ -292,6 +299,8 @@ impl VulkanBackend {
             set_layout: 0,
             pipeline_layout: 0,
             pipeline: 0,
+            vec4_pipeline_layout: 0,
+            vec4_pipeline: 0,
             matmul_pipeline_layout: 0,
             matmul_pipeline: 0,
             fused_set_layout: 0,
@@ -299,6 +308,17 @@ impl VulkanBackend {
             fused_pipeline: 0,
             mem_props,
             info,
+            timestamps: family_props.timestamp_valid_bits > 0
+                && std::env::var("NEXYRA_VULKAN_TIMESTAMPS")
+                    .map(|v| v != "0")
+                    .unwrap_or(true),
+            timestamp_period: if props.limits.timestamp_period.is_finite()
+                && props.limits.timestamp_period > 0.0
+            {
+                props.limits.timestamp_period
+            } else {
+                1.0
+            },
             state: Mutex::new(State::default()),
             ctx,
         };
@@ -309,6 +329,22 @@ impl VulkanBackend {
     /// デバイス情報。
     pub fn device_info(&self) -> DeviceInfo {
         self.info.clone()
+    }
+
+    /// timestamp query が使えるか（キューが timestampValidBits > 0）。
+    pub fn has_timestamps(&self) -> bool {
+        self.timestamps
+    }
+
+    /// 直近の dispatch のカーネル実行時間（ナノ秒）。
+    ///
+    /// `timestampPeriod` で tick をナノ秒へ直した値。query pool を作れなかった、
+    /// または timestamp 非対応の環境では `None`。
+    /// 計測は `TOP_OF_PIPE` → `BOTTOM_OF_PIPE` の間で、dispatch 前後の
+    /// 固定オーバーヘッド（submit・fence 待ち・ホスト転送）は含まない。
+    pub fn last_kernel_ns(&self) -> Option<f64> {
+        let ticks = self.lock_state().last_kernel_ticks?;
+        Some(ticks as f64 * f64::from(self.timestamp_period))
     }
 
     /// 論理デバイス・キュー・コマンドプール・パイプラインを作る。
@@ -387,6 +423,10 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &add_code, 4)?;
         self.pipeline_layout = layout;
         self.pipeline = pipeline;
+        let vec4_code = nexyra_kernel::kernels::elementwise_add_vec4();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &vec4_code, 4)?;
+        self.vec4_pipeline_layout = layout;
+        self.vec4_pipeline = pipeline;
         // 32x32 出力タイル（16x16 スレッド x 2x2 出力）。
         let mm_code = nexyra_kernel::kernels::matmul_f32_tile32();
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &mm_code, 12)?;
@@ -433,6 +473,7 @@ impl VulkanBackend {
         let set_layout = self.set_layout;
         let fused_set_layout = self.fused_set_layout;
         let command_pool = self.command_pool;
+        let timestamps = self.timestamps;
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
 
         let pool_size = ffi::DescriptorPoolSize {
@@ -543,7 +584,25 @@ impl VulkanBackend {
         // SAFETY: layouts は MAX_BATCH_CALLS 個、batch_sets も同数の出力領域を持つ。
         // pool は MAX_BATCH_CALLS set・3 倍の storage buffer 分の容量で作成済み。
         let r = unsafe { (fns.allocate_descriptor_sets)(dev, &alloc, st.batch_sets.as_mut_ptr()) };
-        check(r, "vkAllocateDescriptorSets(batch)")
+        check(r, "vkAllocateDescriptorSets(batch)")?;
+
+        // timestamp query（2 個）。失敗してもバックエンドは使えるようにする。
+        if timestamps {
+            let query_info = ffi::QueryPoolCreateInfo {
+                s_type: ffi::ST_QUERY_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                query_type: ffi::QUERY_TYPE_TIMESTAMP,
+                query_count: 2,
+            };
+            let mut pool = 0;
+            // SAFETY: query_info は有効。
+            let r = unsafe { (fns.create_query_pool)(dev, &query_info, ptr::null(), &mut pool) };
+            if r == ffi::SUCCESS {
+                st.query_pool = pool;
+            }
+        }
+        Ok(())
     }
 
     /// 呼び出しを直列化するロックを取る（poison は無視）。
@@ -866,6 +925,52 @@ impl VulkanBackend {
         Ok(call.read(2, n))
     }
 
+    /// GPU 上で `out[i] = a[i] + b[i]` を `vec4` 単位で計算して返す。
+    ///
+    /// - `a` と `b` の長さが違う場合は `Error::Shape`。
+    /// - 長さが 0 なら空、4 の倍数でなければ `Error::InvalidArgument`。
+    /// - `count` は vec4 の個数（`len / 4`）。ディスパッチは `ceil(count / 64)`。
+    ///
+    /// メモリ帯域が支配的な演算なので [`Self::add`] との差は小さいことが多い。
+    /// 比較は `examples/add_vec4_bench.rs` を参照。
+    pub fn add_vec4(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
+        if a.len() != b.len() {
+            return Err(Error::Shape {
+                message: format!("add_vec4: length mismatch ({} vs {})", a.len(), b.len()),
+            });
+        }
+        let n = a.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n % 4 != 0 {
+            return Err(Error::invalid_argument(
+                "add_vec4: length must be a multiple of 4",
+            ));
+        }
+        let count = u32::try_from(n / 4).map_err(|_| Error::Overflow)?;
+        let bytes = n.checked_mul(4).ok_or(Error::Overflow)?;
+        let groups = count.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X);
+        if groups > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "add_vec4: too many elements for one dispatch",
+            ));
+        }
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[bytes; 3])?;
+        call.write(0, a);
+        call.write(1, b);
+        let set = call.st.descriptor_set;
+        call.record_and_submit(
+            set,
+            (self.vec4_pipeline, self.vec4_pipeline_layout),
+            &count.to_ne_bytes(),
+            [groups, 1, 1],
+        )?;
+        Ok(call.read(2, n))
+    }
+
     /// 複数の要素加算を 1 本の command buffer に記録し、1 回の submit・1 回の fence 待ちで実行する。
     ///
     /// - 各 `(a, b)` の長さが一致しなければ、何も実行せず `Error::Shape`（部分実行なし）。
@@ -1059,6 +1164,7 @@ impl Drop for VulkanBackend {
         idle.append(&mut st.idle_dev);
         let (fence, descriptor_pool, batch_pool) = (st.fence, st.descriptor_pool, st.batch_pool);
         let fused_pool = st.fused_pool;
+        let query_pool = st.query_pool;
         for buf in &idle {
             self.free_buffer(buf);
         }
@@ -1068,19 +1174,28 @@ impl Drop for VulkanBackend {
             if fence != 0 {
                 (f.destroy_fence)(d, fence, ptr::null());
             }
+            if query_pool != 0 {
+                (f.destroy_query_pool)(d, query_pool, ptr::null());
+            }
             // set は pool と一緒に、command buffer は command pool と一緒に解放される。
             for pool in [descriptor_pool, batch_pool, fused_pool] {
                 if pool != 0 {
                     (f.destroy_descriptor_pool)(d, pool, ptr::null());
                 }
             }
-            for pipeline in [self.pipeline, self.matmul_pipeline, self.fused_pipeline] {
+            for pipeline in [
+                self.pipeline,
+                self.vec4_pipeline,
+                self.matmul_pipeline,
+                self.fused_pipeline,
+            ] {
                 if pipeline != 0 {
                     (f.destroy_pipeline)(d, pipeline, ptr::null());
                 }
             }
             for layout in [
                 self.pipeline_layout,
+                self.vec4_pipeline_layout,
                 self.matmul_pipeline_layout,
                 self.fused_pipeline_layout,
             ] {
@@ -1172,6 +1287,10 @@ struct State {
     fused_set: Handle,
     cmd: ffi::CommandBuffer,
     fence: Handle,
+    /// timestamp query 用の pool（2 クエリ）。0 なら計測しない。
+    query_pool: Handle,
+    /// 直近の dispatch の経過（tick）。
+    last_kernel_ticks: Option<u64>,
 }
 
 impl State {
@@ -1254,6 +1373,7 @@ impl<'a> Call<'a> {
         let dev = be.device;
         let cmd = self.st.cmd;
         let fence = self.st.fence;
+        let query_pool = self.st.query_pool;
 
         let buf_infos: Vec<ffi::DescriptorBufferInfo> = self
             .bufs
@@ -1309,6 +1429,10 @@ impl<'a> Call<'a> {
                 (f.begin_command_buffer)(cmd, &begin),
                 "vkBeginCommandBuffer",
             )?;
+            if query_pool != 0 {
+                (f.cmd_reset_query_pool)(cmd, query_pool, 0, 2);
+                (f.cmd_write_timestamp)(cmd, ffi::PIPELINE_STAGE_TOP_OF_PIPE, query_pool, 0);
+            }
             (f.cmd_bind_pipeline)(cmd, ffi::PIPELINE_BIND_POINT_COMPUTE, pipeline);
             (f.cmd_bind_descriptor_sets)(
                 cmd,
@@ -1329,6 +1453,9 @@ impl<'a> Call<'a> {
                 push.as_ptr().cast::<c_void>(),
             );
             (f.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+            if query_pool != 0 {
+                (f.cmd_write_timestamp)(cmd, ffi::PIPELINE_STAGE_BOTTOM_OF_PIPE, query_pool, 1);
+            }
             (f.cmd_pipeline_barrier)(
                 cmd,
                 ffi::PIPELINE_STAGE_COMPUTE,
@@ -1364,7 +1491,29 @@ impl<'a> Call<'a> {
         check(r, "vkQueueSubmit")?;
         // SAFETY: fence は有効。無期限に待つ。
         let r = unsafe { (f.wait_for_fences)(dev, 1, &fence, 1, u64::MAX) };
-        check(r, "vkWaitForFences")
+        check(r, "vkWaitForFences")?;
+
+        if query_pool != 0 {
+            let mut ticks = [0u64; 2];
+            // SAFETY: query_pool は 2 クエリ分で、両方に timestamp を書いた。
+            // WAIT と 64BIT を指定し、8 バイト間隔で 2 個受け取る。
+            let r = unsafe {
+                (f.get_query_pool_results)(
+                    dev,
+                    query_pool,
+                    0,
+                    2,
+                    core::mem::size_of_val(&ticks),
+                    ticks.as_mut_ptr().cast::<c_void>(),
+                    8,
+                    ffi::QUERY_RESULT_64_BIT | ffi::QUERY_RESULT_WAIT,
+                )
+            };
+            if r == ffi::SUCCESS && ticks[1] >= ticks[0] {
+                self.st.last_kernel_ticks = Some(ticks[1] - ticks[0]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1684,6 +1833,40 @@ mod tests {
         for_each_device(|be| {
             let (a, b) = data(100_003, 3.0);
             assert_eq!(be.add(&a, &b).unwrap(), cpu_add(&a, &b));
+        });
+    }
+
+    #[test]
+    fn add_vec4_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for n in [4usize, 64, 256, 100_000] {
+                let (a, b) = data(n, 0.5);
+                let got = be.add_vec4(&a, &b).unwrap();
+                assert_eq!(got, cpu_add(&a, &b), "n = {n}");
+            }
+            let (a, b) = data(4, 0.0);
+            let err = be.add_vec4(&a[..3], &b[..3]).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
+        });
+    }
+
+    #[test]
+    fn timestamp_query_reports_kernel_time() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let (a, b) = data(1 << 20, 0.25);
+            be.add(&a, &b).unwrap();
+            if be.has_timestamps() {
+                if let Some(ns) = be.last_kernel_ns() {
+                    assert!(ns > 0.0 && ns < 1e9, "implausible kernel time {ns} ns");
+                    println!("add 2^20 timestamp: {ns:.3} us");
+                }
+            }
         });
     }
 

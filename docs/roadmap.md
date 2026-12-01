@@ -135,18 +135,27 @@
   バッファ確保は 3 本のみ。Arc は submit/fence のレイテンシが支配的で速度は横ばい）
 - `add_batch`（最大 256 件ずつ 1 submit にまとめる）と device-local + staging。
   Arc A750 で 1024 要素の add 1000 回が 154 µs/回 → 24 µs/回（6.3 倍）
+- 1024³ の評価（`compare_bench`。Arc A750 で 1024³ 約 4.6〜5.0 ms /
+  約 430〜465 GFLOP/s、512³ 約 1.1 ms / 約 235 GFLOP/s。CPU 比 512³ で約 7 倍、
+  1024³ で約 15〜17 倍）
+- CPU/GPU の詳細比較（`compare_bench`。add はホスト転送と submit が支配的で
+  CPU の方が速い。matmul は 256³ 以降で GPU が逆転）
+- timestamp query（`VulkanBackend::last_kernel_ns`。`timestampPeriod` で ns に変換。
+  Arc A750 の 1024³ でカーネル約 3 ms / 全体約 5 ms。固定オーバーヘッドを分離できる。
+  `NEXYRA_VULKAN_TIMESTAMPS=0` で無効化）
+- `vec4` 版 add（`elementwise_add_vec4` / `VulkanBackend::add_vec4`）を実装して評価。
+  Arc A750 では 1024〜4M 要素で約 2〜8% 遅く、採用せず（`add_vec4_bench`）
 
 未着手:
 
-- timestamp query でカーネル時間と固定オーバーヘッドを分離
-- 1024³ 以上の評価、BK の変更、vec4 / ダブルバッファ
-- Kernel Fusion
-- CPU/GPU の詳細なベンチマーク比較
+- matmul の BK 変更とダブルバッファ
+- Kernel Fusion の拡張（現状は matmul + bias + relu のみ）
 
 検討済み（不採用）:
 
 - 64×64 レジスタブロッキング（各 4×4）: 256³ では workgroup が 16 個しか出ず、
   Arc A750 で 49–53 GFLOP/s と現行より遅い
+- `vec4` 版 add: メモリ帯域律速のため Arc A750 で 2〜8% 遅い
 
 **成果物**
 

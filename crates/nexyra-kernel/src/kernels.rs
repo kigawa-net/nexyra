@@ -768,6 +768,85 @@ pub fn elementwise_add() -> Vec<u32> {
     build(Kind::Add, Target::Shader)
 }
 
+/// `out[i..i+4] += ...` を `vec4` 単位で行う要素加算。
+///
+/// 契約は [`elementwise_add`] と同じだが、`count` は `float` ではなく
+/// **vec4 の個数**（`len / 4`）。`ArrayStride = 16`、binding 0/1/2。
+/// 長さが 4 の倍数でない入力には使えない。
+pub fn elementwise_add_vec4() -> Vec<u32> {
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let vec4 = b.type_vec4();
+    let fn_void = b.type_function(void, &[]);
+
+    let rt_array = b.type_runtime_array(vec4);
+    b.decorate_array_stride(rt_array, 16);
+    let sb_struct = b.type_struct(&[rt_array]);
+    b.decorate_block(sb_struct);
+    b.decorate_member_offset(sb_struct, 0, 0);
+    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
+    let sb_vec4_ptr = b.type_pointer(StorageClass::StorageBuffer, vec4);
+
+    let pc_struct = b.type_struct(&[u32t]);
+    b.decorate_block(pc_struct);
+    b.decorate_member_offset(pc_struct, 0, 0);
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let gid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_a = buffer(&mut b, 0);
+    let buf_b = buffer(&mut b, 1);
+    let buf_out = buffer(&mut b, 2);
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let then_l = b.new_label();
+    let merge_l = b.new_label();
+
+    b.place_label(entry);
+    let gid_p = b.access_chain(gid_u32_ptr, gid_var, &[c0]);
+    let gid = b.load(u32t, gid_p);
+    let count_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
+    let count = b.load(u32t, count_p);
+    let in_range = b.ult(boolean, gid, count);
+    b.selection_merge(merge_l);
+    b.branch_conditional(in_range, then_l, merge_l);
+
+    b.place_label(then_l);
+    let a_p = b.access_chain(sb_vec4_ptr, buf_a, &[c0, gid]);
+    let a = b.load(vec4, a_p);
+    let b_p = b.access_chain(sb_vec4_ptr, buf_b, &[c0, gid]);
+    let bv = b.load(vec4, b_p);
+    let sum = b.fadd(vec4, a, bv);
+    let out_p = b.access_chain(sb_vec4_ptr, buf_out, &[c0, gid]);
+    b.store(out_p, sum);
+    b.branch(merge_l);
+
+    b.place_label(merge_l);
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[gid_var]);
+    b.execution_mode_local_size(main, LOCAL_SIZE_X, 1, 1);
+    b.finish()
+}
+
 /// Level Zero 用の `out[i] = a[i] + b[i]`。
 ///
 /// カーネル引数は `(A, B, Out, uint count)` の 4 つ（A/B/Out は
@@ -1124,6 +1203,38 @@ mod tests {
         }
         assert_eq!(matmul_bias_relu_f32(), matmul_bias_relu_f32());
         assert_ne!(matmul_bias_relu_f32(), matmul_f32_tile32());
+    }
+
+    #[test]
+    fn add_vec4_structure() {
+        let w = elementwise_add_vec4();
+        assert_eq!(w[0], MAGIC);
+        assert_eq!(w[1], VERSION_1_3);
+        let insts = parse(&w);
+        let mut seen = HashSet::new();
+        for (op, o) in &insts {
+            if let Some(id) = result_id(*op, o) {
+                assert!(id != 0 && seen.insert(id), "duplicate id {id}");
+            }
+        }
+        assert_eq!(w[3], seen.iter().max().unwrap() + 1);
+
+        let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].1[1..], [17, LOCAL_SIZE_X, 1, 1]);
+
+        let mut binds = decorations(&insts, 33);
+        binds.sort_by_key(|&(_, n)| n);
+        assert_eq!(
+            binds.iter().map(|&(_, n)| n).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        // vec4 の runtime array は stride 16。
+        assert!(insts
+            .iter()
+            .any(|(op, o)| *op == 71 && o[1] == 6 && o[2] == 16));
+        assert_eq!(elementwise_add_vec4(), elementwise_add_vec4());
+        assert_ne!(elementwise_add_vec4(), elementwise_add());
     }
 
     #[test]

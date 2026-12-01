@@ -49,6 +49,10 @@ if $run_vulkan; then
     cargo run --release -p nexyra-backend-vulkan --example add_bench
     echo "== Vulkan add_batch =="
     cargo run --release -p nexyra-backend-vulkan --example add_batch_bench
+    echo "== Vulkan add vs add_vec4 =="
+    cargo run --release -p nexyra-backend-vulkan --example add_vec4_bench
+    echo "== CPU vs Vulkan =="
+    cargo run --release -p nexyra-backend-vulkan --example compare_bench
 fi
 
 if $run_levelzero; then

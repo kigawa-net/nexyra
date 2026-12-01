@@ -34,7 +34,7 @@ fn main() {
             }
         };
         println!("device {index}: {}", be.device_info().name);
-        for size in [128usize, 256, 512] {
+        for size in [128usize, 256, 512, 1024] {
             let a = fill(size * size, 1);
             let b = fill(size * size, 2);
             // ウォームアップ。
@@ -47,8 +47,12 @@ fn main() {
                     .expect("matmul");
                 let secs = start.elapsed().as_secs_f64();
                 black_box(&c);
+                let kernel = be
+                    .last_kernel_ns()
+                    .map(|ns| format!("  kernel {:8.3} us", ns / 1e3))
+                    .unwrap_or_default();
                 println!(
-                    "  {size}x{size}x{size} run {run}: {:8.3} ms  {:8.2} GFLOP/s",
+                    "  {size}x{size}x{size} run {run}: {:8.3} ms  {:8.2} GFLOP/s{kernel}",
                     secs * 1e3,
                     flops / secs / 1e9
                 );

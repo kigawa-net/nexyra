@@ -76,6 +76,7 @@ pub const ST_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const ST_MEMORY_BARRIER: u32 = 46;
+pub const ST_QUERY_POOL_CREATE_INFO: u32 = 11;
 
 pub const QUEUE_COMPUTE_BIT: u32 = 0x2;
 pub const MEMORY_DEVICE_LOCAL: u32 = 0x1;
@@ -93,6 +94,11 @@ pub const COMMAND_POOL_RESET_COMMAND_BUFFER: u32 = 0x2;
 pub const PIPELINE_STAGE_COMPUTE: u32 = 0x800;
 pub const PIPELINE_STAGE_TRANSFER: u32 = 0x1000;
 pub const PIPELINE_STAGE_HOST: u32 = 0x4000;
+pub const PIPELINE_STAGE_TOP_OF_PIPE: u32 = 0x1;
+pub const PIPELINE_STAGE_BOTTOM_OF_PIPE: u32 = 0x2000;
+pub const QUERY_TYPE_TIMESTAMP: u32 = 2;
+pub const QUERY_RESULT_64_BIT: u32 = 0x1;
+pub const QUERY_RESULT_WAIT: u32 = 0x2;
 pub const ACCESS_SHADER_READ: u32 = 0x20;
 pub const ACCESS_SHADER_WRITE: u32 = 0x40;
 pub const ACCESS_TRANSFER_READ: u32 = 0x800;
@@ -159,8 +165,110 @@ pub struct QueueFamilyProperties {
     pub min_image_transfer_granularity: [u32; 3],
 }
 
-/// `VkPhysicalDeviceProperties`。`limits` 以降は使わないので不透明なバイト列で
-/// 確保する（実サイズ 824 バイトより大きく取り、ドライバの書き込みを必ず収める）。
+/// `VkPhysicalDeviceLimits` のうち `timestampPeriod` までの部分。
+///
+/// timestamp query の値をナノ秒に直すために `timestampPeriod` だけ読む。
+/// それ以降のフィールドは [`PhysicalDeviceProperties::tail`] に任せる。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PhysicalDeviceLimits {
+    pub max_image_dimension_1d: u32,
+    pub max_image_dimension_2d: u32,
+    pub max_image_dimension_3d: u32,
+    pub max_image_dimension_cube: u32,
+    pub max_image_array_layers: u32,
+    pub max_texel_buffer_elements: u32,
+    pub max_uniform_buffer_range: u32,
+    pub max_storage_buffer_range: u32,
+    pub max_push_constants_size: u32,
+    pub max_memory_allocation_count: u32,
+    pub max_sampler_allocation_count: u32,
+    pub buffer_image_granularity: u64,
+    pub sparse_address_space_size: u64,
+    pub max_bound_descriptor_sets: u32,
+    pub max_per_stage_descriptor_samplers: u32,
+    pub max_per_stage_descriptor_uniform_buffers: u32,
+    pub max_per_stage_descriptor_storage_buffers: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
+    pub max_per_stage_descriptor_storage_images: u32,
+    pub max_per_stage_descriptor_input_attachments: u32,
+    pub max_per_stage_resources: u32,
+    pub max_descriptor_set_samplers: u32,
+    pub max_descriptor_set_uniform_buffers: u32,
+    pub max_descriptor_set_uniform_buffers_dynamic: u32,
+    pub max_descriptor_set_storage_buffers: u32,
+    pub max_descriptor_set_storage_buffers_dynamic: u32,
+    pub max_descriptor_set_sampled_images: u32,
+    pub max_descriptor_set_storage_images: u32,
+    pub max_descriptor_set_input_attachments: u32,
+    pub max_vertex_input_attributes: u32,
+    pub max_vertex_input_bindings: u32,
+    pub max_vertex_input_attribute_offset: u32,
+    pub max_vertex_input_binding_stride: u32,
+    pub max_vertex_output_components: u32,
+    pub max_tessellation_generation_level: u32,
+    pub max_tessellation_patch_size: u32,
+    pub max_tessellation_control_per_vertex_input_components: u32,
+    pub max_tessellation_control_per_vertex_output_components: u32,
+    pub max_tessellation_control_per_patch_output_components: u32,
+    pub max_tessellation_control_total_output_components: u32,
+    pub max_tessellation_evaluation_input_components: u32,
+    pub max_tessellation_evaluation_output_components: u32,
+    pub max_geometry_shader_invocations: u32,
+    pub max_geometry_input_components: u32,
+    pub max_geometry_output_components: u32,
+    pub max_geometry_output_vertices: u32,
+    pub max_geometry_total_output_components: u32,
+    pub max_fragment_input_components: u32,
+    pub max_fragment_output_attachments: u32,
+    pub max_fragment_dual_src_attachments: u32,
+    pub max_fragment_combined_output_resources: u32,
+    pub max_compute_shared_memory_size: u32,
+    pub max_compute_work_group_count: [u32; 3],
+    pub max_compute_work_group_invocations: u32,
+    pub max_compute_work_group_size: [u32; 3],
+    pub sub_pixel_precision_bits: u32,
+    pub sub_texel_precision_bits: u32,
+    pub mipmap_precision_bits: u32,
+    pub max_draw_indexed_index_value: u32,
+    pub max_draw_indirect_count: u32,
+    pub max_sampler_lod_bias: f32,
+    pub max_sampler_anisotropy: f32,
+    pub max_viewports: u32,
+    pub max_viewport_dimensions: [u32; 2],
+    pub viewport_bounds_range: [f32; 2],
+    pub viewport_sub_pixel_bits: u32,
+    pub min_memory_map_alignment: usize,
+    pub min_texel_buffer_offset_alignment: u64,
+    pub min_uniform_buffer_offset_alignment: u64,
+    pub min_storage_buffer_offset_alignment: u64,
+    pub min_texel_offset: i32,
+    pub max_texel_offset: u32,
+    pub min_texel_gather_offset: i32,
+    pub max_texel_gather_offset: u32,
+    pub min_interpolation_offset: f32,
+    pub max_interpolation_offset: f32,
+    pub sub_pixel_interpolation_offset_bits: u32,
+    pub max_framebuffer_width: u32,
+    pub max_framebuffer_height: u32,
+    pub max_framebuffer_layers: u32,
+    pub framebuffer_color_sample_counts: u32,
+    pub framebuffer_depth_sample_counts: u32,
+    pub framebuffer_stencil_sample_counts: u32,
+    pub framebuffer_no_attachments_sample_counts: u32,
+    pub max_color_attachments: u32,
+    pub sampled_image_color_sample_counts: u32,
+    pub sampled_image_integer_sample_counts: u32,
+    pub sampled_image_depth_sample_counts: u32,
+    pub sampled_image_stencil_sample_counts: u32,
+    pub storage_image_sample_counts: u32,
+    pub max_sample_mask_words: u32,
+    pub timestamp_compute_and_graphics: u32,
+    pub timestamp_period: f32,
+}
+
+/// `VkPhysicalDeviceProperties`。`timestampPeriod` までを型付きで読み、
+/// それ以降は不透明なバイト列で受ける（実サイズ 824 バイトより大きく取る）。
 #[repr(C, align(8))]
 pub struct PhysicalDeviceProperties {
     pub api_version: u32,
@@ -170,7 +278,8 @@ pub struct PhysicalDeviceProperties {
     pub device_type: u32,
     pub device_name: [u8; 256],
     pub pipeline_cache_uuid: [u8; 16],
-    pub rest: [u8; 1024],
+    pub limits: PhysicalDeviceLimits,
+    pub tail: [u8; 512],
 }
 
 #[repr(C)]
@@ -390,6 +499,15 @@ pub struct FenceCreateInfo {
     pub flags: u32,
 }
 
+#[repr(C)]
+pub struct QueryPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub query_type: u32,
+    pub query_count: u32,
+}
+
 // ---- 関数ポインタ ------------------------------------------------------
 
 type Alloc = *const c_void;
@@ -488,6 +606,13 @@ pub struct Fns {
     pub destroy_fence: unsafe extern "C" fn(Device, Handle, Alloc),
     pub wait_for_fences: unsafe extern "C" fn(Device, u32, *const Handle, u32, u64) -> i32,
     pub reset_fences: unsafe extern "C" fn(Device, u32, *const Handle) -> i32,
+    pub create_query_pool:
+        unsafe extern "C" fn(Device, *const QueryPoolCreateInfo, Alloc, *mut Handle) -> i32,
+    pub destroy_query_pool: unsafe extern "C" fn(Device, Handle, Alloc),
+    pub cmd_reset_query_pool: unsafe extern "C" fn(CommandBuffer, Handle, u32, u32),
+    pub cmd_write_timestamp: unsafe extern "C" fn(CommandBuffer, u32, Handle, u32),
+    pub get_query_pool_results:
+        unsafe extern "C" fn(Device, Handle, u32, u32, usize, *mut c_void, u64, u32) -> i32,
     pub reset_command_buffer: unsafe extern "C" fn(CommandBuffer, u32) -> i32,
 }
 
@@ -591,6 +716,11 @@ impl Library {
             destroy_fence: f!("vkDestroyFence"),
             wait_for_fences: f!("vkWaitForFences"),
             reset_fences: f!("vkResetFences"),
+            create_query_pool: f!("vkCreateQueryPool"),
+            destroy_query_pool: f!("vkDestroyQueryPool"),
+            cmd_reset_query_pool: f!("vkCmdResetQueryPool"),
+            cmd_write_timestamp: f!("vkCmdWriteTimestamp"),
+            get_query_pool_results: f!("vkGetQueryPoolResults"),
             reset_command_buffer: f!("vkResetCommandBuffer"),
         })
     }
