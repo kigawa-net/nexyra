@@ -94,6 +94,7 @@
 - CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
 - `nexyra train` の `--schedule`（constant/cosine）・`--warmup`・`--min-lr`・
   `--max-grad-norm`・`--resume`
+- 推論用の量子化線形層（`QuantizedLinear`。INT8 重み × 行ごとの INT8 活性）
 - 検証損失とベストチェックポイント（`--val-corpus`・`--val-every`・`--save-best`）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 

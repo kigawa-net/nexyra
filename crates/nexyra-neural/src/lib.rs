@@ -16,6 +16,10 @@ use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_tensor::{Shape, Tensor};
 
+pub mod quant;
+
+pub use quant::QuantizedLinear;
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-neural";
 
