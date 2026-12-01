@@ -15,6 +15,7 @@ use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_graph::{Graph, NodeId};
 use nexyra_neural::Linear;
+use nexyra_tensor::{Shape, Tensor};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-router";
@@ -121,6 +122,48 @@ impl Router {
         let logits = self.logits(graph, be, x)?;
         let routing = route(&graph.value(logits)?.to_vec(), tokens, &self.config)?;
         Ok((routing, logits))
+    }
+
+    /// ゲート学習用の負荷分散補助損失（微分可能）。
+    ///
+    /// `experts * mean_tokens(sum_i p_i * f_i)` を返す。`p` はゲートの softmax、
+    /// `f` は [`Routing::load`] の割合（定数）。`logits` は `[tokens, experts]` で、
+    /// `routing` と一致していること。戻り値はスカラー形状のノード。
+    pub fn aux_loss(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        logits: NodeId,
+        routing: &Routing,
+    ) -> Result<NodeId> {
+        let value = graph.value(logits)?;
+        let dims = value.shape().dims();
+        if dims.len() != 2 || dims[0] != routing.tokens || dims[1] != routing.experts {
+            return Err(Error::shape(format!(
+                "router: logits {dims:?} do not match routing {}x{}",
+                routing.tokens, routing.experts
+            )));
+        }
+        let tokens = dims[0];
+        let experts = dims[1];
+        let total: usize = routing.load.iter().sum();
+        if total == 0 {
+            return Err(Error::invalid_argument("router: empty routing load"));
+        }
+        let mut f = Vec::with_capacity(tokens * experts);
+        for _ in 0..tokens {
+            for &n in &routing.load {
+                f.push(n as f32 / total as f32);
+            }
+        }
+        let f = graph.leaf(
+            Tensor::from_vec(Shape::new(vec![tokens, experts])?, f)?,
+            false,
+        );
+        let probs = graph.softmax(be, logits, tokens, experts)?;
+        let weighted = graph.mul(be, probs, f)?;
+        let sum = graph.sum_all(be, weighted)?;
+        graph.scale(be, sum, experts as f32 / tokens as f32)
     }
 }
 
@@ -344,7 +387,6 @@ impl DepthPolicy {
 mod tests {
     use super::*;
     use nexyra_backend_cpu::CpuBackend;
-    use nexyra_tensor::{Shape, Tensor};
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 1e-6
@@ -494,5 +536,50 @@ mod tests {
         assert!(router.routing(&mut graph, &be, rank1).is_err());
 
         assert!(Router::init(&mut graph, 0, RouterConfig::new(2, 1).unwrap(), 1).is_err());
+    }
+
+    #[test]
+    fn aux_loss_matches_manual_and_backprops() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(4, 2).unwrap();
+        let router = Router::init(&mut graph, 8, config, 3).unwrap();
+        let x = graph.leaf(
+            tensor(
+                &[2, 8],
+                (0..16).map(|i| (i as f32) * 0.05 - 0.4).collect::<Vec<_>>(),
+            ),
+            false,
+        );
+        let (routing, logits) = router.routing(&mut graph, &be, x).unwrap();
+        let aux = router.aux_loss(&mut graph, &be, logits, &routing).unwrap();
+        let got = graph.value(aux).unwrap().to_vec()[0];
+
+        // 手計算: softmax の確率 * load 割合 の平均 * experts。
+        let logits_v = graph.value(logits).unwrap().to_vec();
+        let tokens = 2usize;
+        let experts = 4usize;
+        let total: usize = routing.load.iter().sum();
+        let mut want = 0.0f32;
+        for t in 0..tokens {
+            let row = &logits_v[t * experts..(t + 1) * experts];
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|v| (v - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for (e, &p) in exps.iter().enumerate() {
+                want += p / sum * (routing.load[e] as f32 / total as f32);
+            }
+        }
+        want *= experts as f32 / tokens as f32;
+        assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+
+        graph.backward(&be, aux).unwrap();
+        for param in router.params() {
+            let grad = graph.grad(param).expect("gate grad");
+            assert!(grad.to_vec().iter().all(|v| v.is_finite()));
+        }
+
+        // 形状が routing と合わない logits は拒否。
+        assert!(router.aux_loss(&mut graph, &be, x, &routing).is_err());
     }
 }

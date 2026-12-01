@@ -218,6 +218,7 @@
   再正規化、同値は Expert 番号の小さい方）と負荷分散損失
 - 学習済みゲート付き Router（`Router::init/logits/routing`。`neural::Linear` の
   `[tokens, hidden] → [tokens, experts]` を top-k に変換）
+- ゲート学習用の微分可能な負荷分散補助損失（`Router::aux_loss`）
 - 動的計算深度（`DepthPolicy::choose_depth`。難易度と計算予算からステップ数を決定）
 
 未着手:
