@@ -69,6 +69,62 @@ impl QuantizedI8 {
         }
         Ok(())
     }
+
+    /// 整数どうしの行列積。`x` は `[tokens, cols]` の INT8 活性で、結果は i32 累積。
+    ///
+    /// `out` は `[tokens, rows]`。スケールは掛けない。
+    pub fn matmul_i8(
+        &self,
+        x: &[i8],
+        out: &mut [i32],
+        tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        check_matmul(x.len(), out.len(), self.len(), tokens, rows, cols)?;
+        for t in 0..tokens {
+            let xrow = &x[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                let wrow = &self.data[r * cols..(r + 1) * cols];
+                let mut acc = 0i32;
+                for (&a, &b) in xrow.iter().zip(wrow.iter()) {
+                    acc += i32::from(a) * i32::from(b);
+                }
+                out[t * rows + r] = acc;
+            }
+        }
+        Ok(())
+    }
+
+    /// 量子化した活性と重みの行列積（INT8 × INT8 → i32 → f32）。
+    ///
+    /// `x` は `[tokens, cols]`、`out` は `[tokens, rows]`。行ごとの活性スケールと
+    /// 重みスケールを掛けて復元する。
+    pub fn matmul_activations(
+        &self,
+        x: &QuantizedRows,
+        out: &mut [f32],
+        tokens: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let cols = x.cols;
+        if x.rows() != tokens || x.data.len() != tokens * cols {
+            return Err(Error::shape(format!(
+                "quant: activations have {} rows x {cols}, expected {tokens}",
+                x.rows()
+            )));
+        }
+        check_matmul(x.data.len(), out.len(), self.len(), tokens, rows, cols)?;
+        let mut acc = vec![0i32; tokens * rows];
+        self.matmul_i8(&x.data, &mut acc, tokens, rows, cols)?;
+        for t in 0..tokens {
+            let scale = x.scales[t] * self.scale;
+            for r in 0..rows {
+                out[t * rows + r] = acc[t * rows + r] as f32 * scale;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// INT4 に対称量子化した列（2 値パック）。
@@ -155,6 +211,64 @@ impl QuantizedI4 {
             }
         }
         Ok(())
+    }
+}
+
+/// 行ごとのスケールを持つ INT8 活性。
+///
+/// 活性は行（トークン）ごとに値域が違うため、行単位でスケールを持つ。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantizedRows {
+    /// 量子化値（行優先）。
+    pub data: Vec<i8>,
+    /// 行ごとの復元スケール。
+    pub scales: Vec<f32>,
+    /// 行あたりの要素数。
+    pub cols: usize,
+}
+
+impl QuantizedRows {
+    /// `x[rows, cols]` を行ごとに対称量子化する。
+    pub fn quantize(x: &[f32], rows: usize, cols: usize) -> Result<Self> {
+        if rows == 0 || cols == 0 {
+            return Err(Error::invalid_argument(
+                "quant: rows and cols must be greater than 0",
+            ));
+        }
+        if x.len() != rows * cols {
+            return Err(Error::shape(format!(
+                "quant: input has {} values, expected {} for {rows}x{cols}",
+                x.len(),
+                rows * cols
+            )));
+        }
+        let mut data = Vec::with_capacity(x.len());
+        let mut scales = Vec::with_capacity(rows);
+        for row in x.chunks(cols) {
+            let scale = symmetric_scale(row, QuantizedI8::QMAX)?;
+            scales.push(scale);
+            for &v in row {
+                data.push((v / scale).round().clamp(-127.0, 127.0) as i8);
+            }
+        }
+        Ok(Self { data, scales, cols })
+    }
+
+    /// 行数。
+    pub fn rows(&self) -> usize {
+        self.scales.len()
+    }
+
+    /// 復元した `f32` 列（行優先）。
+    pub fn dequantize(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.data.len());
+        for (row, chunk) in self.data.chunks(self.cols).enumerate() {
+            let scale = self.scales[row];
+            for &q in chunk {
+                out.push(f32::from(q) * scale);
+            }
+        }
+        out
     }
 }
 
@@ -346,5 +460,69 @@ mod tests {
             len: 12,
         };
         assert!(broken.matmul(&x, &mut out, 2, 4, 3).is_err());
+    }
+
+    #[test]
+    fn rows_quantize_per_row_and_roundtrip() {
+        let x = [0.0f32, 0.0, 0.0, 1.0, -2.0, 0.5];
+        let q = QuantizedRows::quantize(&x, 2, 3).unwrap();
+        assert_eq!(q.rows(), 2);
+        assert_eq!(q.cols, 3);
+        assert_eq!(q.scales[0], 1.0);
+        assert!((q.scales[1] - 2.0 / 127.0).abs() < 1e-9);
+        let back = q.dequantize();
+        for (a, b) in x.iter().zip(back.iter()) {
+            assert!((a - b).abs() <= q.scales.iter().copied().fold(0.0, f32::max) / 2.0);
+        }
+        assert_eq!(back.len(), 6);
+    }
+
+    #[test]
+    fn rows_reject_bad_shapes_and_non_finite() {
+        assert!(QuantizedRows::quantize(&[0.0; 5], 2, 3).is_err());
+        assert!(QuantizedRows::quantize(&[0.0; 6], 0, 3).is_err());
+        assert!(QuantizedRows::quantize(&[0.0, f32::NAN, 0.0], 1, 3).is_err());
+    }
+
+    #[test]
+    fn int8_matmul_accumulates_in_i32() {
+        let w = QuantizedI8 {
+            data: vec![1, -2, 3, 4, 5, -6],
+            scale: 0.5,
+        };
+        let x: [i8; 6] = [2, 3, -4, -1, 0, 2];
+        let mut out = vec![0i32; 4];
+        w.matmul_i8(&x, &mut out, 2, 2, 3).unwrap();
+        // [2,3,-4] · [1,-2,3] = 2-6-12 = -16、[4,5,-6] 側は 8+15+24 = 47
+        // [-1,0,2] · [1,-2,3] = -1+0+6 = 5、[4,5,-6] 側は -4+0-12 = -16
+        assert_eq!(out, vec![-16, 47, 5, -16]);
+    }
+
+    #[test]
+    fn activation_matmul_matches_dequantized_reference() {
+        let weights: Vec<f32> = (0..12).map(|i| (i as f32) * 0.1 - 0.5).collect();
+        let w = QuantizedI8::quantize(&weights).unwrap();
+        let x: Vec<f32> = (0..6).map(|i| (i as f32) * 0.25 - 0.75).collect();
+        let a = QuantizedRows::quantize(&x, 2, 3).unwrap();
+        let mut out = vec![0.0f32; 8];
+        w.matmul_activations(&a, &mut out, 2, 4).unwrap();
+        let want = reference(&a.dequantize(), &w.dequantize(), 2, 4, 3);
+        for (got, want) in out.iter().zip(want.iter()) {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn activation_matmul_rejects_bad_shapes() {
+        let w = QuantizedI8::quantize(&[0.5; 12]).unwrap();
+        let a = QuantizedRows::quantize(&[0.25; 6], 2, 3).unwrap();
+        let mut out = vec![0.0f32; 8];
+        // 行数不一致。
+        assert!(w.matmul_activations(&a, &mut out, 3, 4).is_err());
+        // 出力長不一致。
+        assert!(w.matmul_activations(&a, &mut [0.0f32; 7], 2, 4).is_err());
+        // 重みと cols の不一致。
+        let b = QuantizedRows::quantize(&[0.25; 8], 2, 4).unwrap();
+        assert!(w.matmul_activations(&b, &mut out, 2, 4).is_err());
     }
 }

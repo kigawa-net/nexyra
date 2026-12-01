@@ -28,10 +28,11 @@
 - 単体テスト 48 件（SIMD 追加後は backend-cpu 31 件）
 - 対称量子化（`QuantizedI8` / `QuantizedI4`。テンソルごとのスケール、INT4 は 2 値パック）
 - 重みのみ量子化した行列積（`QuantizedI8::matmul` / `QuantizedI4::matmul`、f32 活性 × 整数重み）
+- 行ごとの活性量子化（`QuantizedRows`）と INT8 × INT8 → i32 累積（`matmul_i8` / `matmul_activations`）
 
 未着手（完了条件の外のフォローアップ）:
 
-- 活性化の on-the-fly 量子化とキャリブレーション、量子化カーネルの SIMD 化
+- キャリブレーション、量子化カーネルの SIMD 化
 - Kernel Fusion
 - ベンチマークの自動化（現在は `matmul_bench` を手動実行）
 
