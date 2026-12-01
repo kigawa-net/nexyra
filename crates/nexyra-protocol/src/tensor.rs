@@ -262,6 +262,153 @@ pub fn send_tensor_acked_retry(
     )
 }
 
+/// AIMD（加算増加・乗算減少）の輻輳ウィンドウ。
+///
+/// ACK ごとに増やし、タイムアウトで半減させる。ウィンドウはチャンク数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CongestionWindow {
+    min: usize,
+    max: usize,
+    current: usize,
+    ssthresh: usize,
+}
+
+impl CongestionWindow {
+    /// `min <= initial <= max` を要求する。`min` は 1 以上。
+    pub fn new(initial: usize, min: usize, max: usize) -> Result<Self> {
+        if min == 0 {
+            return Err(Error::invalid_argument(
+                "congestion: min must be greater than 0",
+            ));
+        }
+        if max < min {
+            return Err(Error::invalid_argument(
+                "congestion: max must be at least min",
+            ));
+        }
+        if initial < min || initial > max {
+            return Err(Error::invalid_argument(
+                "congestion: initial must be in min..=max",
+            ));
+        }
+        Ok(Self {
+            min,
+            max,
+            current: initial,
+            ssthresh: max,
+        })
+    }
+
+    /// 現在のウィンドウ（チャンク数）。
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    /// スロースタートの閾値。
+    pub fn ssthresh(&self) -> usize {
+        self.ssthresh
+    }
+
+    /// ACK を受けた。閾値未満なら倍、以上なら +1。
+    pub fn on_ack(&mut self) {
+        if self.current < self.ssthresh {
+            self.current = self.current.saturating_mul(2).min(self.max);
+        } else {
+            self.current = self.current.saturating_add(1).min(self.max);
+        }
+    }
+
+    /// タイムアウトした。閾値を半分にし、ウィンドウを最小へ戻す。
+    pub fn on_timeout(&mut self) {
+        self.ssthresh = (self.current / 2).max(self.min);
+        self.current = self.min;
+    }
+}
+
+/// 輻輳ウィンドウを適応させながらテンソルを送る。
+///
+/// [`send_tensor_acked_retry`] と同じ再送を行うが、未 ACK の許容数は
+/// `cwnd` の現在値を使い、ACK で増やしタイムアウトで減らす。
+pub fn send_tensor_acked_adaptive(
+    mux: &mut MuxConnection,
+    stream: u32,
+    meta: &TensorMeta,
+    data: &[u8],
+    cwnd: &mut CongestionWindow,
+    timeout: Duration,
+    max_retries: u32,
+) -> Result<()> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_argument(
+            "tensor: timeout must be greater than 0",
+        ));
+    }
+    if data.len() as u64 != meta.data_len {
+        return Err(Error::shape(format!(
+            "tensor: meta says {} bytes, got {}",
+            meta.data_len,
+            data.len()
+        )));
+    }
+    mux.send(stream, MessageType::TensorMeta, meta.encode()?)?;
+    let chunks = if data.is_empty() {
+        1
+    } else {
+        data.len().div_ceil(meta.chunk_size as usize)
+    };
+    mux.set_read_timeout(Some(timeout))?;
+    let result = (|| -> Result<()> {
+        let mut sent = 0usize;
+        let mut acked = 0usize;
+        let mut retries = 0u32;
+        while acked < chunks {
+            let window = cwnd.current();
+            while sent < chunks && sent - acked < window {
+                send_chunk(mux, stream, meta, data, chunks, sent)?;
+                sent += 1;
+            }
+            let frame = match mux.recv(stream) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    if retries < max_retries {
+                        retries += 1;
+                        cwnd.on_timeout();
+                        for index in acked..sent {
+                            send_chunk(mux, stream, meta, data, chunks, index)?;
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if frame.kind != MessageType::TensorAck {
+                return Err(Error::invalid_argument(format!(
+                    "tensor: expected ack, got {:?}",
+                    frame.kind
+                )));
+            }
+            let mut pos = 0;
+            let ack = get_u32(&frame.payload, &mut pos)? as usize;
+            if pos != frame.payload.len() {
+                return Err(Error::invalid_argument("tensor: trailing bytes in ack"));
+            }
+            if ack >= chunks {
+                return Err(Error::invalid_argument(format!(
+                    "tensor: invalid ack {ack}"
+                )));
+            }
+            if ack < acked {
+                continue;
+            }
+            acked = ack + 1;
+            cwnd.on_ack();
+        }
+        Ok(())
+    })();
+    let _ = mux.set_read_timeout(None);
+    result
+}
+
 fn send_chunk(
     mux: &mut MuxConnection,
     stream: u32,
@@ -592,5 +739,93 @@ mod tests {
         let result = send_tensor_acked_retry(&mut a, 1, &m, &data, 2, Duration::from_millis(20), 1);
         assert!(result.is_err());
         peer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod congestion_tests {
+    use super::*;
+    use crate::mux::MuxConnection;
+    use crate::Connection;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn pair() -> (MuxConnection, MuxConnection) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            MuxConnection::new(
+                Connection::connect(&addr.to_string(), Duration::from_secs(5)).unwrap(),
+            )
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let server = MuxConnection::new(Connection::new(stream).unwrap());
+        (client.join().unwrap(), server)
+    }
+
+    #[test]
+    fn window_grows_and_backs_off() {
+        let mut cwnd = CongestionWindow::new(1, 1, 8).unwrap();
+        assert_eq!(cwnd.current(), 1);
+        cwnd.on_ack();
+        assert_eq!(cwnd.current(), 2);
+        cwnd.on_ack();
+        assert_eq!(cwnd.current(), 4);
+        cwnd.on_ack();
+        assert_eq!(cwnd.current(), 8);
+        cwnd.on_ack();
+        assert_eq!(cwnd.current(), 8);
+
+        cwnd.on_timeout();
+        assert_eq!(cwnd.current(), 1);
+        assert_eq!(cwnd.ssthresh(), 4);
+        cwnd.on_ack();
+        cwnd.on_ack();
+        assert_eq!(cwnd.current(), 4);
+        // 閾値に達したら +1 ずつ。
+        cwnd.on_ack();
+        assert_eq!(cwnd.current(), 5);
+    }
+
+    #[test]
+    fn rejects_bad_window_bounds() {
+        assert!(CongestionWindow::new(1, 0, 4).is_err());
+        assert!(CongestionWindow::new(1, 4, 2).is_err());
+        assert!(CongestionWindow::new(0, 1, 4).is_err());
+        assert!(CongestionWindow::new(9, 1, 4).is_err());
+    }
+
+    #[test]
+    fn adaptive_send_and_receive() {
+        let (mut a, mut b) = pair();
+        let data: Vec<u8> = (0..5000).map(|i| (i * 7 % 251) as u8).collect();
+        let meta = TensorMeta {
+            name: "w".into(),
+            dtype: 0,
+            shape: vec![5000],
+            data_len: data.len() as u64,
+            chunk_size: 500,
+        };
+        let mut cwnd = CongestionWindow::new(2, 1, 8).unwrap();
+        let expected_meta = meta.clone();
+        let expected_data = data.clone();
+        let handle = thread::spawn(move || {
+            send_tensor_acked_adaptive(
+                &mut a,
+                1,
+                &meta,
+                &data,
+                &mut cwnd,
+                Duration::from_secs(5),
+                3,
+            )
+            .unwrap();
+            cwnd.current()
+        });
+        let (got_meta, got) = recv_tensor_acked(&mut b, 1).unwrap();
+        let current = handle.join().unwrap();
+        assert_eq!(got_meta, expected_meta);
+        assert_eq!(got, expected_data);
+        assert!(current >= 1);
     }
 }
