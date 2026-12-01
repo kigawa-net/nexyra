@@ -11,7 +11,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
+use nexyra_graph::{Graph, NodeId};
+use nexyra_neural::Linear;
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-router";
@@ -46,6 +49,78 @@ impl RouterConfig {
             ));
         }
         Ok(())
+    }
+}
+
+/// 学習済みのゲート（`Linear`）を持つ Router。
+///
+/// `logits` はゲートの出力 `[tokens, experts]`。`routing` はその値を読み取って
+/// [`route`] を適用し、ルーティング結果と logits ノードを返す。
+#[derive(Debug, Clone)]
+pub struct Router {
+    gate: Linear,
+    config: RouterConfig,
+}
+
+impl Router {
+    /// `hidden` 次元の入力から `experts` 個の logits を出すゲートを初期化する。
+    pub fn init(graph: &mut Graph, hidden: usize, config: RouterConfig, seed: u64) -> Result<Self> {
+        config.validate()?;
+        if hidden == 0 {
+            return Err(Error::invalid_argument(
+                "router: hidden must be greater than 0",
+            ));
+        }
+        let gate = Linear::init_no_bias(graph, hidden, config.experts, seed)?;
+        Ok(Self { gate, config })
+    }
+
+    /// 設定。
+    pub fn config(&self) -> &RouterConfig {
+        &self.config
+    }
+
+    /// ゲート。
+    pub fn gate(&self) -> &Linear {
+        &self.gate
+    }
+
+    /// 学習対象のパラメータ（ゲートの重み）。
+    pub fn params(&self) -> Vec<NodeId> {
+        self.gate.params()
+    }
+
+    /// `x[tokens, hidden]` からゲート logits `[tokens, experts]` を計算する。
+    pub fn logits(&self, graph: &mut Graph, be: &impl Backend, x: NodeId) -> Result<NodeId> {
+        self.gate.forward(graph, be, x)
+    }
+
+    /// ゲート logits を計算し、トークンごとの top-k を返す。
+    ///
+    /// `x` は `[tokens, hidden]` で、`hidden` は初期化時の次元と一致すること。
+    pub fn routing(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+    ) -> Result<(Routing, NodeId)> {
+        let input = graph.value(x)?;
+        let dims = input.shape().dims();
+        if dims.len() != 2 || dims[1] != self.gate.in_features() {
+            return Err(Error::shape(format!(
+                "router: expected [tokens, {}], got {dims:?}",
+                self.gate.in_features()
+            )));
+        }
+        let tokens = dims[0];
+        if tokens == 0 {
+            return Err(Error::invalid_argument(
+                "router: tokens must be greater than 0",
+            ));
+        }
+        let logits = self.logits(graph, be, x)?;
+        let routing = route(&graph.value(logits)?.to_vec(), tokens, &self.config)?;
+        Ok((routing, logits))
     }
 }
 
@@ -268,6 +343,8 @@ impl DepthPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexyra_backend_cpu::CpuBackend;
+    use nexyra_tensor::{Shape, Tensor};
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 1e-6
@@ -375,5 +452,47 @@ mod tests {
         assert!(policy.choose_depth(f32::NAN, 10.0).is_err());
         assert!(policy.choose_depth(0.5, -1.0).is_err());
         assert!(policy.choose_depth(0.5, f32::INFINITY).is_err());
+    }
+
+    fn tensor(dims: &[usize], data: Vec<f32>) -> Tensor {
+        Tensor::from_vec(Shape::new(dims.to_vec()).unwrap(), data).unwrap()
+    }
+
+    #[test]
+    fn learned_gate_routes_tokens() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(4, 2).unwrap();
+        let router = Router::init(&mut graph, 8, config.clone(), 7).unwrap();
+        let x = graph.leaf(
+            tensor(
+                &[3, 8],
+                (0..24).map(|i| (i as f32) * 0.1).collect::<Vec<_>>(),
+            ),
+            false,
+        );
+        let (routing, logits) = router.routing(&mut graph, &be, x).unwrap();
+        assert_eq!(routing.tokens, 3);
+        assert_eq!(routing.experts, 4);
+        assert_eq!(routing.assignments.len(), 3);
+        assert_eq!(routing.load.iter().sum::<usize>(), 6);
+        assert_eq!(graph.value(logits).unwrap().shape().dims(), &[3, 4]);
+        assert_eq!(router.params().len(), 1);
+    }
+
+    #[test]
+    fn learned_gate_rejects_bad_shapes() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let config = RouterConfig::new(4, 2).unwrap();
+        let router = Router::init(&mut graph, 8, config, 7).unwrap();
+
+        let wrong = graph.leaf(tensor(&[2, 4], vec![0.0; 8]), false);
+        assert!(router.routing(&mut graph, &be, wrong).is_err());
+
+        let rank1 = graph.leaf(tensor(&[8], vec![0.0; 8]), false);
+        assert!(router.routing(&mut graph, &be, rank1).is_err());
+
+        assert!(Router::init(&mut graph, 0, RouterConfig::new(2, 1).unwrap(), 1).is_err());
     }
 }

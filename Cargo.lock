@@ -212,8 +212,12 @@ dependencies = [
 name = "nexyra-router"
 version = "0.1.0"
 dependencies = [
+ "nexyra-backend-cpu",
+ "nexyra-compute",
  "nexyra-core",
+ "nexyra-graph",
  "nexyra-neural",
+ "nexyra-tensor",
 ]
 
 [[package]]

@@ -14,3 +14,9 @@ workspace = true
 [dependencies]
 nexyra-core.workspace = true
 nexyra-neural.workspace = true
+nexyra-graph.workspace = true
+nexyra-compute.workspace = true
+
+[dev-dependencies]
+nexyra-backend-cpu.workspace = true
+nexyra-tensor.workspace = true

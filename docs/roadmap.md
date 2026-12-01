@@ -216,6 +216,8 @@
 
 - Neural Router のルーティング計算（`RouterConfig` / `route`。softmax → top-k →
   再正規化、同値は Expert 番号の小さい方）と負荷分散損失
+- 学習済みゲート付き Router（`Router::init/logits/routing`。`neural::Linear` の
+  `[tokens, hidden] → [tokens, experts]` を top-k に変換）
 - 動的計算深度（`DepthPolicy::choose_depth`。難易度と計算予算からステップ数を決定）
 
 未着手:
