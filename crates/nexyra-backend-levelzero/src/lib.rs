@@ -7,8 +7,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod compute;
 pub mod ffi;
 
+pub use compute::add;
 pub use ffi::LevelZero;
 
 /// クレート名。

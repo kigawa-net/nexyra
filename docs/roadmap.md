@@ -151,8 +151,9 @@
 **成果物**
 
 - Vulkan Compute バックエンド（デバイス列挙・バッファ・パイプライン）
-- Level Zero のローダとデバイス列挙（`nexyra-backend-levelzero`。`libze_loader` を dlopen。
-  カーネル実行は未実装）
+- Level Zero のローダとデバイス列挙（`nexyra-backend-levelzero`。`libze_loader` を dlopen）
+- Level Zero の要素加算（`levelzero::add`。共有メモリ・SPIR-V モジュール・計算キューで起動。
+  ドライバが無い環境は `Unsupported` にフォールバック）
 - HIP のローダとデバイス列挙（`nexyra-backend-hip`。`libamdhip64` を dlopen。
   カーネル実行は未実装）
 - SPIR-V カーネル（`kernels/vulkan/`）
