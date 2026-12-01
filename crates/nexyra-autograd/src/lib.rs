@@ -65,6 +65,8 @@ pub enum Op {
     LayerNorm,
     /// 行の収集（埋め込み引き）。
     GatherRows,
+    /// 行の加算（scatter-add）。入力は `[base, src]`。
+    ScatterAddRows,
     /// SiLU（`x * sigmoid(x)`）。
     Silu,
     /// 平均交差エントロピー（スカラー形状 `[]`）。

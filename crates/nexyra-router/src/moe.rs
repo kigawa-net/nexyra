@@ -71,6 +71,60 @@ impl Moe {
         self.gate.forward(graph, be, x)
     }
 
+    /// dispatch/combine 版の forward。選ばれたトークンだけを各 Expert に渡す。
+    ///
+    /// [`Self::forward`] と同じ結果を返すが、Expert ごとに `gather_rows` で
+    /// トークンを集め、`scatter_add_rows` で元の位置へ戻す。計算量は
+    /// 「Expert 数 × 全トークン」ではなく「Expert 数 × 割り当てトークン数」になる。
+    pub fn forward_dispatched(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+    ) -> Result<(NodeId, Routing, NodeId)> {
+        let dims = graph.value(x)?.shape().dims().to_vec();
+        if dims.len() != 2 || dims[1] != self.hidden {
+            return Err(Error::shape(format!(
+                "moe: expected [tokens, {}], got {dims:?}",
+                self.hidden
+            )));
+        }
+        let tokens = dims[0];
+        let logits = self.logits(graph, be, x)?;
+        let routing = route(&graph.value(logits)?.to_vec(), tokens, &self.config)?;
+
+        let zero = graph.leaf(
+            Tensor::from_vec(
+                Shape::new(vec![tokens, self.hidden])?,
+                vec![0.0; tokens * self.hidden],
+            )?,
+            false,
+        );
+        let mut out = zero;
+        for (e, expert) in self.experts.iter().enumerate() {
+            let mut ids: Vec<u32> = Vec::new();
+            let mut weights: Vec<f32> = Vec::new();
+            for (t, scores) in routing.assignments.iter().enumerate() {
+                if let Some(score) = scores.iter().find(|s| s.expert == e) {
+                    ids.push(t as u32);
+                    weights.extend(vec![score.weight; self.hidden]);
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let rows = graph.gather_rows(be, x, &ids)?;
+            let y = expert.forward(graph, be, rows)?;
+            let w = graph.leaf(
+                Tensor::from_vec(Shape::new(vec![ids.len(), self.hidden])?, weights)?,
+                false,
+            );
+            let scaled = graph.mul(be, y, w)?;
+            out = graph.scatter_add_rows(be, out, &ids, scaled)?;
+        }
+        Ok((out, routing, logits))
+    }
+
     /// `x[tokens, hidden]` → `[tokens, hidden]`。
     ///
     /// 戻り値は（出力, ルーティング, logits）。logits は補助損失に使う。
@@ -207,6 +261,32 @@ mod tests {
             }
         }
         assert!(seen > 0);
+    }
+
+    #[test]
+    fn dispatched_matches_dense() {
+        let be = CpuBackend::new();
+        let mut graph = Graph::new();
+        let moe = Moe::init(&mut graph, 8, RouterConfig::new(3, 2).unwrap(), 11).unwrap();
+        let x = graph.leaf(
+            tensor(&[4, 8], (0..32).map(|i| (i as f32) * 0.05 - 0.8).collect()),
+            false,
+        );
+        let (dense, _, _) = moe.forward(&mut graph, &be, x).unwrap();
+        let (dispatched, routing, _) = moe.forward_dispatched(&mut graph, &be, x).unwrap();
+        assert_eq!(routing.tokens, 4);
+        let a = graph.value(dense).unwrap().to_vec();
+        let b = graph.value(dispatched).unwrap().to_vec();
+        for (p, q) in a.iter().zip(b.iter()) {
+            assert!((p - q).abs() < 1e-6, "{p} vs {q}");
+        }
+
+        graph.backward(&be, dispatched).unwrap();
+        for p in moe.params() {
+            if let Some(g) = graph.grad(p) {
+                assert!(g.to_vec().iter().all(|v| v.is_finite()));
+            }
+        }
     }
 
     #[test]

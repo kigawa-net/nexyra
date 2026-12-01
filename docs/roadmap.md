@@ -225,19 +225,21 @@
 - 動的計算深度（`DepthPolicy::choose_depth`。難易度と計算予算からステップ数を決定）
 - Expert 混合層（`Moe`。ゲート top-k の重み付きで全 Expert を同一デバイスで計算。
   出力からゲートへの勾配は流れないため、ゲートは `aux_loss` で学習する）
+- dispatch/combine（`Moe::forward_dispatched`。`gather_rows` で Expert ごとにトークンを集め、
+  `scatter_add_rows` で戻す。`scatter_add_rows` は autograd の演算として追加）
 
 未着手:
 
 - 学習済みゲート（Linear）との接続
 - 動的計算深度（入力難易度・計算予算に応じた反復）
-- Expert の分散配置（dispatch/combine）とモジュール単位の学習
+- ランク間の Expert 配置とトークン転送、モジュール単位の学習
 - モジュール単位の学習と潜在表現の整合性チェック
 
 **成果物**
 
 - Neural Router によるモジュール選択
 - 動的な計算深度（入力難易度・計算予算に応じた反復）
-- Expert の分散配置（dispatch/combine）とモジュール単位の学習
+- ランク間の Expert 配置とトークン転送、モジュール単位の学習
 - モジュール単位の学習と整合性チェック
 
 **完了条件**

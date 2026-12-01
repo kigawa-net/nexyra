@@ -328,3 +328,45 @@ fn truncate_drops_aux() {
     g.backward(&be, s).unwrap();
     assert_eq!(grad_vec(&g, x), vec![3., 3.]);
 }
+
+#[test]
+fn scatter_add_rows_forward_and_grad() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let base = g.leaf(t(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), true);
+    let src = g.leaf(t(&[3, 2], &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]), true);
+    let out = g.scatter_add_rows(&be, base, &[0, 2, 0], src).unwrap();
+    // 行 0 に 2 回加算される。
+    assert_eq!(
+        g.value(out).unwrap().to_vec(),
+        vec![61.0, 82.0, 3.0, 4.0, 35.0, 46.0]
+    );
+
+    let c = g.leaf(t(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), false);
+    let weighted = g.mul(&be, out, c).unwrap();
+    let loss = g.sum_all(&be, weighted).unwrap();
+    g.backward(&be, loss).unwrap();
+    // base へは上流の勾配そのまま。
+    assert_eq!(grad_vec(&g, base), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    // src へは indices 行の gather。
+    assert_eq!(grad_vec(&g, src), vec![1.0, 2.0, 5.0, 6.0, 1.0, 2.0]);
+}
+
+#[test]
+fn scatter_add_rows_rejects_bad_shapes() {
+    let be = CpuBackend::new();
+    let mut g = Graph::new();
+    let base = g.leaf(t(&[2, 2], &[0.0; 4]), false);
+    let src = g.leaf(t(&[3, 2], &[0.0; 6]), false);
+    // src の行数と indices が違う。
+    assert!(g.scatter_add_rows(&be, base, &[0, 1], src).is_err());
+    // 列数が違う。
+    let narrow = g.leaf(t(&[1, 1], &[0.0]), false);
+    assert!(g.scatter_add_rows(&be, base, &[0], narrow).is_err());
+    // 範囲外。
+    let one = g.leaf(t(&[1, 2], &[0.0; 2]), false);
+    assert!(matches!(
+        g.scatter_add_rows(&be, base, &[2], one),
+        Err(Error::IndexOutOfBounds { .. })
+    ));
+}

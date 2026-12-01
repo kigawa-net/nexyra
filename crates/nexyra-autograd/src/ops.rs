@@ -170,6 +170,58 @@ impl Graph {
         Ok(id)
     }
 
+    /// `src` の行を `base` の `indices` 行へ加算する（scatter-add）。
+    ///
+    /// `base` は `[rows, cols]`、`src` は `[indices.len(), cols]`。
+    /// 同じ行を複数回指定すると加算が重なる。逆伝播は
+    /// `base` へはそのまま、`src` へは `indices` 行の gather。
+    pub fn scatter_add_rows(
+        &mut self,
+        _backend: &impl Backend,
+        base: NodeId,
+        indices: &[u32],
+        src: NodeId,
+    ) -> Result<NodeId> {
+        let (vb, vs) = (&self.node(base)?.value, &self.node(src)?.value);
+        let (rows, cols) = require_rank2("scatter_add_rows base", vb)?;
+        let (n, src_cols) = require_rank2("scatter_add_rows src", vs)?;
+        if src_cols != cols {
+            return Err(Error::shape(format!(
+                "scatter_add_rows: base has {cols} cols, src has {src_cols}"
+            )));
+        }
+        if n != indices.len() {
+            return Err(Error::shape(format!(
+                "scatter_add_rows: src has {n} rows, expected {}",
+                indices.len()
+            )));
+        }
+        let s = vs.to_vec();
+        let mut out = vb.to_vec();
+        let mut idx = Vec::with_capacity(indices.len());
+        for (k, &i) in indices.iter().enumerate() {
+            let i = i as usize;
+            if i >= rows {
+                return Err(Error::IndexOutOfBounds {
+                    index: i,
+                    len: rows,
+                });
+            }
+            for (d, v) in out[i * cols..(i + 1) * cols]
+                .iter_mut()
+                .zip(&s[k * cols..(k + 1) * cols])
+            {
+                *d += v;
+            }
+            idx.push(i);
+        }
+        let value = make(&[rows, cols], out)?;
+        let rg = self.any_grad(&[base, src]);
+        let id = self.push(Op::ScatterAddRows, vec![base, src], value, rg);
+        self.aux.insert(id, Aux::Indices(idx));
+        Ok(id)
+    }
+
     /// SiLU（`x * sigmoid(x)`）。
     pub fn silu(&mut self, backend: &impl Backend, a: NodeId) -> Result<NodeId> {
         let va = &self.node(a)?.value;
@@ -331,6 +383,19 @@ impl Graph {
                     }
                 }
                 vec![(inp(0), make(&[vocab, hidden], dt)?)]
+            }
+            Op::ScatterAddRows => {
+                let (rows, hidden) = require_rank2("scatter_add_rows", val(0))?;
+                let idx = indices()?;
+                let mut ds = vec![0.0; idx.len() * hidden];
+                for (k, &i) in idx.iter().enumerate() {
+                    ds[k * hidden..(k + 1) * hidden]
+                        .copy_from_slice(&gd[i * hidden..(i + 1) * hidden]);
+                }
+                vec![
+                    (inp(0), make(&[rows, hidden], gd.clone())?),
+                    (inp(1), make(&[idx.len(), hidden], ds)?),
+                ]
             }
             Op::Silu => {
                 let dx: Vec<f32> = val(0)
