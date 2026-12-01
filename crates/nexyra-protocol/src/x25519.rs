@@ -14,18 +14,18 @@ const P: [u64; 4] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct U256([u64; 4]);
+pub(crate) struct U256(pub(crate) [u64; 4]);
 
 impl U256 {
-    fn zero() -> Self {
+    pub(crate) fn zero() -> Self {
         U256([0; 4])
     }
 
-    fn one() -> Self {
+    pub(crate) fn one() -> Self {
         U256([1, 0, 0, 0])
     }
 
-    fn from_bytes(b: &[u8; 32]) -> Self {
+    pub(crate) fn from_bytes(b: &[u8; 32]) -> Self {
         let mut w = [0u64; 4];
         for (i, limb) in w.iter_mut().enumerate() {
             let mut buf = [0u8; 8];
@@ -36,7 +36,7 @@ impl U256 {
         U256(w)
     }
 
-    fn to_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
         for (i, limb) in self.0.iter().enumerate() {
             out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
@@ -44,7 +44,7 @@ impl U256 {
         out
     }
 
-    fn cmp(&self, other: &U256) -> core::cmp::Ordering {
+    pub(crate) fn cmp(&self, other: &U256) -> core::cmp::Ordering {
         for i in (0..4).rev() {
             if self.0[i] != other.0[i] {
                 return self.0[i].cmp(&other.0[i]);
@@ -53,7 +53,7 @@ impl U256 {
         core::cmp::Ordering::Equal
     }
 
-    fn sub_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
+    pub(crate) fn sub_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
         let mut out = [0u64; 4];
         let mut borrow = 0u64;
         for ((o, &ai), &bi) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
@@ -65,7 +65,7 @@ impl U256 {
         (out, borrow != 0)
     }
 
-    fn add(&self, other: &U256) -> U256 {
+    pub(crate) fn add(&self, other: &U256) -> U256 {
         let mut out = [0u64; 4];
         let mut carry = 0u64;
         for ((o, &a), &b) in out.iter_mut().zip(self.0.iter()).zip(other.0.iter()) {
@@ -82,7 +82,7 @@ impl U256 {
         r.reduce()
     }
 
-    fn add_small(&self, k: u64) -> U256 {
+    pub(crate) fn add_small(&self, k: u64) -> U256 {
         let mut out = self.0;
         let mut carry = k as u128;
         for limb in out.iter_mut() {
@@ -96,7 +96,7 @@ impl U256 {
         U256(out)
     }
 
-    fn sub(&self, other: &U256) -> U256 {
+    pub(crate) fn sub(&self, other: &U256) -> U256 {
         let (d, borrow) = Self::sub_raw(&self.0, &other.0);
         if borrow {
             // d = a - b + 2^256 ≡ a - b + 38 なので、p - 38 を足して a - b + p にする。
@@ -108,7 +108,7 @@ impl U256 {
         }
     }
 
-    fn reduce(self) -> U256 {
+    pub(crate) fn reduce(self) -> U256 {
         let mut r = self;
         while r.cmp(&U256(P)) != core::cmp::Ordering::Less {
             let (d, _) = Self::sub_raw(&r.0, &P);
@@ -117,7 +117,7 @@ impl U256 {
         r
     }
 
-    fn mul(&self, other: &U256) -> U256 {
+    pub(crate) fn mul(&self, other: &U256) -> U256 {
         let a = &self.0;
         let b = &other.0;
         let mut t = [0u64; 8];
@@ -158,15 +158,19 @@ impl U256 {
         U256(lo).reduce()
     }
 
-    fn square(&self) -> U256 {
+    pub(crate) fn square(&self) -> U256 {
         self.mul(self)
     }
 
-    fn mul_small(&self, k: u64) -> U256 {
+    pub(crate) fn is_odd(&self) -> bool {
+        self.0[0] & 1 == 1
+    }
+
+    pub(crate) fn mul_small(&self, k: u64) -> U256 {
         self.mul(&U256([k, 0, 0, 0]))
     }
 
-    fn invert(&self) -> U256 {
+    pub(crate) fn invert(&self) -> U256 {
         // p - 2 = 2^255 - 21 のビットで平方・乗算を繰り返す。
         let mut exp = [0xFFu8; 32];
         exp[0] = 0xEB;
@@ -239,7 +243,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
 
-    fn hex32(s: &str) -> [u8; 32] {
+    pub(crate) fn hex32(s: &str) -> [u8; 32] {
         let s: String = s.split_whitespace().collect();
         let mut out = [0u8; 32];
         for (i, b) in out.iter_mut().enumerate() {
@@ -249,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc7748_vector_1() {
+    pub(crate) fn rfc7748_vector_1() {
         let k = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
         let u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
         let want = hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
@@ -257,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc7748_vector_2() {
+    pub(crate) fn rfc7748_vector_2() {
         let k = hex32("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
         let u = hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
         let want = hex32("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
@@ -265,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn base_point_matches_rfc() {
+    pub(crate) fn base_point_matches_rfc() {
         let k = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         let base = {
             let mut b = [0u8; 32];
@@ -277,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_secret_is_symmetric() {
+    pub(crate) fn shared_secret_is_symmetric() {
         let a = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         let b = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
         let mut base = [0u8; 32];
@@ -290,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_point() {
+    pub(crate) fn rejects_zero_point() {
         let k = [1u8; 32];
         let zero = [0u8; 32];
         assert!(x25519(&k, &zero).is_err());

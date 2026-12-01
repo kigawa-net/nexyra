@@ -120,6 +120,67 @@ pub fn handshake(
     })
 }
 
+/// 署名付きハンドシェイク。相手の署名鍵を検証してからセッションを作る。
+///
+/// 各側は `X25519 公開鍵 || Ed25519 公開鍵 || 署名`（32+32+64 バイト）を送る。
+/// 署名は `X25519 公開鍵 || Ed25519 公開鍵 || label` に対して行う。
+/// `expected_peer` を渡すと、相手の署名鍵が一致することを要求する（TOFU を避ける）。
+pub fn handshake_authenticated(
+    mux: &mut MuxConnection,
+    stream: u32,
+    secret: &[u8; 32],
+    signing_seed: &[u8; 32],
+    expected_peer: Option<&[u8; 32]>,
+    label: &[u8],
+) -> Result<(Session, [u8; 32])> {
+    let x_public = public_key(secret)?;
+    let ed_public = crate::ed25519::public_key(signing_seed);
+    let mut signed = Vec::with_capacity(64 + label.len());
+    signed.extend_from_slice(&x_public);
+    signed.extend_from_slice(&ed_public);
+    signed.extend_from_slice(label);
+    let signature = crate::ed25519::sign(signing_seed, &signed);
+
+    let mut payload = Vec::with_capacity(128);
+    payload.extend_from_slice(&x_public);
+    payload.extend_from_slice(&ed_public);
+    payload.extend_from_slice(&signature);
+    mux.send(stream, MessageType::Auth, payload)?;
+
+    let frame = mux.recv(stream)?;
+    if frame.kind != MessageType::Auth || frame.payload.len() != 128 {
+        return Err(Error::invalid_argument(
+            "handshake: authenticated auth frame must be 128 bytes",
+        ));
+    }
+    let peer_x: [u8; 32] = frame.payload[..32].try_into().expect("length checked");
+    let peer_ed: [u8; 32] = frame.payload[32..64].try_into().expect("length checked");
+    let peer_sig: [u8; 64] = frame.payload[64..].try_into().expect("length checked");
+    if let Some(expected) = expected_peer {
+        if expected != &peer_ed {
+            return Err(Error::invalid_argument(
+                "handshake: peer signing key does not match",
+            ));
+        }
+    }
+    let mut transcript = Vec::with_capacity(64 + label.len());
+    transcript.extend_from_slice(&peer_x);
+    transcript.extend_from_slice(&peer_ed);
+    transcript.extend_from_slice(label);
+    crate::ed25519::verify(&peer_ed, &transcript, &peer_sig)?;
+
+    let shared = x25519(secret, &peer_x)?;
+    let (key, nonce) = derive_session(&shared, label)?;
+    Ok((
+        Session {
+            key,
+            nonce,
+            counter: 0,
+        },
+        peer_ed,
+    ))
+}
+
 /// ハンドシェイクで受け取った鍵で、単発の AEAD 暗号化を行う。
 ///
 /// セッションを使わない簡単な用途向け。ノンスの再利用を避けるため、
@@ -197,6 +258,39 @@ mod tests {
         assert_eq!(sender.key(), session.key());
         // 2 テンソル × 2 チャンクずつ進んでいる。
         assert_eq!(sender.nonce(), session.nonce());
+    }
+
+    #[test]
+    fn authenticated_handshake_verifies_peer() {
+        let (mut a, mut b) = pair();
+        let seed_a = [0x11u8; 32];
+        let seed_b = [0x22u8; 32];
+        let ed_a = crate::ed25519::public_key(&seed_a);
+        let ed_b = crate::ed25519::public_key(&seed_b);
+        let ta = thread::spawn(move || {
+            handshake_authenticated(&mut a, 1, &[1u8; 32], &seed_a, Some(&ed_b), b"auth").unwrap()
+        });
+        let (sb, peer_a) =
+            handshake_authenticated(&mut b, 1, &[2u8; 32], &seed_b, Some(&ed_a), b"auth").unwrap();
+        let (sa, peer_b) = ta.join().unwrap();
+        assert_eq!(peer_a, ed_a);
+        assert_eq!(peer_b, ed_b);
+        assert_eq!(sa.key(), sb.key());
+    }
+
+    #[test]
+    fn authenticated_handshake_rejects_wrong_peer_key() {
+        let (mut a, mut b) = pair();
+        let seed_a = [0x33u8; 32];
+        let seed_b = [0x44u8; 32];
+        let ta = thread::spawn(move || {
+            let _ = handshake_authenticated(&mut a, 1, &[3u8; 32], &seed_a, None, b"auth");
+        });
+        // 相手の署名鍵が違うと拒否する。
+        let wrong = [0x55u8; 32];
+        let result = handshake_authenticated(&mut b, 1, &[4u8; 32], &seed_b, Some(&wrong), b"auth");
+        let _ = ta.join();
+        assert!(result.is_err());
     }
 
     #[test]

@@ -37,13 +37,16 @@ pub use tensor::{
 pub use transport::Connection;
 
 pub mod crypto;
+pub mod ed25519;
 pub mod handshake;
 pub mod sha256;
+pub mod sha512;
 pub mod x25519;
 
 pub use crypto::{decrypt, encrypt};
-pub use handshake::{handshake, public_key, Session};
+pub use handshake::{handshake, handshake_authenticated, public_key, Session};
 pub use sha256::{derive_session, sha256};
+pub use sha512::sha512;
 pub use x25519::x25519;
 
 /// クレート名。
