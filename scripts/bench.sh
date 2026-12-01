@@ -1,12 +1,28 @@
 #!/usr/bin/env bash
-# CPU / INT8 / Vulkan のマイクロベンチマークをまとめて実行する。
+# CPU / INT8 / GPU（Vulkan・Level Zero）のマイクロベンチマークをまとめて実行する。
 #
 # 使い方:
-#   ./scripts/bench.sh            # CPU と INT8
-#   ./scripts/bench.sh --vulkan   # Vulkan も実行（GPU とドライバが必要）
+#   ./scripts/bench.sh              # CPU と INT8
+#   ./scripts/bench.sh --vulkan     # Vulkan も実行（GPU とドライバが必要）
+#   ./scripts/bench.sh --levelzero  # Level Zero も実行（Intel GPU とドライバが必要）
+#   ./scripts/bench.sh --gpu        # Vulkan と Level Zero の両方
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+run_vulkan=false
+run_levelzero=false
+for arg in "$@"; do
+    case "$arg" in
+        --vulkan) run_vulkan=true ;;
+        --levelzero) run_levelzero=true ;;
+        --gpu) run_vulkan=true; run_levelzero=true ;;
+        *)
+            echo "error: unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 if ! command -v cargo >/dev/null 2>&1; then
     if [ -x "$HOME/.cargo/bin/cargo" ]; then
@@ -23,11 +39,18 @@ cargo run --release -p nexyra-backend-cpu --example matmul_bench_cpu
 echo "== CPU INT8 =="
 cargo run --release -p nexyra-backend-cpu --example int8_bench
 
-if [ "${1:-}" = "--vulkan" ]; then
+if $run_vulkan; then
     echo "== Vulkan matmul (f32) =="
     cargo run --release -p nexyra-backend-vulkan --example matmul_bench
     echo "== Vulkan add =="
     cargo run --release -p nexyra-backend-vulkan --example add_bench
     echo "== Vulkan add_batch =="
     cargo run --release -p nexyra-backend-vulkan --example add_batch_bench
+fi
+
+if $run_levelzero; then
+    echo "== Level Zero matmul (f32) =="
+    cargo run --release -p nexyra-backend-levelzero --example matmul_bench
+    echo "== Level Zero add =="
+    cargo run --release -p nexyra-backend-levelzero --example add_bench
 fi

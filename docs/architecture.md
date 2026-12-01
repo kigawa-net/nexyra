@@ -92,6 +92,7 @@ graph TD
     cuda --> kernel
     levelzero[nexyra-backend-levelzero] --> compute
     levelzero --> kernel
+    levelzero --> cpu
     hip[nexyra-backend-hip] --> compute
     hip --> kernel
 ```

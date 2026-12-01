@@ -1,10 +1,13 @@
 //! HIP（ROCm）のローダと最小の FFI。
 //!
-//! `libamdhip64.so` を `dlopen` し、`hipInit` とデバイス列挙だけを解決する。
-//! カーネル実行は未実装。ドライバが無い環境では `Error::Unsupported` を返す。
+//! `libamdhip64.so` を `dlopen` し、`hipInit`・デバイス列挙・メモリ転送に加えて、
+//! 外部の HSACO / fat binary を `hipModuleLoadData` で読み込み、
+//! `hipModuleLaunchKernel` で起動する。ドライバが無い環境では
+//! `Error::Unsupported` を返す。
 
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::transmute_copy;
+use std::ffi::CString;
 
 use nexyra_core::{Error, Result};
 
@@ -33,6 +36,24 @@ type HipMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
 type HipFree = unsafe extern "C" fn(*mut c_void) -> i32;
 type HipH2D = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i32;
 type HipD2H = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i32;
+type HipModuleLoadData = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> i32;
+type HipModuleUnload = unsafe extern "C" fn(*mut c_void) -> i32;
+type HipModuleGetFunction =
+    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32;
+type HipModuleLaunchKernel = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> i32;
+type HipDeviceSynchronize = unsafe extern "C" fn() -> i32;
 
 struct Fns {
     init: HipInit,
@@ -41,6 +62,11 @@ struct Fns {
     free: HipFree,
     h2d: HipH2D,
     d2h: HipD2H,
+    module_load_data: HipModuleLoadData,
+    module_unload: HipModuleUnload,
+    module_get_function: HipModuleGetFunction,
+    module_launch_kernel: HipModuleLaunchKernel,
+    device_synchronize: HipDeviceSynchronize,
 }
 
 /// `libamdhip64.so` を開いた HIP ランタイム。
@@ -84,6 +110,16 @@ impl Hip {
         let free: HipFree = unsafe { transmute_copy(&load(cstr!("hipFree"))?) };
         let h2d: HipH2D = unsafe { transmute_copy(&load(cstr!("hipMemcpyHtoD"))?) };
         let d2h: HipD2H = unsafe { transmute_copy(&load(cstr!("hipMemcpyDtoH"))?) };
+        let module_load_data: HipModuleLoadData =
+            unsafe { transmute_copy(&load(cstr!("hipModuleLoadData"))?) };
+        let module_unload: HipModuleUnload =
+            unsafe { transmute_copy(&load(cstr!("hipModuleUnload"))?) };
+        let module_get_function: HipModuleGetFunction =
+            unsafe { transmute_copy(&load(cstr!("hipModuleGetFunction"))?) };
+        let module_launch_kernel: HipModuleLaunchKernel =
+            unsafe { transmute_copy(&load(cstr!("hipModuleLaunchKernel"))?) };
+        let device_synchronize: HipDeviceSynchronize =
+            unsafe { transmute_copy(&load(cstr!("hipDeviceSynchronize"))?) };
         // SAFETY: 解決済みの関数ポインタ。フラグ 0 は既定。
         let r = unsafe { init(0) };
         if r != HIP_SUCCESS {
@@ -100,6 +136,11 @@ impl Hip {
                 free,
                 h2d,
                 d2h,
+                module_load_data,
+                module_unload,
+                module_get_function,
+                module_launch_kernel,
+                device_synchronize,
             },
         })
     }
@@ -181,6 +222,132 @@ impl Hip {
             Err(Error::Unsupported("hipInit failed"))
         }
     }
+
+    /// コードオブジェクト（HSACO / fat binary）をモジュールとして読み込む。
+    ///
+    /// `hipcc --genco` などで作った外部バイナリを渡す。返した [`Module`] は
+    /// `Hip` より先に破棄されること。
+    ///
+    /// # Safety
+    /// `image` は `hipModuleLoadData` が受け付ける有効なコードオブジェクトで
+    /// あること。壊れたバイト列を渡した場合の挙動はドライバに依存する。
+    pub unsafe fn load_module(&self, image: &[u8]) -> Result<Module<'_>> {
+        if image.is_empty() {
+            return Err(Error::invalid_argument("HIP module image is empty"));
+        }
+        let mut handle: *mut c_void = core::ptr::null_mut();
+        // SAFETY: image は呼び出し側が有効性を保証。handle は有効な出力先。
+        let r =
+            unsafe { (self.fns.module_load_data)(&mut handle, image.as_ptr().cast::<c_void>()) };
+        if r != HIP_SUCCESS || handle.is_null() {
+            return Err(Error::Unsupported("hipModuleLoadData failed"));
+        }
+        Ok(Module { hip: self, handle })
+    }
+
+    /// 既定ストリームを含む未完了の処理が終わるまで待つ。
+    pub fn synchronize(&self) -> Result<()> {
+        // SAFETY: 解決済みの関数ポインタ。
+        if unsafe { (self.fns.device_synchronize)() } == HIP_SUCCESS {
+            Ok(())
+        } else {
+            Err(Error::Unsupported("hipDeviceSynchronize failed"))
+        }
+    }
+}
+
+/// `hipModuleLoadData` で読み込んだコードオブジェクト。
+///
+/// [`Hip`] を借用している間だけ有効。Drop で `hipModuleUnload` する。
+pub struct Module<'a> {
+    hip: &'a Hip,
+    handle: *mut c_void,
+}
+
+impl<'a> Module<'a> {
+    /// モジュールからカーネル `name` を取り出す。
+    ///
+    /// `name` に NUL を含む場合は `Error::InvalidArgument`。
+    pub fn kernel<'m>(&'m self, name: &str) -> Result<Kernel<'a, 'm>> {
+        let name =
+            CString::new(name).map_err(|_| Error::invalid_argument("HIP kernel name has NUL"))?;
+        let mut handle: *mut c_void = core::ptr::null_mut();
+        // SAFETY: モジュールハンドルは有効、name は NUL 終端。
+        let r =
+            unsafe { (self.hip.fns.module_get_function)(&mut handle, self.handle, name.as_ptr()) };
+        if r != HIP_SUCCESS || handle.is_null() {
+            return Err(Error::Unsupported("hipModuleGetFunction failed"));
+        }
+        Ok(Kernel {
+            module: self,
+            handle,
+        })
+    }
+}
+
+impl Drop for Module<'_> {
+    fn drop(&mut self) {
+        // SAFETY: load_module が返したハンドルを一度だけ解放する。
+        unsafe {
+            (self.hip.fns.module_unload)(self.handle);
+        }
+    }
+}
+
+/// モジュール内のカーネル。モジュールを借用している間だけ有効。
+pub struct Kernel<'a, 'm> {
+    module: &'m Module<'a>,
+    handle: *mut c_void,
+}
+
+impl Kernel<'_, '_> {
+    /// カーネルを起動する。完了は待たない（[`Hip::synchronize`] で待つ）。
+    ///
+    /// `params` は各引数の値へのポインタを並べたもの。ポインタ引数なら
+    /// デバイスポインタを保持する変数へのポインタを渡す。
+    ///
+    /// # Safety
+    /// `params` の個数・型・順序がカーネルのシグネチャと一致し、指す先が
+    /// 呼び出し中（非同期実行では完了まで）有効であること。
+    pub unsafe fn launch(
+        &self,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared: u32,
+        params: &mut [*mut c_void],
+    ) -> Result<()> {
+        if grid.contains(&0) || block.contains(&0) {
+            return Err(Error::invalid_argument(
+                "HIP launch: grid and block must be non-zero",
+            ));
+        }
+        let params_ptr = if params.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            params.as_mut_ptr()
+        };
+        // SAFETY: 呼び出し側がハンドルと引数の有効性を保証する。
+        let r = unsafe {
+            (self.module.hip.fns.module_launch_kernel)(
+                self.handle,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                shared,
+                core::ptr::null_mut(),
+                params_ptr,
+                core::ptr::null_mut(),
+            )
+        };
+        if r == HIP_SUCCESS {
+            Ok(())
+        } else {
+            Err(Error::Unsupported("hipModuleLaunchKernel failed"))
+        }
+    }
 }
 
 impl Drop for Hip {
@@ -228,6 +395,21 @@ mod tests {
             Err(e) => {
                 assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
             }
+        }
+    }
+
+    #[test]
+    fn module_api_reports_or_falls_back() {
+        match Hip::open() {
+            Ok(hip) => {
+                // 空のコードオブジェクトはドライバに渡す前に拒否する。
+                // SAFETY: 空スライスは load_module が即座に拒否する。
+                assert!(unsafe { hip.load_module(&[]) }.is_err());
+                if hip.device_count().unwrap() > 0 {
+                    assert!(hip.synchronize().is_ok());
+                }
+            }
+            Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{e:?}"),
         }
     }
 }

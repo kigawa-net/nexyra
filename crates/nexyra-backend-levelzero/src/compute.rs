@@ -263,18 +263,40 @@ impl Drop for Resources<'_> {
     }
 }
 
-/// `out[i] = a[i] + b[i]` を Level Zero で計算する。
+/// カーネル引数の 1 つ。
+enum Arg {
+    /// `inputs` と出力を含めたバッファ番号。
+    Buffer(usize),
+    /// `u32` の値引数。
+    U32(u32),
+}
+
+/// 入力を共有メモリ（USM）へ置き、1 カーネルを同期実行して出力を返す。
 ///
-/// 長さは 3 つとも同じで 0 より大きいこと。SIMD 幅 64 で起動する。
-pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
-    if a.len() != b.len() || a.len() != out.len() || a.is_empty() {
+/// バッファ番号は `inputs` の順に 0 から始まり、出力が最後
+/// （`inputs.len()`）になる。`args` はカーネル引数の順序。
+fn dispatch(
+    spirv: &[u32],
+    inputs: &[&[f32]],
+    out_len: usize,
+    args: &[Arg],
+    group: (u32, u32, u32),
+    groups: (u32, u32, u32),
+) -> Result<Vec<f32>> {
+    if group.0 == 0 || group.1 == 0 || group.2 == 0 {
         return Err(Error::invalid_argument(
-            "levelzero: a, b, out must have the same non-zero length",
+            "levelzero: group size must be non-zero",
+        ));
+    }
+    if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+        return Err(Error::invalid_argument(
+            "levelzero: group count must be non-zero",
         ));
     }
     let loader = Loader::open()?;
     let f = &loader.fns;
     let (driver, device) = first_device(&loader)?;
+    let ordinal = compute_ordinal(&loader, device)?;
 
     let mut r = Resources {
         loader: &loader,
@@ -285,9 +307,6 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         kernel: ptr::null_mut(),
         buffers: Vec::new(),
     };
-
-    // 計算用のキューグループ ordinal。
-    let ordinal = compute_ordinal(&loader, device)?;
 
     let ctx_desc = ContextDesc {
         stype: ST_CONTEXT,
@@ -322,6 +341,14 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         return Err(Error::Unsupported("zeCommandListCreate failed"));
     }
 
+    // 入力バッファ + 出力バッファ。
+    let buffer_count = inputs.len() + 1;
+    let mut sizes = Vec::with_capacity(buffer_count);
+    for input in inputs {
+        sizes.push(input.len().checked_mul(4).ok_or(Error::Overflow)?);
+    }
+    sizes.push(out_len.checked_mul(4).ok_or(Error::Overflow)?);
+    let mut ptrs = vec![ptr::null_mut::<c_void>(); buffer_count];
     let dev_desc = DevAllocDesc {
         stype: ST_DEV_ALLOC,
         p_next: ptr::null(),
@@ -333,9 +360,7 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         p_next: ptr::null(),
         flags: 0,
     };
-    let bytes = core::mem::size_of_val(a);
-    let mut ptrs = [ptr::null_mut::<c_void>(); 3];
-    for p in ptrs.iter_mut() {
+    for (p, &bytes) in ptrs.iter_mut().zip(&sizes) {
         // SAFETY: 記述子は有効。
         if unsafe {
             (f.mem_alloc)(
@@ -355,13 +380,13 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
     }
     // SAFETY: 確保済みの共有メモリにホストから書き込む。
     unsafe {
-        ptr::copy_nonoverlapping(a.as_ptr(), ptrs[0].cast::<f32>(), a.len());
-        ptr::copy_nonoverlapping(b.as_ptr(), ptrs[1].cast::<f32>(), b.len());
+        for (i, input) in inputs.iter().enumerate() {
+            ptr::copy_nonoverlapping(input.as_ptr(), ptrs[i].cast::<f32>(), input.len());
+        }
     }
 
-    let spirv = nexyra_kernel::kernels::elementwise_add();
     let mut binary = Vec::with_capacity(spirv.len() * 4);
-    for w in &spirv {
+    for w in spirv {
         binary.extend_from_slice(&w.to_le_bytes());
     }
     let m_desc = ModuleDesc {
@@ -390,30 +415,34 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
     if unsafe { (f.kernel_create)(r.module, &k_desc, &mut r.kernel) } != OK {
         return Err(Error::Unsupported("zeKernelCreate failed"));
     }
-    const GROUP: u32 = 64;
     // SAFETY: ハンドルは有効。
-    if unsafe { (f.kernel_set_group)(r.kernel, GROUP, 1, 1) } != OK {
+    if unsafe { (f.kernel_set_group)(r.kernel, group.0, group.1, group.2) } != OK {
         return Err(Error::Unsupported("zeKernelSetGroupSize failed"));
     }
-    for (i, p) in ptrs.iter().enumerate() {
-        // SAFETY: 引数は USM ポインタ。argSize はポインタ長。
-        let r_code = unsafe {
-            (f.kernel_set_arg)(
-                r.kernel,
-                i as u32,
-                core::mem::size_of::<*mut c_void>(),
-                (p as *const *mut c_void).cast(),
-            )
+    for (i, arg) in args.iter().enumerate() {
+        let (size, value): (usize, *const c_void) = match arg {
+            Arg::Buffer(index) => {
+                let Some(ptr) = ptrs.get(*index) else {
+                    return Err(Error::invalid_argument(
+                        "levelzero: buffer index out of range",
+                    ));
+                };
+                (
+                    core::mem::size_of::<*mut c_void>(),
+                    (ptr as *const *mut c_void).cast(),
+                )
+            }
+            Arg::U32(v) => (core::mem::size_of::<u32>(), (v as *const u32).cast()),
         };
-        if r_code != OK {
+        // SAFETY: 引数の型とサイズはカーネルの契約と一致する。
+        if unsafe { (f.kernel_set_arg)(r.kernel, i as u32, size, value) } != OK {
             return Err(Error::Unsupported("zeKernelSetArgumentValue failed"));
         }
     }
-    let groups = (a.len() as u32).div_ceil(GROUP);
     let count = GroupCount {
-        x: groups,
-        y: 1,
-        z: 1,
+        x: groups.0,
+        y: groups.1,
+        z: groups.2,
     };
     // SAFETY: ハンドルは有効、count はローカル。
     if unsafe {
@@ -443,11 +472,95 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
     if unsafe { (f.queue_sync)(r.queue, u64::MAX) } != OK {
         return Err(Error::Unsupported("zeCommandQueueSynchronize failed"));
     }
-    // SAFETY: 計算結果をホストへ読み戻す。
+
+    let mut out = vec![0.0f32; out_len];
+    // SAFETY: 出力バッファから読み戻す。
     unsafe {
-        ptr::copy_nonoverlapping(ptrs[2].cast::<f32>(), out.as_mut_ptr(), out.len());
+        ptr::copy_nonoverlapping(ptrs[inputs.len()].cast::<f32>(), out.as_mut_ptr(), out_len);
     }
+    Ok(out)
+}
+
+fn group_count(elements: usize, local: u32) -> Result<u32> {
+    let elements = u32::try_from(elements).map_err(|_| Error::Overflow)?;
+    Ok(elements.div_ceil(local))
+}
+
+/// `out[i] = a[i] + b[i]` を Level Zero で計算する。
+///
+/// 長さは 3 つとも同じで 0 より大きいこと。SIMD 幅 64 で起動する。
+pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+    if a.len() != b.len() || a.len() != out.len() || a.is_empty() {
+        return Err(Error::invalid_argument(
+            "levelzero: a, b, out must have the same non-zero length",
+        ));
+    }
+    let count = u32::try_from(a.len()).map_err(|_| Error::Overflow)?;
+    let group = nexyra_kernel::kernels::LOCAL_SIZE_X;
+    let got = dispatch(
+        &nexyra_kernel::kernels::elementwise_add_kernel(),
+        &[a, b],
+        a.len(),
+        &[
+            Arg::Buffer(0),
+            Arg::Buffer(1),
+            Arg::Buffer(2),
+            Arg::U32(count),
+        ],
+        (group, 1, 1),
+        (group_count(a.len(), group)?, 1, 1),
+    )?;
+    out.copy_from_slice(&got);
     Ok(())
+}
+
+/// 行優先 f32 の行列積 `C[m,n] = A[m,k] * B[k,n]` を Level Zero で計算する。
+///
+/// [`nexyra_kernel::kernels::matmul_f32_kernel`] を使う。32x32 タイル、
+/// `LocalSize = 16, 16, 1`、ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
+///
+/// - `a.len() != m*k` または `b.len() != k*n` は `Error::Shape`。
+/// - 次元が `u32` に収まらない、または積がオーバーフローする場合は `Error::Overflow`。
+/// - `m == 0` または `n == 0` は空、`k == 0` は 0 埋めを返す（いずれも起動しない）。
+pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+    let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+    let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+    let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
+    if a.len() != mk || b.len() != kn {
+        return Err(Error::Shape {
+            message: format!(
+                "levelzero matmul: expected a.len()={mk} (m*k), b.len()={kn} (k*n), got {} and {}",
+                a.len(),
+                b.len()
+            ),
+        });
+    }
+    if mn == 0 {
+        return Ok(Vec::new());
+    }
+    if k == 0 {
+        return Ok(vec![0.0; mn]);
+    }
+    let m32 = u32::try_from(m).map_err(|_| Error::Overflow)?;
+    let k32 = u32::try_from(k).map_err(|_| Error::Overflow)?;
+    let n32 = u32::try_from(n).map_err(|_| Error::Overflow)?;
+    let tile = nexyra_kernel::kernels::MATMUL32_TILE;
+    let local = nexyra_kernel::kernels::MATMUL32_LOCAL;
+    dispatch(
+        &nexyra_kernel::kernels::matmul_f32_kernel(),
+        &[a, b],
+        mn,
+        &[
+            Arg::Buffer(0),
+            Arg::Buffer(1),
+            Arg::Buffer(2),
+            Arg::U32(m32),
+            Arg::U32(k32),
+            Arg::U32(n32),
+        ],
+        (local, local, 1),
+        (n32.div_ceil(tile), m32.div_ceil(tile), 1),
+    )
 }
 
 fn first_device(loader: &Loader) -> Result<(Handle, Handle)> {
@@ -527,5 +640,53 @@ mod tests {
     fn rejects_bad_lengths() {
         assert!(add(&[1.0], &[1.0, 2.0], &mut [0.0, 0.0]).is_err());
         assert!(add(&[], &[], &mut []).is_err());
+    }
+
+    #[test]
+    fn matmul_matches_cpu_or_falls_back() {
+        let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let (m, k, n) = (3, 2, 3);
+        match matmul(&a, &b, m, k, n) {
+            Ok(got) => {
+                let mut want = vec![0.0f32; m * n];
+                for i in 0..m {
+                    for j in 0..n {
+                        want[i * n + j] = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+                    }
+                }
+                assert_eq!(got, want);
+            }
+            Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{e:?}"),
+        }
+    }
+
+    #[test]
+    fn matmul_handles_edge_shapes() {
+        assert_eq!(matmul(&[], &[], 0, 0, 3).unwrap(), Vec::<f32>::new());
+        assert_eq!(matmul(&[], &[], 2, 0, 3).unwrap(), vec![0.0; 6]);
+        assert!(matmul(&[1.0], &[1.0], 2, 1, 2).is_err());
+    }
+
+    #[test]
+    fn matmul_crosses_tile_boundaries() {
+        // 32 の倍数でない形状（33 x 35 x 33）を小さな整数で作り、厳密に比較する。
+        let (m, k, n) = (33usize, 35, 33);
+        let a: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 - 3.0).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 - 2.0).collect();
+        let got = match matmul(&a, &b, m, k, n) {
+            Ok(got) => got,
+            Err(e) => {
+                assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
+                return;
+            }
+        };
+        let mut want = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                want[i * n + j] = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+            }
+        }
+        assert_eq!(got, want);
     }
 }

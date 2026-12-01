@@ -1,0 +1,223 @@
+//! Level Zero の [`Backend`] 実装。
+//!
+//! デバイスが無い環境や、ドライバが `Unsupported` を返した演算は CPU 実装で
+//! 処理する。GPU で実行できた場合は [`DeviceKind::LevelZero`] を名乗る。
+
+use nexyra_backend_cpu::CpuBackend;
+use nexyra_compute::{Backend, Device, DeviceKind};
+use nexyra_core::{Error, Result};
+
+use crate::compute;
+
+/// Level Zero バックエンド（CPU フォールバック付き）。
+///
+/// 生成時にローダとデバイスの有無を確認する。デバイスが無ければ
+/// [`Backend::device`] は CPU を返し、すべての演算を CPU で実行する。
+pub struct LevelZeroBackend {
+    available: bool,
+    cpu: CpuBackend,
+}
+
+impl LevelZeroBackend {
+    /// ローダを開いてデバイス数を確認し、バックエンドを生成する。
+    ///
+    /// ドライバが無い場合もエラーにはせず、CPU フォールバックとして動く。
+    pub fn new() -> Self {
+        let available = crate::ffi::LevelZero::open()
+            .and_then(|lz| lz.device_count())
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        Self {
+            available,
+            cpu: CpuBackend::new(),
+        }
+    }
+
+    /// GPU が使えるか。`false` ならすべての演算が CPU で実行される。
+    pub fn is_available(&self) -> bool {
+        self.available
+    }
+}
+
+impl Default for LevelZeroBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Backend for LevelZeroBackend {
+    fn device(&self) -> Device {
+        if self.available {
+            Device::new(DeviceKind::LevelZero, 0)
+        } else {
+            Device::CPU
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        if self.available {
+            "levelzero"
+        } else {
+            "cpu-fallback"
+        }
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        if self.available {
+            match compute::add(a, b, out) {
+                Ok(()) => return Ok(()),
+                Err(Error::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.cpu.add(a, b, out)
+    }
+
+    fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        self.cpu.sub(a, b, out)
+    }
+
+    fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        self.cpu.mul(a, b, out)
+    }
+
+    fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        self.cpu.div(a, b, out)
+    }
+
+    fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        if self.available {
+            match compute::matmul(a, b, m, k, n) {
+                Ok(got) => {
+                    if got.len() != out.len() {
+                        return Err(Error::shape("levelzero matmul: output length mismatch"));
+                    }
+                    out.copy_from_slice(&got);
+                    return Ok(());
+                }
+                Err(Error::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.cpu.matmul(a, b, out, m, k, n)
+    }
+
+    fn transpose(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        self.cpu.transpose(a, out, rows, cols)
+    }
+
+    fn sum(&self, a: &[f32]) -> Result<f32> {
+        self.cpu.sum(a)
+    }
+
+    fn mean(&self, a: &[f32]) -> Result<f32> {
+        self.cpu.mean(a)
+    }
+
+    fn max(&self, a: &[f32]) -> Result<f32> {
+        self.cpu.max(a)
+    }
+
+    fn relu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        self.cpu.relu(a, out)
+    }
+
+    fn silu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        self.cpu.silu(a, out)
+    }
+
+    fn gelu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        self.cpu.gelu(a, out)
+    }
+
+    fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        self.cpu.softmax(a, out, rows, cols)
+    }
+
+    fn rms_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.cpu.rms_norm(x, weight, out, rows, cols, eps)
+    }
+
+    fn layer_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.cpu.layer_norm(x, weight, bias, out, rows, cols, eps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_and_matmul_match_cpu() {
+        let be = LevelZeroBackend::new();
+        let cpu = CpuBackend::new();
+
+        let a = [1.0f32, -2.0, 3.5, 0.0, 7.0, -1.0];
+        let b = [0.5f32, 2.0, -1.5, 4.0, 0.0, 3.0];
+        let mut got = [0.0f32; 6];
+        let mut want = [0.0f32; 6];
+        be.add(&a, &b, &mut got).unwrap();
+        cpu.add(&a, &b, &mut want).unwrap();
+        assert_eq!(got, want);
+
+        let (m, k, n) = (3, 2, 3);
+        let lhs = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let rhs = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let mut got = vec![0.0f32; m * n];
+        let mut want = vec![0.0f32; m * n];
+        be.matmul(&lhs, &rhs, &mut got, m, k, n).unwrap();
+        cpu.matmul(&lhs, &rhs, &mut want, m, k, n).unwrap();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn other_ops_use_cpu() {
+        let be = LevelZeroBackend::new();
+        let a = [-1.0f32, 0.0, 2.0];
+        let mut out = [0.0f32; 3];
+        be.relu(&a, &mut out).unwrap();
+        assert_eq!(out, [0.0, 0.0, 2.0]);
+        assert_eq!(be.sum(&a).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn reports_device_consistently() {
+        let be = LevelZeroBackend::new();
+        if be.is_available() {
+            assert_eq!(be.device().kind(), DeviceKind::LevelZero);
+            assert_eq!(be.name(), "levelzero");
+        } else {
+            assert_eq!(be.device(), Device::CPU);
+            assert_eq!(be.name(), "cpu-fallback");
+        }
+    }
+}

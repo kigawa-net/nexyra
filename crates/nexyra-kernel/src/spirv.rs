@@ -35,13 +35,16 @@ mod op {
     pub const TYPE_FUNCTION: u32 = 33;
     pub const CONSTANT: u32 = 43;
     pub const FUNCTION: u32 = 54;
+    pub const FUNCTION_PARAMETER: u32 = 55;
     pub const FUNCTION_END: u32 = 56;
     pub const VARIABLE: u32 = 59;
     pub const LOAD: u32 = 61;
     pub const STORE: u32 = 62;
     pub const ACCESS_CHAIN: u32 = 65;
+    pub const PTR_ACCESS_CHAIN: u32 = 67;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
+    pub const UCONVERT: u32 = 113;
     pub const SELECT: u32 = 169;
     pub const ULESS_THAN: u32 = 176;
     pub const FORD_GREATER_THAN: u32 = 186;
@@ -85,6 +88,8 @@ pub enum StorageClass {
     Function = 7,
     /// ワークグループ内共有メモリ。
     Workgroup = 4,
+    /// カーネル引数の物理ポインタ（Level Zero / OpenCL）。
+    CrossWorkgroup = 5,
     /// Push constant。
     PushConstant = 9,
     /// Storage buffer（SPIR-V 1.3 以降）。
@@ -147,6 +152,7 @@ pub struct SpirvBuilder {
     dedup: HashMap<Vec<u32>, Id>,
     decorations: HashSet<Vec<u32>>,
     entry_count: usize,
+    execution_model: u32,
     function_open: bool,
     block_open: bool,
     placed_labels: HashSet<Id>,
@@ -157,16 +163,63 @@ pub struct SpirvBuilder {
     block_has_non_phi: bool,
 }
 
+/// SPIR-V のモジュール種別（preamble の組み合わせ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Vulkan などのシェーダ環境（`Shader` / Logical / GLSL450）。
+    Shader,
+    /// Level Zero のカーネル環境（`Kernel` + `Addresses` / Physical64 / OpenCL）。
+    Kernel,
+}
+
+impl Target {
+    /// エントリポイントの実行モデル（`ExecutionModel`）。
+    const fn execution_model(self) -> u32 {
+        match self {
+            Self::Shader => 5, // GLCompute
+            Self::Kernel => 6, // Kernel
+        }
+    }
+}
+
 impl SpirvBuilder {
-    /// 指定バージョンで新しいビルダーを作る。`Shader` capability と
+    /// 指定バージョンで Vulkan 向けのビルダーを作る。`Shader` capability と
     /// Logical / GLSL450 メモリモデルを自動的に宣言する。
     ///
     /// `StorageBuffer` を使うには [`VERSION_1_3`] 以上が必要。
     pub fn new(version: u32) -> Self {
+        Self::with_target(version, Target::Shader)
+    }
+
+    /// 指定バージョンで Level Zero 向けのビルダーを作る。`Addresses` と `Kernel`
+    /// capability、Physical64 / OpenCL メモリモデルを自動的に宣言する。
+    ///
+    /// Level Zero ではエントリポイントの実行モデルが `Kernel` で、カーネル引数は
+    /// [`begin_function_with_params`](Self::begin_function_with_params) で宣言する
+    /// `OpFunctionParameter` になる。バッファは
+    /// [`StorageClass::CrossWorkgroup`] のポインタで受け取る。
+    pub fn for_kernel(version: u32) -> Self {
+        Self::with_target(version, Target::Kernel)
+    }
+
+    fn with_target(version: u32, target: Target) -> Self {
         let mut capabilities = Vec::new();
-        push_inst(&mut capabilities, op::CAPABILITY, &[1]); // Shader
+        match target {
+            Target::Shader => push_inst(&mut capabilities, op::CAPABILITY, &[1]), // Shader
+            Target::Kernel => {
+                // Addresses, Kernel, Int64（Physical64 の size_t に必要）。
+                push_inst(&mut capabilities, op::CAPABILITY, &[4]);
+                push_inst(&mut capabilities, op::CAPABILITY, &[6]);
+                push_inst(&mut capabilities, op::CAPABILITY, &[11]);
+            }
+        }
         let mut memory_model = Vec::new();
-        push_inst(&mut memory_model, op::MEMORY_MODEL, &[0, 1]); // Logical, GLSL450
+        match target {
+            // Logical, GLSL450
+            Target::Shader => push_inst(&mut memory_model, op::MEMORY_MODEL, &[0, 1]),
+            // Physical64, OpenCL
+            Target::Kernel => push_inst(&mut memory_model, op::MEMORY_MODEL, &[2, 2]),
+        }
         Self {
             version,
             next_id: 1,
@@ -180,6 +233,7 @@ impl SpirvBuilder {
             dedup: HashMap::new(),
             decorations: HashSet::new(),
             entry_count: 0,
+            execution_model: target.execution_model(),
             function_open: false,
             block_open: false,
             placed_labels: HashSet::new(),
@@ -244,6 +298,11 @@ impl SpirvBuilder {
     /// 符号なし 32 ビット整数型。
     pub fn type_u32(&mut self) -> Id {
         self.dedup_global(op::TYPE_INT, &[32, 0])
+    }
+
+    /// 符号なし 64 ビット整数型。
+    pub fn type_u64(&mut self) -> Id {
+        self.dedup_global(op::TYPE_INT, &[64, 0])
     }
 
     /// 32 ビット浮動小数点型。
@@ -372,12 +431,13 @@ impl SpirvBuilder {
 
     // ---- エントリポイント ----
 
-    /// `GLCompute` のエントリポイントを宣言する。
+    /// エントリポイントを宣言する。実行モデルはビルダーの種別に従う
+    /// （Vulkan は `GLCompute`、Level Zero は `Kernel`）。
     ///
     /// `interface` には、その関数が使う Input/Output 変数を列挙する
     /// （SPIR-V 1.3 まで StorageBuffer / PushConstant は含めない）。
     pub fn entry_point(&mut self, function: Id, name: &str, interface: &[Id]) {
-        let mut ops = vec![5, function.0];
+        let mut ops = vec![self.execution_model, function.0];
         ops.extend(encode_string(name));
         ops.extend(interface.iter().map(|i| i.0));
         push_inst(&mut self.entry_points, op::ENTRY_POINT, &ops);
@@ -411,6 +471,44 @@ impl SpirvBuilder {
         self.function_open = true;
         self.block_open = false;
         id
+    }
+
+    /// パラメータ付きで関数の定義を開始する。戻り値は `(関数 ID, パラメータ ID 列)`。
+    ///
+    /// Level Zero のカーネル引数はこの `OpFunctionParameter` で宣言する。
+    /// `function_type` は `param_types` を含む [`type_function`](Self::type_function)
+    /// であること。
+    ///
+    /// # Panics
+    /// すでに別の関数が開いている場合。
+    pub fn begin_function_with_params(
+        &mut self,
+        return_type: Id,
+        function_type: Id,
+        param_types: &[Id],
+    ) -> (Id, Vec<Id>) {
+        assert!(!self.function_open, "function already open");
+        let id = self.fresh_id();
+        push_inst(
+            &mut self.functions,
+            op::FUNCTION,
+            &[return_type.0, id.0, 0, function_type.0],
+        );
+        let params = param_types
+            .iter()
+            .map(|ty| {
+                let param = self.fresh_id();
+                push_inst(
+                    &mut self.functions,
+                    op::FUNCTION_PARAMETER,
+                    &[ty.0, param.0],
+                );
+                param
+            })
+            .collect();
+        self.function_open = true;
+        self.block_open = false;
+        (id, params)
     }
 
     /// 関数を閉じる。最後の基本ブロックは終端命令済みであること。
@@ -487,6 +585,13 @@ impl SpirvBuilder {
         let mut ops = vec![base.0];
         ops.extend(indices.iter().map(|i| i.0));
         self.body_result(op::ACCESS_CHAIN, result_ptr_type, &ops)
+    }
+
+    /// `OpPtrAccessChain`（物理ポインタの要素演算）。`element` 個だけ `base` を
+    /// 進めたポインタを返す。Level Zero / OpenCL の `__global float*` の
+    /// `p[index]` に対応する。
+    pub fn ptr_access_chain(&mut self, result_ptr_type: Id, base: Id, element: Id) -> Id {
+        self.body_result(op::PTR_ACCESS_CHAIN, result_ptr_type, &[base.0, element.0])
     }
 
     /// `OpLoad`。
@@ -569,6 +674,11 @@ impl SpirvBuilder {
     /// `OpULessThan`（結果は bool）。
     pub fn ult(&mut self, bool_ty: Id, a: Id, b: Id) -> Id {
         self.body_result(op::ULESS_THAN, bool_ty, &[a.0, b.0])
+    }
+
+    /// `OpUConvert`（符号なし整数の幅変換）。
+    pub fn uconvert(&mut self, ty: Id, value: Id) -> Id {
+        self.body_result(op::UCONVERT, ty, &[value.0])
     }
 
     /// `OpFOrdGreaterThan`（結果は bool。NaN では false）。

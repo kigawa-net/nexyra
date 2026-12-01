@@ -30,6 +30,26 @@
 //! `LocalSize = 16, 16, 1`（[`MATMUL_LOCAL_X`] / [`MATMUL_LOCAL_Y`]）、
 //! x = 列・y = 行、ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。
 //!
+//! ## Level Zero（Kernel 実行モデル）用カーネル
+//!
+//! [`elementwise_add_kernel`] / [`elementwise_mul_kernel`] / [`relu_kernel`] /
+//! [`scale_kernel`] / [`matmul_f32_kernel`] は Level Zero 向けに
+//! `Kernel` 実行モデル（`Addresses` + `Kernel` capability、Physical64 / OpenCL）で
+//! 組み立てたモジュールを返す。Vulkan 版との違いは次のとおり。
+//!
+//! - モジュールは SPIR-V 1.0（Level Zero が必ず受け付ける版）。
+//! - エントリポイントの実行モデルは `Kernel`。`LocalSize` は Vulkan 版と同じ。
+//! - バッファは descriptor set ではなく `CrossWorkgroup` のポインタを
+//!   `OpFunctionParameter` で受け取る（`zeKernelSetArgumentValue` の引数順）。
+//! - 次元や件数は push constant ではなくスカラ引数で受け取る。
+//!
+//! | カーネル | 引数 |
+//! | --- | --- |
+//! | `elementwise_add_kernel` / `elementwise_mul_kernel` | `(A, B, Out, uint count)` |
+//! | `relu_kernel` | `(A, Out, uint count)` |
+//! | `scale_kernel` | `(A, Out, uint count, float factor)` |
+//! | `matmul_f32_kernel` | `(A, B, C, uint m, uint k, uint n)` |
+//!
 //! ## glslc を使わない理由
 //!
 //! 開発環境にシェーダコンパイラ（glslc / glslangValidator）が無く、ビルド時の外部ツール依存も
@@ -43,7 +63,8 @@ pub mod kernels;
 pub mod spirv;
 
 pub use kernels::{
-    elementwise_add, elementwise_mul, matmul_f32, relu, scale, LOCAL_SIZE_X, MATMUL_LOCAL_X,
+    elementwise_add, elementwise_add_kernel, elementwise_mul, elementwise_mul_kernel, matmul_f32,
+    matmul_f32_kernel, relu, relu_kernel, scale, scale_kernel, LOCAL_SIZE_X, MATMUL_LOCAL_X,
     MATMUL_LOCAL_Y,
 };
 

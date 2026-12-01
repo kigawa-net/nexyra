@@ -2,14 +2,17 @@
 //!
 //! HIP バックエンド（AMD）。
 //!
-//! 現時点では骨格のみで、公開 API は実装フェーズで追加する。
+//! `libamdhip64.so` を `dlopen` し、デバイス列挙・メモリ転送・
+//! 外部 HSACO の読み込みとカーネル起動を提供する。カーネルのコンパイルは
+//! 行わない（`hipcc --genco` などで作ったコードオブジェクトを
+//! [`Hip::load_module`](ffi::Hip::load_module) に渡す）。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod ffi;
 
-pub use ffi::Hip;
+pub use ffi::{Hip, Kernel, Module};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-backend-hip";

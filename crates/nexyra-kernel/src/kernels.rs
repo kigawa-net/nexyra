@@ -1,6 +1,6 @@
 //! 要素演算カーネルの SPIR-V 生成。契約の詳細はクレート直下のドキュメントを参照。
 
-use crate::spirv::{BuiltIn, Id, SpirvBuilder, StorageClass, VERSION_1_3};
+use crate::spirv::{BuiltIn, Id, SpirvBuilder, StorageClass, VERSION_1_0, VERSION_1_3};
 
 /// カーネルのワークグループサイズ（X 方向）。契約の一部。
 pub const LOCAL_SIZE_X: u32 = 64;
@@ -24,51 +24,108 @@ impl Kind {
     }
 }
 
-fn build(kind: Kind) -> Vec<u32> {
-    let mut b = SpirvBuilder::new(VERSION_1_3);
+/// 生成する SPIR-V の対象環境。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Vulkan（`Shader` / GLCompute / descriptor set + push constant）。
+    Shader,
+    /// Level Zero（`Kernel` / 関数引数 + CrossWorkgroup ポインタ）。
+    Kernel,
+}
+
+impl Target {
+    fn builder(self) -> SpirvBuilder {
+        match self {
+            Self::Shader => SpirvBuilder::new(VERSION_1_3),
+            // Level Zero は SPIR-V 1.0 を必ず受け付ける。Kernel 側は 1.3 固有の
+            // 機能（StorageBuffer など）を使わない。
+            Self::Kernel => SpirvBuilder::for_kernel(VERSION_1_0),
+        }
+    }
+
+    /// バッファを指すポインタのストレージクラス。
+    fn storage(self) -> StorageClass {
+        match self {
+            Self::Shader => StorageClass::StorageBuffer,
+            Self::Kernel => StorageClass::CrossWorkgroup,
+        }
+    }
+}
+
+fn build(kind: Kind, target: Target) -> Vec<u32> {
+    let mut b = target.builder();
 
     let void = b.type_void();
     let boolean = b.type_bool();
     let u32t = b.type_u32();
     let f32t = b.type_f32();
-    let fn_void = b.type_function(void, &[]);
 
-    // std430 の storage buffer: struct { float data[]; }（Block, stride 4, offset 0）。
-    let rt_array = b.type_runtime_array(f32t);
-    b.decorate_array_stride(rt_array, 4);
-    let sb_struct = b.type_struct(&[rt_array]);
-    b.decorate_block(sb_struct);
-    b.decorate_member_offset(sb_struct, 0, 0);
-    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
-    let sb_f32_ptr = b.type_pointer(StorageClass::StorageBuffer, f32t);
-
-    // Push constant: scale のみ { uint count; float factor; }、他は { uint count; }。
-    let pc_struct = if kind == Kind::Scale {
-        let s = b.type_struct(&[u32t, f32t]);
-        b.decorate_member_offset(s, 1, 4);
-        s
+    // バッファのポインタ。Vulkan は std430 の storage buffer
+    // （struct { float data[]; }、Block、stride 4）を使う。Level Zero は
+    // カーネル引数の `__global float*` をそのまま受け取る。
+    let storage = target.storage();
+    let (sb_ptr, sb_f32_ptr) = if target == Target::Shader {
+        let rt_array = b.type_runtime_array(f32t);
+        b.decorate_array_stride(rt_array, 4);
+        let sb_struct = b.type_struct(&[rt_array]);
+        b.decorate_block(sb_struct);
+        b.decorate_member_offset(sb_struct, 0, 0);
+        (
+            b.type_pointer(storage, sb_struct),
+            b.type_pointer(storage, f32t),
+        )
     } else {
-        b.type_struct(&[u32t])
+        let p = b.type_pointer(storage, f32t);
+        (p, p)
     };
-    b.decorate_block(pc_struct);
-    b.decorate_member_offset(pc_struct, 0, 0);
-    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
-    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
-    let pc_f32_ptr = b.type_pointer(StorageClass::PushConstant, f32t);
 
-    // GlobalInvocationId: uvec3 の Input。
-    let uvec3 = b.type_vector(u32t, 3);
+    // Vulkan の push constant: scale のみ { uint count; float factor; }、他は { uint count; }。
+    // Level Zero では引数として渡すため宣言しない。
+    let pc = if target == Target::Shader {
+        let s = if kind == Kind::Scale {
+            let s = b.type_struct(&[u32t, f32t]);
+            b.decorate_member_offset(s, 1, 4);
+            s
+        } else {
+            b.type_struct(&[u32t])
+        };
+        b.decorate_block(s);
+        b.decorate_member_offset(s, 0, 0);
+        Some((
+            b.type_pointer(StorageClass::PushConstant, s),
+            b.type_pointer(StorageClass::PushConstant, u32t),
+            b.type_pointer(StorageClass::PushConstant, f32t),
+        ))
+    } else {
+        None
+    };
+
+    // GlobalInvocationId: uvec3 の Input。Level Zero（Physical64）では
+    // 組み込み変数の要素型が size_t = 64 ビットでなければならない。
+    let builtin_ty = if target == Target::Kernel {
+        b.type_u64()
+    } else {
+        u32t
+    };
+    let uvec3 = b.type_vector(builtin_ty, 3);
     let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
-    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+    let gid_scalar_ptr = b.type_pointer(StorageClass::Input, builtin_ty);
 
     let c0 = b.const_u32(0);
     let c1 = b.const_u32(1);
     let zero_f = b.const_f32(0.0);
+    // バッファ内の 1 要素へのポインタ。
+    let elem = |b: &mut SpirvBuilder, base: Id, index: Id| -> Id {
+        if target == Target::Kernel {
+            b.ptr_access_chain(sb_f32_ptr, base, index)
+        } else {
+            b.access_chain(sb_f32_ptr, base, &[c0, index])
+        }
+    };
 
     let gid_var = b.variable(gid_ptr, StorageClass::Input);
     b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
-
-    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let pc_var = pc.map(|(p, _, _)| b.variable(p, StorageClass::PushConstant));
 
     let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
         let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
@@ -76,30 +133,76 @@ fn build(kind: Kind) -> Vec<u32> {
         b.decorate_binding(v, binding);
         v
     };
-    let buf_a = buffer(&mut b, 0);
-    let buf_b = kind.has_b().then(|| buffer(&mut b, 1));
-    let buf_out = buffer(&mut b, 2);
+    let shader_bufs = (target == Target::Shader).then(|| {
+        (
+            buffer(&mut b, 0),
+            kind.has_b().then(|| buffer(&mut b, 1)),
+            buffer(&mut b, 2),
+        )
+    });
 
-    let main = b.begin_function(void, fn_void);
+    // Level Zero のカーネル引数: A, (B), Out, count, (factor)。
+    let param_types: Vec<Id> = if target == Target::Kernel {
+        let mut v = vec![sb_ptr];
+        if kind.has_b() {
+            v.push(sb_ptr);
+        }
+        v.push(sb_ptr);
+        v.push(u32t);
+        if kind == Kind::Scale {
+            v.push(f32t);
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let fn_void = b.type_function(void, &param_types);
+    let (main, args) = if target == Target::Kernel {
+        b.begin_function_with_params(void, fn_void, &param_types)
+    } else {
+        (b.begin_function(void, fn_void), Vec::new())
+    };
+
+    let (buf_a, buf_b, buf_out) = if target == Target::Kernel {
+        let mut it = args.iter().copied();
+        let a = it.next().expect("buffer a");
+        let b = kind.has_b().then(|| it.next().expect("buffer b"));
+        let out = it.next().expect("buffer out");
+        (a, b, out)
+    } else {
+        shader_bufs.expect("shader buffers")
+    };
+
     let entry = b.new_label();
     let then_l = b.new_label();
     let merge_l = b.new_label();
+    let count_index = if kind.has_b() { 3 } else { 2 };
 
     b.place_label(entry);
-    let gid_p = b.access_chain(gid_u32_ptr, gid_var, &[c0]);
-    let gid = b.load(u32t, gid_p);
-    let count_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
-    let count = b.load(u32t, count_p);
+    let gid_p = b.access_chain(gid_scalar_ptr, gid_var, &[c0]);
+    let gid_raw = b.load(builtin_ty, gid_p);
+    let gid = if target == Target::Kernel {
+        b.uconvert(u32t, gid_raw)
+    } else {
+        gid_raw
+    };
+    let count = if target == Target::Kernel {
+        args[count_index]
+    } else {
+        let (_, pc_u32_ptr, _) = pc.expect("push constant");
+        let count_p = b.access_chain(pc_u32_ptr, pc_var.expect("pc variable"), &[c0]);
+        b.load(u32t, count_p)
+    };
     let in_range = b.ult(boolean, gid, count);
     b.selection_merge(merge_l);
     b.branch_conditional(in_range, then_l, merge_l);
 
     b.place_label(then_l);
-    let a_p = b.access_chain(sb_f32_ptr, buf_a, &[c0, gid]);
+    let a_p = elem(&mut b, buf_a, gid);
     let a = b.load(f32t, a_p);
     let result = match kind {
         Kind::Add | Kind::Mul => {
-            let b_p = b.access_chain(sb_f32_ptr, buf_b.expect("binding 1"), &[c0, gid]);
+            let b_p = elem(&mut b, buf_b.expect("binding 1"), gid);
             let bv = b.load(f32t, b_p);
             if kind == Kind::Add {
                 b.fadd(f32t, a, bv)
@@ -112,12 +215,17 @@ fn build(kind: Kind) -> Vec<u32> {
             b.select(f32t, positive, a, zero_f)
         }
         Kind::Scale => {
-            let f_p = b.access_chain(pc_f32_ptr, pc_var, &[c1]);
-            let factor = b.load(f32t, f_p);
+            let factor = if target == Target::Kernel {
+                args[count_index + 1]
+            } else {
+                let (_, _, pc_f32_ptr) = pc.expect("push constant");
+                let f_p = b.access_chain(pc_f32_ptr, pc_var.expect("pc variable"), &[c1]);
+                b.load(f32t, f_p)
+            };
             b.fmul(f32t, a, factor)
         }
     };
-    let out_p = b.access_chain(sb_f32_ptr, buf_out, &[c0, gid]);
+    let out_p = elem(&mut b, buf_out, gid);
     b.store(out_p, result);
     b.branch(merge_l);
 
@@ -320,41 +428,65 @@ pub const MATMUL32_TILE: u32 = 32;
 const MATMUL32_BK: u32 = 16;
 
 fn build_matmul32() -> Vec<u32> {
-    build_matmul32_impl(false)
+    build_matmul32_impl(false, Target::Shader)
 }
 
 /// `fused` が真なら binding 2 = bias、binding 3 = C で `relu(sum + bias[col])` を書く。
-fn build_matmul32_impl(fused: bool) -> Vec<u32> {
+/// `target` が [`Target::Kernel`] のときは引数を `(A, B, C, m, k, n)` の 6 つにする
+/// （融合版は Vulkan 専用）。
+fn build_matmul32_impl(fused: bool, target: Target) -> Vec<u32> {
     const L: u32 = MATMUL32_LOCAL;
     const TILE: u32 = MATMUL32_TILE;
     const BK: u32 = MATMUL32_BK;
-    let mut b = SpirvBuilder::new(VERSION_1_3);
+    assert!(!(fused && target == Target::Kernel));
+    let mut b = target.builder();
 
     let void = b.type_void();
     let boolean = b.type_bool();
     let u32t = b.type_u32();
     let f32t = b.type_f32();
-    let fn_void = b.type_function(void, &[]);
 
-    let rt_array = b.type_runtime_array(f32t);
-    b.decorate_array_stride(rt_array, 4);
-    let sb_struct = b.type_struct(&[rt_array]);
-    b.decorate_block(sb_struct);
-    b.decorate_member_offset(sb_struct, 0, 0);
-    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
-    let sb_f32_ptr = b.type_pointer(StorageClass::StorageBuffer, f32t);
+    let storage = target.storage();
+    let (sb_ptr, sb_f32_ptr) = if target == Target::Shader {
+        let rt_array = b.type_runtime_array(f32t);
+        b.decorate_array_stride(rt_array, 4);
+        let sb_struct = b.type_struct(&[rt_array]);
+        b.decorate_block(sb_struct);
+        b.decorate_member_offset(sb_struct, 0, 0);
+        (
+            b.type_pointer(storage, sb_struct),
+            b.type_pointer(storage, f32t),
+        )
+    } else {
+        let p = b.type_pointer(storage, f32t);
+        (p, p)
+    };
 
-    let pc_struct = b.type_struct(&[u32t, u32t, u32t]);
-    b.decorate_block(pc_struct);
-    for i in 0..3 {
-        b.decorate_member_offset(pc_struct, i, i * 4);
-    }
-    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
-    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+    // Vulkan の push constant は { uint m; uint k; uint n; }（offset 0 / 4 / 8）。
+    // Level Zero では関数引数として受ける。
+    let pc = if target == Target::Shader {
+        let s = b.type_struct(&[u32t, u32t, u32t]);
+        b.decorate_block(s);
+        for i in 0..3 {
+            b.decorate_member_offset(s, i, i * 4);
+        }
+        Some((
+            b.type_pointer(StorageClass::PushConstant, s),
+            b.type_pointer(StorageClass::PushConstant, u32t),
+        ))
+    } else {
+        None
+    };
 
-    let uvec3 = b.type_vector(u32t, 3);
+    // Level Zero（Physical64）では組み込み変数の要素型が size_t = 64 ビット。
+    let builtin_ty = if target == Target::Kernel {
+        b.type_u64()
+    } else {
+        u32t
+    };
+    let uvec3 = b.type_vector(builtin_ty, 3);
     let vec_ptr = b.type_pointer(StorageClass::Input, uvec3);
-    let in_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+    let in_scalar_ptr = b.type_pointer(StorageClass::Input, builtin_ty);
 
     let c0 = b.const_u32(0);
     let c1 = b.const_u32(1);
@@ -362,6 +494,14 @@ fn build_matmul32_impl(fused: bool) -> Vec<u32> {
     let c_l = b.const_u32(L);
     let c_bk = b.const_u32(BK);
     let c_tile = b.const_u32(TILE);
+    // バッファ内の 1 要素へのポインタ。
+    let elem = |b: &mut SpirvBuilder, base: Id, index: Id| -> Id {
+        if target == Target::Kernel {
+            b.ptr_access_chain(sb_f32_ptr, base, index)
+        } else {
+            b.access_chain(sb_f32_ptr, base, &[c0, index])
+        }
+    };
     let c_scope_wg = b.const_u32(2); // Scope::Workgroup
     let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
     let zero_f = b.const_f32(0.0);
@@ -377,23 +517,42 @@ fn build_matmul32_impl(fused: bool) -> Vec<u32> {
     b.decorate_builtin(wg_var, BuiltIn::WorkgroupId);
     let lid_var = b.variable(vec_ptr, StorageClass::Input);
     b.decorate_builtin(lid_var, BuiltIn::LocalInvocationId);
-    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let pc_var = pc.map(|(p, _)| b.variable(p, StorageClass::PushConstant));
     let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
         let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
         b.decorate_descriptor_set(v, 0);
         b.decorate_binding(v, binding);
         v
     };
-    let buf_a = buffer(&mut b, 0);
-    let buf_b = buffer(&mut b, 1);
-    let (buf_bias, buf_c) = if fused {
-        let bias = buffer(&mut b, 2);
-        (Some(bias), buffer(&mut b, 3))
+    let shader_bufs = (target == Target::Shader).then(|| {
+        let a = buffer(&mut b, 0);
+        let b_buf = buffer(&mut b, 1);
+        let (bias, c) = if fused {
+            let bias = buffer(&mut b, 2);
+            (Some(bias), buffer(&mut b, 3))
+        } else {
+            (None, buffer(&mut b, 2))
+        };
+        (a, b_buf, bias, c)
+    });
+
+    // Level Zero のカーネル引数: A, B, C, m, k, n。
+    let param_types: Vec<Id> = if target == Target::Kernel {
+        vec![sb_ptr, sb_ptr, sb_ptr, u32t, u32t, u32t]
     } else {
-        (None, buffer(&mut b, 2))
+        Vec::new()
+    };
+    let fn_void = b.type_function(void, &param_types);
+    let (main, args) = if target == Target::Kernel {
+        b.begin_function_with_params(void, fn_void, &param_types)
+    } else {
+        (b.begin_function(void, fn_void), Vec::new())
+    };
+    let (buf_a, buf_b, buf_bias, buf_c) = match shader_bufs {
+        Some(bufs) => bufs,
+        None => (args[0], args[1], None, args[2]),
     };
 
-    let main = b.begin_function(void, fn_void);
     let entry = b.new_label();
     let header = b.new_label();
     let loop_body = b.new_label();
@@ -404,20 +563,37 @@ fn build_matmul32_impl(fused: bool) -> Vec<u32> {
 
     // entry: 全スレッドがバリアに到達する必要があるので早期終了しない。
     b.place_label(entry);
-    let wx_p = b.access_chain(in_u32_ptr, wg_var, &[c0]);
-    let wx = b.load(u32t, wx_p);
-    let wy_p = b.access_chain(in_u32_ptr, wg_var, &[c1]);
-    let wy = b.load(u32t, wy_p);
-    let lx_p = b.access_chain(in_u32_ptr, lid_var, &[c0]);
-    let lx = b.load(u32t, lx_p);
-    let ly_p = b.access_chain(in_u32_ptr, lid_var, &[c1]);
-    let ly = b.load(u32t, ly_p);
-    let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
-    let m = b.load(u32t, m_p);
-    let k_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
-    let k = b.load(u32t, k_p);
-    let n_p = b.access_chain(pc_u32_ptr, pc_var, &[c2]);
-    let n = b.load(u32t, n_p);
+    let wx_p = b.access_chain(in_scalar_ptr, wg_var, &[c0]);
+    let wx = b.load(builtin_ty, wx_p);
+    let wy_p = b.access_chain(in_scalar_ptr, wg_var, &[c1]);
+    let wy = b.load(builtin_ty, wy_p);
+    let lx_p = b.access_chain(in_scalar_ptr, lid_var, &[c0]);
+    let lx = b.load(builtin_ty, lx_p);
+    let ly_p = b.access_chain(in_scalar_ptr, lid_var, &[c1]);
+    let ly = b.load(builtin_ty, ly_p);
+    let (wx, wy) = if target == Target::Kernel {
+        (b.uconvert(u32t, wx), b.uconvert(u32t, wy))
+    } else {
+        (wx, wy)
+    };
+    let (lx, ly) = if target == Target::Kernel {
+        (b.uconvert(u32t, lx), b.uconvert(u32t, ly))
+    } else {
+        (lx, ly)
+    };
+    let (m, k, n) = if target == Target::Kernel {
+        (args[3], args[4], args[5])
+    } else {
+        let (_, pc_u32_ptr) = pc.expect("push constant");
+        let pc_var = pc_var.expect("pc variable");
+        let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
+        let m = b.load(u32t, m_p);
+        let k_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
+        let k = b.load(u32t, k_p);
+        let n_p = b.access_chain(pc_u32_ptr, pc_var, &[c2]);
+        let n = b.load(u32t, n_p);
+        (m, k, n)
+    };
     let col0 = b.imul(u32t, wx, c_tile);
     let row0 = b.imul(u32t, wy, c_tile);
     // スレッドの出力は行 {ly, ly+16}、列 {lx, lx+16}（タイル内）。
@@ -453,7 +629,7 @@ fn build_matmul32_impl(fused: bool) -> Vec<u32> {
         let ok = b.logical_and(boolean, row_ok[h], a_col_ok);
         let idx = b.iadd(u32t, row_k[h], a_col);
         let safe = b.select(u32t, ok, idx, c0);
-        let p = b.access_chain(sb_f32_ptr, buf_a, &[c0, safe]);
+        let p = elem(&mut b, buf_a, safe);
         let raw = b.load(f32t, p);
         let v = b.select(f32t, ok, raw, zero_f);
         let sp = b.access_chain(tile_f32_ptr, tile_a, &[a_slot[h]]);
@@ -466,7 +642,7 @@ fn build_matmul32_impl(fused: bool) -> Vec<u32> {
         let ok = b.logical_and(boolean, b_row_ok, col_ok[h]);
         let idx = b.iadd(u32t, b_rn, cols[h]);
         let safe = b.select(u32t, ok, idx, c0);
-        let p = b.access_chain(sb_f32_ptr, buf_b, &[c0, safe]);
+        let p = elem(&mut b, buf_b, safe);
         let raw = b.load(f32t, p);
         let v = b.select(f32t, ok, raw, zero_f);
         let sp = b.access_chain(tile_f32_ptr, tile_b, &[b_slot[h]]);
@@ -521,11 +697,11 @@ fn build_matmul32_impl(fused: bool) -> Vec<u32> {
             b.place_label(store_l);
             let row_n = b.imul(u32t, rows[h], n);
             let c_idx = b.iadd(u32t, row_n, cols[w]);
-            let c_p = b.access_chain(sb_f32_ptr, buf_c, &[c0, c_idx]);
+            let c_p = elem(&mut b, buf_c, c_idx);
             let mut value = sums[h * 2 + w];
             if let Some(bias) = buf_bias {
                 // 列ごとに bias[col] を読み、max(sum + bias, 0)（NaN は 0）。
-                let bp = b.access_chain(sb_f32_ptr, bias, &[c0, cols[w]]);
+                let bp = elem(&mut b, bias, cols[w]);
                 let bv = b.load(f32t, bp);
                 let biased = b.fadd(f32t, value, bv);
                 let pos = b.ford_greater_than(boolean, biased, zero_f);
@@ -551,6 +727,15 @@ pub fn matmul_f32_tile32() -> Vec<u32> {
     build_matmul32()
 }
 
+/// Level Zero 用の 32x32 タイル版行列積。数式・タイル構成は [`matmul_f32_tile32`] と同じ。
+///
+/// カーネル引数は `(A, B, C, uint m, uint k, uint n)` の 6 つ
+/// （A/B/C は `CrossWorkgroup` の `float` バッファ）。
+/// `LocalSize = 16, 16, 1`、ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
+pub fn matmul_f32_kernel() -> Vec<u32> {
+    build_matmul32_impl(false, Target::Kernel)
+}
+
 /// 融合カーネル `C[M,N] = relu(A[M,K] * B[K,N] + bias[N])`。32x32 タイル版と同じ構造。
 ///
 /// - DescriptorSet 0: binding 0 = A、1 = B、2 = bias（長さ N）、3 = C。
@@ -558,7 +743,7 @@ pub fn matmul_f32_tile32() -> Vec<u32> {
 ///   ディスパッチは `(ceil(n/32), ceil(m/32), 1)`。
 /// - 範囲内の出力だけ `max(sum + bias[col], 0)` を書く（NaN は 0）。
 pub fn matmul_bias_relu_f32() -> Vec<u32> {
-    build_matmul32_impl(true)
+    build_matmul32_impl(true, Target::Shader)
 }
 
 /// 行優先 f32 の行列積 `C[M,N] = A[M,K] * B[K,N]`（16x16 タイル・1 出力/スレッドの基準実装）。
@@ -580,25 +765,48 @@ pub fn matmul_f32() -> Vec<u32> {
 
 /// `out[i] = a[i] + b[i]`（binding 0/1/2、push constant `{ uint count; }`）。
 pub fn elementwise_add() -> Vec<u32> {
-    build(Kind::Add)
+    build(Kind::Add, Target::Shader)
+}
+
+/// Level Zero 用の `out[i] = a[i] + b[i]`。
+///
+/// カーネル引数は `(A, B, Out, uint count)` の 4 つ（A/B/Out は
+/// `CrossWorkgroup` の `float` バッファ）。`LocalSize = 64, 1, 1`。
+pub fn elementwise_add_kernel() -> Vec<u32> {
+    build(Kind::Add, Target::Kernel)
+}
+
+/// Level Zero 用の `out[i] = a[i] * b[i]`。引数は [`elementwise_add_kernel`] と同じ。
+pub fn elementwise_mul_kernel() -> Vec<u32> {
+    build(Kind::Mul, Target::Kernel)
+}
+
+/// Level Zero 用の `out[i] = max(a[i], 0)`。引数は `(A, Out, uint count)`。
+pub fn relu_kernel() -> Vec<u32> {
+    build(Kind::Relu, Target::Kernel)
+}
+
+/// Level Zero 用の `out[i] = a[i] * factor`。引数は `(A, Out, uint count, float factor)`。
+pub fn scale_kernel() -> Vec<u32> {
+    build(Kind::Scale, Target::Kernel)
 }
 
 /// `out[i] = a[i] * b[i]`（binding 0/1/2、push constant `{ uint count; }`）。
 pub fn elementwise_mul() -> Vec<u32> {
-    build(Kind::Mul)
+    build(Kind::Mul, Target::Shader)
 }
 
 /// `out[i] = a[i] > 0 ? a[i] : 0`（binding 0/2、push constant `{ uint count; }`）。
 ///
 /// NaN は 0 になる（`f32::max(x, 0.0)` と同じ）。
 pub fn relu() -> Vec<u32> {
-    build(Kind::Relu)
+    build(Kind::Relu, Target::Shader)
 }
 
 /// `out[i] = a[i] * factor`（binding 0/2、push constant `{ uint count; float factor; }`、
 /// offset 0 / 4）。
 pub fn scale() -> Vec<u32> {
-    build(Kind::Scale)
+    build(Kind::Scale, Target::Shader)
 }
 
 #[cfg(test)]
@@ -640,9 +848,8 @@ mod tests {
             // 型・ラベル・関数などの結果型なし
             19..=23 | 28..=30 | 32 | 33 | 248 => Some(operands[0]),
             // 結果型 + 結果 ID
-            43 | 54 | 59 | 61 | 65 | 128 | 129 | 132 | 133 | 136 | 167 | 169 | 176 | 186 | 245 => {
-                Some(operands[1])
-            }
+            43 | 54 | 55 | 59 | 61 | 65 | 67 | 113 | 128 | 129 | 132 | 133 | 136 | 167 | 169
+            | 176 | 186 | 245 => Some(operands[1]),
             _ => None,
         }
     }
@@ -923,5 +1130,139 @@ mod tests {
     fn matmul_is_deterministic() {
         assert_eq!(matmul_f32(), matmul_f32());
         assert_ne!(matmul_f32(), elementwise_add());
+    }
+
+    /// Level Zero 向けカーネル（Kernel 実行モデル）の共通検査。
+    #[test]
+    fn level_zero_kernel_preamble() {
+        let modules: [(&str, Vec<u32>, usize, [u32; 3]); 5] = [
+            ("add", elementwise_add_kernel(), 4, [LOCAL_SIZE_X, 1, 1]),
+            ("mul", elementwise_mul_kernel(), 4, [LOCAL_SIZE_X, 1, 1]),
+            ("relu", relu_kernel(), 3, [LOCAL_SIZE_X, 1, 1]),
+            ("scale", scale_kernel(), 4, [LOCAL_SIZE_X, 1, 1]),
+            (
+                "matmul",
+                matmul_f32_kernel(),
+                6,
+                [MATMUL32_LOCAL, MATMUL32_LOCAL, 1],
+            ),
+        ];
+        for (name, w, params, local) in modules {
+            assert_eq!(w[0], MAGIC, "{name}");
+            assert_eq!(w[1], VERSION_1_0, "{name}");
+            let insts = parse(&w);
+
+            // Addresses + Kernel capability、Physical64 / OpenCL メモリモデル。
+            let caps: Vec<u32> = insts
+                .iter()
+                .filter(|(op, _)| *op == 17)
+                .map(|(_, o)| o[0])
+                .collect();
+            assert_eq!(caps, vec![4, 6, 11], "{name}");
+            let model: Vec<u32> = insts
+                .iter()
+                .filter(|(op, _)| *op == 14)
+                .flat_map(|(_, o)| o.iter().copied())
+                .collect();
+            assert_eq!(model, vec![2, 2], "{name}");
+
+            // 実行モデルは Kernel、インタフェースは Input 変数のみ。
+            let eps: Vec<_> = insts.iter().filter(|(op, _)| *op == 15).collect();
+            assert_eq!(eps.len(), 1, "{name}");
+            assert_eq!(eps[0].1[0], 6, "{name}: execution model");
+            let name_words = encode_string("main").len();
+            let iface = &eps[0].1[2 + name_words..];
+            let inputs: Vec<u32> = insts
+                .iter()
+                .filter(|(op, o)| *op == 59 && o[2] == 1)
+                .map(|(_, o)| o[1])
+                .collect();
+            assert!(!iface.is_empty(), "{name}: empty interface");
+            assert!(
+                iface.iter().all(|id| inputs.contains(id)),
+                "{name}: interface must be Input variables"
+            );
+
+            // 引数は OpFunctionParameter で、個数が契約どおり。
+            let params_insts: Vec<_> = insts.iter().filter(|(op, _)| *op == 55).collect();
+            assert_eq!(params_insts.len(), params, "{name}: kernel arguments");
+            let f32_ty = insts
+                .iter()
+                .find(|(op, o)| *op == 22 && o[1] == 32)
+                .map(|(_, o)| o[0])
+                .expect("f32 type");
+            let u32_ty = insts
+                .iter()
+                .find(|(op, o)| *op == 21 && o[1] == 32 && o[2] == 0)
+                .map(|(_, o)| o[0])
+                .expect("u32 type");
+            let cw_f32_ptr = insts
+                .iter()
+                .find(|(op, o)| *op == 32 && o[1] == 5 && o[2] == f32_ty)
+                .map(|(_, o)| o[0])
+                .expect("CrossWorkgroup float pointer");
+            let buffers = if name == "relu" || name == "scale" {
+                2
+            } else {
+                3
+            };
+            for (i, (_, o)) in params_insts.iter().enumerate() {
+                let expected = if i < buffers {
+                    cw_f32_ptr
+                } else if name == "scale" && i + 1 == params {
+                    f32_ty
+                } else {
+                    u32_ty
+                };
+                assert_eq!(o[0], expected, "{name}: argument {i} type");
+            }
+            // バッファは struct ではなく float へのポインタ。
+            assert!(
+                !insts.iter().any(|(op, o)| *op == 71 && o[1] == 2),
+                "{name}: Block decoration"
+            );
+            assert!(
+                !insts.iter().any(|(op, _)| *op == 29),
+                "{name}: runtime array"
+            );
+
+            // Push constant と descriptor set は使わない。
+            assert!(
+                !insts.iter().any(|(op, o)| *op == 59 && o[2] == 9),
+                "{name}: push constant"
+            );
+            assert!(
+                !insts.iter().any(|(op, o)| *op == 71 && o[1] == 34),
+                "{name}: descriptor set"
+            );
+            // LocalSize は共通。
+            let modes: Vec<_> = insts.iter().filter(|(op, _)| *op == 16).collect();
+            assert_eq!(modes.len(), 1, "{name}");
+            assert_eq!(
+                modes[0].1[1..],
+                [17, local[0], local[1], local[2]],
+                "{name}"
+            );
+
+            // ID は一意で bound は緊密。
+            let mut seen = HashSet::new();
+            for (op, o) in &insts {
+                if let Some(id) = result_id(*op, o) {
+                    assert!(id != 0 && seen.insert(id), "{name}: duplicate id {id}");
+                }
+            }
+            assert_eq!(w[3], seen.iter().max().unwrap() + 1, "{name}: bound");
+        }
+    }
+
+    #[test]
+    fn level_zero_kernels_are_deterministic() {
+        assert_eq!(elementwise_add_kernel(), elementwise_add_kernel());
+        assert_eq!(elementwise_mul_kernel(), elementwise_mul_kernel());
+        assert_eq!(relu_kernel(), relu_kernel());
+        assert_eq!(scale_kernel(), scale_kernel());
+        assert_eq!(matmul_f32_kernel(), matmul_f32_kernel());
+        assert_ne!(elementwise_add_kernel(), elementwise_add());
+        assert_ne!(matmul_f32_kernel(), matmul_f32_tile32());
     }
 }

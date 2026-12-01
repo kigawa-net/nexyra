@@ -1,7 +1,8 @@
 //! Level Zero のローダと最小の FFI。
 //!
-//! `libze_loader.so.1` を `dlopen` し、`zeInit` とデバイス列挙だけを解決する。
-//! カーネル実行は未実装。ドライバが無い環境では `Error::Unsupported` を返す。
+//! `libze_loader.so.1` を `dlopen` し、`zeInit` とデバイス列挙を解決する。
+//! カーネル実行は [`crate::compute`] が `zeContextCreate` などを別途解決して行う。
+//! ドライバが無い環境では `Error::Unsupported` を返す。
 
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::transmute_copy;
