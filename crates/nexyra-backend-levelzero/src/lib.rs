@@ -7,5 +7,14 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ffi;
+
+pub use ffi::LevelZero;
+
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-backend-levelzero";
+
+/// Level Zero のローダを開き、ドライバ数を返す。無い環境では `Error::Unsupported`。
+pub fn probe() -> nexyra_core::Result<u32> {
+    LevelZero::open()?.driver_count()
+}
