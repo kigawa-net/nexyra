@@ -154,8 +154,8 @@
 - Level Zero のローダとデバイス列挙（`nexyra-backend-levelzero`。`libze_loader` を dlopen）
 - Level Zero の要素加算（`levelzero::add`。共有メモリ・SPIR-V モジュール・計算キューで起動。
   ドライバが無い環境は `Unsupported` にフォールバック）
-- HIP のローダとデバイス列挙（`nexyra-backend-hip`。`libamdhip64` を dlopen。
-  カーネル実行は未実装）
+- HIP のローダとデバイス列挙・メモリ転送（`nexyra-backend-hip`。`libamdhip64` を dlopen。
+  `hipMalloc` / `hipFree` / `hipMemcpyHtoD` / `hipMemcpyDtoH`。カーネル実行は未実装）
 - SPIR-V カーネル（`kernels/vulkan/`）
 - CPU バックエンドとの結果一致テスト
 - Kernel Fusion の初期実装

@@ -29,10 +29,18 @@ macro_rules! cstr {
 
 type HipInit = unsafe extern "C" fn(u32) -> i32;
 type HipGetDeviceCount = unsafe extern "C" fn(*mut c_int) -> i32;
+type HipMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
+type HipFree = unsafe extern "C" fn(*mut c_void) -> i32;
+type HipH2D = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i32;
+type HipD2H = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i32;
 
 struct Fns {
     init: HipInit,
     get_device_count: HipGetDeviceCount,
+    malloc: HipMalloc,
+    free: HipFree,
+    h2d: HipH2D,
+    d2h: HipD2H,
 }
 
 /// `libamdhip64.so` を開いた HIP ランタイム。
@@ -65,6 +73,17 @@ impl Hip {
                 return Err(e);
             }
         };
+        let load = |name: &'static core::ffi::CStr| -> Result<*mut c_void> {
+            let sym = unsafe { dlsym(handle, name.as_ptr()) };
+            if sym.is_null() {
+                return Err(Error::Unsupported("HIP symbol not found"));
+            }
+            Ok(sym)
+        };
+        let malloc: HipMalloc = unsafe { transmute_copy(&load(cstr!("hipMalloc"))?) };
+        let free: HipFree = unsafe { transmute_copy(&load(cstr!("hipFree"))?) };
+        let h2d: HipH2D = unsafe { transmute_copy(&load(cstr!("hipMemcpyHtoD"))?) };
+        let d2h: HipD2H = unsafe { transmute_copy(&load(cstr!("hipMemcpyDtoH"))?) };
         // SAFETY: 解決済みの関数ポインタ。フラグ 0 は既定。
         let r = unsafe { init(0) };
         if r != HIP_SUCCESS {
@@ -77,6 +96,10 @@ impl Hip {
             fns: Fns {
                 init,
                 get_device_count,
+                malloc,
+                free,
+                h2d,
+                d2h,
             },
         })
     }
@@ -90,6 +113,62 @@ impl Hip {
             return Err(Error::Unsupported("hipGetDeviceCount failed"));
         }
         Ok(count as usize)
+    }
+
+    /// デバイスメモリを確保する。
+    ///
+    /// # Safety
+    /// 返したポインタは [`Self::free`] で解放すること。
+    pub unsafe fn alloc(&self, bytes: usize) -> Result<*mut c_void> {
+        let mut ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: ptr は有効な出力先。
+        let r = unsafe { (self.fns.malloc)(&mut ptr, bytes) };
+        if r != HIP_SUCCESS || ptr.is_null() {
+            return Err(Error::Unsupported("hipMalloc failed"));
+        }
+        Ok(ptr)
+    }
+
+    /// デバイスメモリを解放する。
+    ///
+    /// # Safety
+    /// `ptr` は [`Self::alloc`] が返した未解放のポインタであること。
+    pub unsafe fn free(&self, ptr: *mut c_void) -> Result<()> {
+        // SAFETY: 呼び出し側が有効性を保証。
+        if unsafe { (self.fns.free)(ptr) } == HIP_SUCCESS {
+            Ok(())
+        } else {
+            Err(Error::Unsupported("hipFree failed"))
+        }
+    }
+
+    /// ホストの `f32` 列をデバイスへコピーする。
+    ///
+    /// # Safety
+    /// `dst` は十分な大きさのデバイスメモリであること。
+    pub unsafe fn copy_to_device(&self, dst: *mut c_void, src: &[f32]) -> Result<()> {
+        // SAFETY: dst は呼び出し側が保証。src は有効。
+        let r = unsafe { (self.fns.h2d)(dst, src.as_ptr().cast(), core::mem::size_of_val(src)) };
+        if r == HIP_SUCCESS {
+            Ok(())
+        } else {
+            Err(Error::Unsupported("hipMemcpyHtoD failed"))
+        }
+    }
+
+    /// デバイスの `f32` 列をホストへコピーする。
+    ///
+    /// # Safety
+    /// `src` は十分な大きさのデバイスメモリであること。
+    pub unsafe fn copy_to_host(&self, dst: &mut [f32], src: *mut c_void) -> Result<()> {
+        // SAFETY: src は呼び出し側が保証。dst は有効。
+        let r =
+            unsafe { (self.fns.d2h)(dst.as_mut_ptr().cast(), src, core::mem::size_of_val(dst)) };
+        if r == HIP_SUCCESS {
+            Ok(())
+        } else {
+            Err(Error::Unsupported("hipMemcpyDtoH failed"))
+        }
     }
 
     /// `hipInit` を再度呼ぶ（テスト用）。
@@ -133,6 +212,18 @@ mod tests {
             Ok(hip) => {
                 assert!(hip.device_count().is_ok());
                 hip.reinit().unwrap();
+                if hip.device_count().unwrap() > 0 {
+                    let data = [1.0f32, -2.0, 3.5, 0.0];
+                    // SAFETY: 確保した領域の範囲内でコピーし、最後に解放する。
+                    unsafe {
+                        let ptr = hip.alloc(core::mem::size_of_val(&data)).unwrap();
+                        hip.copy_to_device(ptr, &data).unwrap();
+                        let mut back = [0.0f32; 4];
+                        hip.copy_to_host(&mut back, ptr).unwrap();
+                        hip.free(ptr).unwrap();
+                        assert_eq!(back, data);
+                    }
+                }
             }
             Err(e) => {
                 assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
