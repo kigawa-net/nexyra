@@ -180,6 +180,7 @@
   近いノードへ置く。WAN の地理分散の土台）
 - ランタイムの再計画（ノード離脱・期限切れで配置を計算し直し、失敗時は旧配置を保持。
   `nexyra-runtime`）
+- 並行実行（`runtime::run_parallel`。固定ワーカーで独立ジョブを実行し提出順に結果を返す）
 - リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
   `nexyra-collective`）と、TCP 上の `FrameLink`（2 ランクの AllReduce を実機で検証）
 - データ並列の勾配同期（`nexyra-train::all_reduce_gradients`。パディング込みで
@@ -207,7 +208,7 @@
 未着手:
 
 - 分割テンソルのランク間再配置と、集合通信の WAN 対応
-- 3 ノード以上の分散学習、非同期実行、障害復旧
+- 3 ノード以上の分散学習、学習パイプラインの非同期化、障害復旧
 
 **成果物**
 

@@ -16,6 +16,10 @@ use nexyra_scheduler::{plan, ModuleDemand, NodeCapacity, Placement};
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-runtime";
 
+pub mod async_exec;
+
+pub use async_exec::run_parallel;
+
 /// メンバーシップとモジュール要求から配置を管理するランタイム。
 #[derive(Debug)]
 pub struct Runtime {
