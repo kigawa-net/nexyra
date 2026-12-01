@@ -31,11 +31,8 @@
 - 行ごとの活性量子化（`QuantizedRows`）と INT8 × INT8 → i32 累積（`matmul_i8` / `matmul_activations`）
 - 分位点キャリブレーション（`calibrate_scale` / `quantize_with_scale` / `QuantizedRows::quantize_calibrated`）
 - INT8 カーネル（`backend-cpu::int8` の内積・行列積。AVX2 の `vpmaddwd` とスカラーフォールバック）
-
-未着手（完了条件の外のフォローアップ）:
-
-- Kernel Fusion
-- ベンチマークの自動化（現在は `matmul_bench` を手動実行）
+- Kernel Fusion（`matmul + bias + relu` を 1 カーネルに。CPU のスカラー/SIMD と Vulkan の専用パイプライン）
+- ベンチマークの自動化（`scripts/bench.sh` が CPU f32・INT8・`--vulkan` で GPU を実行）
 
 **成果物**
 

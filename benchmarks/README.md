@@ -11,3 +11,13 @@ benchmarks/
 
 指標は [docs/testing.md](../docs/testing.md) の検証マトリクスに合わせます。
 結果は数値と単位、比較対象（前回・参照実装）をセットで残します。
+
+## 実行
+
+```bash
+./scripts/bench.sh            # CPU の f32 matmul と INT8 カーネル
+./scripts/bench.sh --vulkan   # Vulkan の matmul / add / add_batch も実行
+```
+
+`--release` でビルドされる。Vulkan はドライバとデバイスが必要で、
+`libvulkan` を dlopen できなければ該当のベンチだけが失敗する。
