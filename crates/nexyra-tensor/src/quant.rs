@@ -42,6 +42,33 @@ impl QuantizedI8 {
     pub fn dequantize(&self) -> Vec<f32> {
         self.data.iter().map(|&q| q as f32 * self.scale).collect()
     }
+
+    /// 重みのみ量子化した行列積。
+    ///
+    /// `self` は `[rows, cols]` 行優先の重み、`x` は `[tokens, cols]`、
+    /// `out` は `[tokens, rows]`。積和は `f32` で行い、最後にスケールを掛ける。
+    pub fn matmul(
+        &self,
+        x: &[f32],
+        out: &mut [f32],
+        tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        check_matmul(x.len(), out.len(), self.len(), tokens, rows, cols)?;
+        for t in 0..tokens {
+            let xrow = &x[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                let wrow = &self.data[r * cols..(r + 1) * cols];
+                let mut acc = 0.0f32;
+                for (xv, &q) in xrow.iter().zip(wrow.iter()) {
+                    acc += xv * f32::from(q);
+                }
+                out[t * rows + r] = acc * self.scale;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// INT4 に対称量子化した列（2 値パック）。
@@ -95,12 +122,39 @@ impl QuantizedI4 {
         }
         let mut out = Vec::with_capacity(self.len);
         for i in 0..self.len {
-            let nibble = (self.data[i / 2] >> ((i % 2) * 4)) & 0x0f;
-            // 4bit の符号付きへ符号拡張する。
-            let q = ((nibble << 4) as i8) >> 4;
-            out.push(q as f32 * self.scale);
+            out.push(f32::from(unpack_i4(&self.data, i)) * self.scale);
         }
         Ok(out)
+    }
+
+    /// 重みのみ量子化した行列積（[`QuantizedI8::matmul`] と同じ形）。
+    pub fn matmul(
+        &self,
+        x: &[f32],
+        out: &mut [f32],
+        tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if self.data.len() != self.len.div_ceil(2) {
+            return Err(Error::invalid_argument(format!(
+                "quant: i4 data length {} does not match len {}",
+                self.data.len(),
+                self.len
+            )));
+        }
+        check_matmul(x.len(), out.len(), self.len, tokens, rows, cols)?;
+        for t in 0..tokens {
+            let xrow = &x[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for (c, xv) in xrow.iter().enumerate() {
+                    acc += xv * f32::from(unpack_i4(&self.data, r * cols + c));
+                }
+                out[t * rows + r] = acc * self.scale;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -115,6 +169,47 @@ fn symmetric_scale(values: &[f32], qmax: f32) -> Result<f32> {
     }
     let scale = max_abs / qmax;
     Ok(if scale == 0.0 { 1.0 } else { scale })
+}
+
+/// パック済みの `index` 番目の 4bit 値を符号付きで取り出す。
+fn unpack_i4(data: &[u8], index: usize) -> i8 {
+    let nibble = (data[index / 2] >> ((index % 2) * 4)) & 0x0f;
+    ((nibble << 4) as i8) >> 4
+}
+
+/// 量子化行列積の形状を検証する。
+fn check_matmul(
+    x_len: usize,
+    out_len: usize,
+    w_len: usize,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if rows == 0 || cols == 0 {
+        return Err(Error::invalid_argument(
+            "quant: rows and cols must be greater than 0",
+        ));
+    }
+    if w_len != rows * cols {
+        return Err(Error::shape(format!(
+            "quant: weights have {w_len} values, expected {}",
+            rows * cols
+        )));
+    }
+    if x_len != tokens * cols {
+        return Err(Error::shape(format!(
+            "quant: input has {x_len} values, expected {} for {tokens}x{cols}",
+            tokens * cols
+        )));
+    }
+    if out_len != tokens * rows {
+        return Err(Error::shape(format!(
+            "quant: output has {out_len} values, expected {} for {tokens}x{rows}",
+            tokens * rows
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -186,5 +281,70 @@ mod tests {
             len: 4,
         };
         assert!(q.dequantize().is_err());
+    }
+
+    /// 復元重みでの素朴な行列積（比較用）。
+    fn reference(x: &[f32], w: &[f32], tokens: usize, rows: usize, cols: usize) -> Vec<f32> {
+        let mut out = vec![0.0; tokens * rows];
+        for t in 0..tokens {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += x[t * cols + c] * w[r * cols + c];
+                }
+                out[t * rows + r] = acc;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn i8_matmul_matches_reference() {
+        let weights: Vec<f32> = (0..12).map(|i| (i as f32) * 0.1 - 0.5).collect();
+        let q = QuantizedI8::quantize(&weights).unwrap();
+        let x: Vec<f32> = (0..6).map(|i| (i as f32) * 0.25 - 0.75).collect();
+        let mut out = vec![0.0; 8];
+        q.matmul(&x, &mut out, 2, 4, 3).unwrap();
+        let want = reference(&x, &q.dequantize(), 2, 4, 3);
+        for (a, b) in out.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn i4_matmul_matches_reference() {
+        let weights: Vec<f32> = (0..12).map(|i| (i as f32) * 0.1 - 0.5).collect();
+        let q = QuantizedI4::quantize(&weights).unwrap();
+        let x: Vec<f32> = (0..6).map(|i| (i as f32) * 0.25 - 0.75).collect();
+        let mut out = vec![0.0; 8];
+        q.matmul(&x, &mut out, 2, 4, 3).unwrap();
+        let want = reference(&x, &q.dequantize().unwrap(), 2, 4, 3);
+        for (a, b) in out.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn quantized_matmul_rejects_bad_shapes() {
+        let q8 = QuantizedI8::quantize(&[0.5; 12]).unwrap();
+        let x = vec![0.0; 6];
+        let mut out = vec![0.0; 8];
+        // 重み数が rows*cols と違う。
+        assert!(q8.matmul(&x, &mut out, 2, 4, 4).is_err());
+        // 入力長が tokens*cols と違う。
+        assert!(q8.matmul(&x, &mut out, 3, 4, 3).is_err());
+        // 出力長が tokens*rows と違う。
+        assert!(q8.matmul(&x, &mut [0.0; 7], 2, 4, 3).is_err());
+        // 0 次元は拒否。
+        assert!(q8.matmul(&x, &mut out, 2, 0, 3).is_err());
+
+        let q4 = QuantizedI4::quantize(&[0.5; 12]).unwrap();
+        assert!(q4.matmul(&x, &mut out, 2, 4, 4).is_err());
+        let broken = QuantizedI4 {
+            data: vec![0u8; 3],
+            scale: 1.0,
+            len: 12,
+        };
+        assert!(broken.matmul(&x, &mut out, 2, 4, 3).is_err());
     }
 }
