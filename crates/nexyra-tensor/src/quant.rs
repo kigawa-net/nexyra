@@ -43,6 +43,25 @@ impl QuantizedI8 {
         self.data.iter().map(|&q| q as f32 * self.scale).collect()
     }
 
+    /// 与えたスケールで量子化する（キャリブレーション結果を使うとき）。
+    ///
+    /// 値は `±QMAX` に飽和する。非有限値はエラー。
+    pub fn quantize_with_scale(values: &[f32], scale: f32) -> Result<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(Error::invalid_argument(
+                "quant: scale must be finite and greater than 0",
+            ));
+        }
+        let mut data = Vec::with_capacity(values.len());
+        for &v in values {
+            if !v.is_finite() {
+                return Err(Error::invalid_argument("quant: value must be finite"));
+            }
+            data.push((v / scale).round().clamp(-Self::QMAX, Self::QMAX) as i8);
+        }
+        Ok(Self { data, scale })
+    }
+
     /// 重みのみ量子化した行列積。
     ///
     /// `self` は `[rows, cols]` 行優先の重み、`x` は `[tokens, cols]`、
@@ -269,6 +288,29 @@ pub struct QuantizedRows {
 impl QuantizedRows {
     /// `x[rows, cols]` を行ごとに対称量子化する。
     pub fn quantize(x: &[f32], rows: usize, cols: usize) -> Result<Self> {
+        Self::quantize_with(x, rows, cols, |row| symmetric_scale(row, QuantizedI8::QMAX))
+    }
+
+    /// 行ごとに分位点でキャリブレーションして量子化する。
+    ///
+    /// `percentile` は `0.0 < p <= 100.0`。外れ値は `±127` に飽和する。
+    pub fn quantize_calibrated(
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        percentile: f32,
+    ) -> Result<Self> {
+        Self::quantize_with(x, rows, cols, |row| {
+            calibrate_scale(row, QuantizedI8::QMAX, percentile)
+        })
+    }
+
+    fn quantize_with(
+        x: &[f32],
+        rows: usize,
+        cols: usize,
+        scale_of: impl Fn(&[f32]) -> Result<f32>,
+    ) -> Result<Self> {
         if rows == 0 || cols == 0 {
             return Err(Error::invalid_argument(
                 "quant: rows and cols must be greater than 0",
@@ -284,7 +326,7 @@ impl QuantizedRows {
         let mut data = Vec::with_capacity(x.len());
         let mut scales = Vec::with_capacity(rows);
         for row in x.chunks(cols) {
-            let scale = symmetric_scale(row, QuantizedI8::QMAX)?;
+            let scale = scale_of(row)?;
             scales.push(scale);
             for &v in row {
                 data.push((v / scale).round().clamp(-127.0, 127.0) as i8);
@@ -309,6 +351,39 @@ impl QuantizedRows {
         }
         out
     }
+}
+
+/// 分位点で外れ値を切り捨てる量子化スケール（キャリブレーション）。
+///
+/// 絶対値の `percentile` 分位点を `qmax` で割った値を返す。全ゼロなら 1.0。
+/// `percentile` は `0.0 < p <= 100.0`。
+pub fn calibrate_scale(values: &[f32], qmax: f32, percentile: f32) -> Result<f32> {
+    if !qmax.is_finite() || qmax <= 0.0 {
+        return Err(Error::invalid_argument(
+            "quant: qmax must be finite and greater than 0",
+        ));
+    }
+    if !(percentile > 0.0 && percentile <= 100.0) {
+        return Err(Error::invalid_argument(
+            "quant: percentile must be in (0, 100]",
+        ));
+    }
+    if values.is_empty() {
+        return Err(Error::invalid_argument("quant: values must not be empty"));
+    }
+    let mut abs: Vec<f32> = Vec::with_capacity(values.len());
+    for &v in values {
+        if !v.is_finite() {
+            return Err(Error::invalid_argument("quant: value must be finite"));
+        }
+        abs.push(v.abs());
+    }
+    abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = abs.len();
+    let idx = ((n as f32) * percentile / 100.0).ceil() as usize;
+    let cut = abs[idx.saturating_sub(1).min(n - 1)];
+    let scale = cut / qmax;
+    Ok(if scale == 0.0 { 1.0 } else { scale })
 }
 
 /// 対称量子化のスケール。全ゼロなら 1.0 を返す。
@@ -424,6 +499,47 @@ mod tests {
         assert!(QuantizedI8::quantize(&[1.0, f32::NAN]).is_err());
         assert!(QuantizedI8::quantize(&[f32::INFINITY]).is_err());
         assert!(QuantizedI4::quantize(&[f32::NEG_INFINITY]).is_err());
+    }
+
+    #[test]
+    fn calibration_clips_outliers() {
+        let values = [0.1f32, -0.2, 10.0, 0.05, -0.15];
+        // 中央値 (50%) は 0.15。
+        let scale = calibrate_scale(&values, 127.0, 50.0).unwrap();
+        assert!((scale - 0.15 / 127.0).abs() < 1e-9);
+        let q = QuantizedI8::quantize_with_scale(&values, scale).unwrap();
+        assert_eq!(*q.data.iter().max().unwrap(), 127);
+        assert_eq!(*q.data.iter().min().unwrap(), -127);
+        // 100% は最大値。
+        let full = calibrate_scale(&values, 127.0, 100.0).unwrap();
+        assert!((full - 10.0 / 127.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calibration_handles_zero_and_rejects_bad_args() {
+        assert_eq!(calibrate_scale(&[0.0, 0.0], 127.0, 90.0).unwrap(), 1.0);
+        assert!(calibrate_scale(&[1.0], 127.0, 0.0).is_err());
+        assert!(calibrate_scale(&[1.0], 127.0, 100.5).is_err());
+        assert!(calibrate_scale(&[f32::NAN], 127.0, 90.0).is_err());
+        assert!(calibrate_scale(&[], 127.0, 90.0).is_err());
+        assert!(calibrate_scale(&[1.0], 0.0, 90.0).is_err());
+        assert!(QuantizedI8::quantize_with_scale(&[1.0], 0.0).is_err());
+        assert!(QuantizedI8::quantize_with_scale(&[f32::INFINITY], 1.0).is_err());
+    }
+
+    #[test]
+    fn rows_calibrated_use_per_row_percentile() {
+        let x = [0.1f32, -0.2, 0.3, 5.0, -0.1, 0.2];
+        let q = QuantizedRows::quantize_calibrated(&x, 2, 3, 50.0).unwrap();
+        assert_eq!(q.rows(), 2);
+        // 2 行目は中央値 0.2 でスケールされる。
+        assert!((q.scales[1] - 0.2 / 127.0).abs() < 1e-9);
+        let back = q.dequantize();
+        // 外れ値 5.0 は飽和する。
+        assert!(back[3] < 1.0);
+        for i in [0usize, 1, 4, 5] {
+            assert!((x[i] - back[i]).abs() <= q.scales[i / 3] / 2.0 + 1e-6);
+        }
     }
 
     #[test]
