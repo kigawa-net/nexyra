@@ -4,10 +4,11 @@
 
 `Dockerfile` は `nexyra serve` と小さなデモモデルを含むイメージを作ります。
 モデルは `deploy/model/` に同梱した、kigawa-net の公開リポジトリの
-README / docs（約 2.2M 文字）で 2000 ステップ学習した約 1.56M パラメータの
-Transformer です。デモ用で、実用品質ではありません。
-コーパスは `python3 deploy/collect_kigawa_corpus.py > /tmp/kigawa-corpus.txt` で
-再生成できます（ローカルの公開リポジトリのチェックアウトを読みます）。
+README / docs（約 2.2M 文字）で学習した約 1.56M パラメータの Transformer です。
+さらに `--with-ai-logs` で OpenCode の NOTES / chat-history を赤秘処理して
+ファインチューニングしています（500 ステップ、lr 0.0003）。デモ用で、実用品質ではありません。
+コーパスは `python3 deploy/collect_kigawa_corpus.py [--with-ai-logs]` で再生成できます
+（ローカルの公開リポジトリのチェックアウトと AI ログを読みます）。
 
 ```bash
 docker build -t harbor.kigawa.net/private/nexyra:main-<sha> .
