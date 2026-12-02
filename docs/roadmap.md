@@ -331,6 +331,8 @@
 - SSE ストリーミング（`"stream": true`、chunked、CLI はトークン境界の UTF-8 を保持して配信）
 - Bearer 認証（`ApiConfig::with_token` / `Server::bind_with_config`。`/health` は除外。
   トークン比較は定数時間）と keep-alive（`Connection: keep-alive` で複数リクエストを処理）
+- `/v1/chat/completions`（messages を本文に連結して completion に変換。非ストリーミングと
+  SSE の `chat.completion.chunk` に対応）
 
 **成果物**
 
