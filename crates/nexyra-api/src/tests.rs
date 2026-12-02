@@ -569,11 +569,7 @@ fn chat_completion_maps_messages_to_completion() {
         r.body
     );
     assert!(r.body.contains(r#""role":"assistant""#), "{}", r.body);
-    assert!(
-        r.body.contains("system: be nice\\nuser: hi\\nassistant:"),
-        "{}",
-        r.body
-    );
+    assert!(r.body.contains("be nice\\nhi\\n"), "{}", r.body);
     assert!(r.body.contains("|5|0"), "{}", r.body);
 }
 

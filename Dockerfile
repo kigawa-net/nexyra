@@ -4,17 +4,19 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release -p nexyra-cli
 # 小さなデモモデルをイメージ内で学習する（品質より疎通確認用）。
-RUN mkdir -p /models/nexyra \
+# 同じコーパスを繰り返して、短文なら応答が返る程度まで学習する。
+RUN for i in $(seq 1 40); do cat deploy/corpus.txt; done > /tmp/corpus.txt \
+    && mkdir -p /models/nexyra \
     && ./target/release/nexyra-cli train \
-        --corpus deploy/corpus.txt \
+        --corpus /tmp/corpus.txt \
         --out /models/nexyra \
-        --steps 80 \
-        --seq-len 16 \
-        --batch 2 \
-        --hidden 32 \
-        --layers 1 \
+        --steps 400 \
+        --seq-len 32 \
+        --batch 4 \
+        --hidden 64 \
+        --layers 2 \
         --heads 4 \
-        --vocab 256 \
+        --vocab 512 \
         --lr 0.02 \
         --seed 7
 

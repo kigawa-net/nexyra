@@ -444,13 +444,11 @@ fn chat_request(req: &http::Request) -> std::result::Result<CompletionRequest, S
             Some(_) => return Err("message 'content' must be a string".into()),
             None => return Err("message 'content' is required".into()),
         };
-        prompt.push_str(role);
-        prompt.push_str(": ");
+        // ベースモデルなので、ロール名は付けず本文を続ける。
+        let _ = role;
         prompt.push_str(content);
         prompt.push('\n');
     }
-    // completion モデルへの最後の合図。
-    prompt.push_str("assistant:");
 
     let max_tokens = match json.get("max_tokens") {
         None | Some(Json::Null) => 16,
