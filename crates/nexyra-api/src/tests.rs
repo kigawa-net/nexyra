@@ -555,6 +555,62 @@ fn stream_error_after_start_is_error_event() {
 }
 
 #[test]
+fn chat_completion_maps_messages_to_completion() {
+    let s = start(Inspect);
+    let r = post(
+        s.addr(),
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"system","content":"be nice"},{"role":"user","content":"hi"}],"max_tokens":5,"temperature":0}"#,
+    );
+    assert_eq!(r.status, 200);
+    assert!(
+        r.body.contains(r#""object":"chat.completion""#),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains(r#""role":"assistant""#), "{}", r.body);
+    assert!(
+        r.body.contains("system: be nice\\nuser: hi\\nassistant:"),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains("|5|0"), "{}", r.body);
+}
+
+#[test]
+fn chat_streaming_uses_chat_chunks() {
+    let s = start(Fixed("hello".into()));
+    let r = post(
+        s.addr(),
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":true}"#,
+    );
+    assert_eq!(r.status, 200);
+    let body = dechunk(&r.body);
+    assert!(
+        body.contains(r#""object":"chat.completion.chunk""#),
+        "{body}"
+    );
+    assert!(body.contains(r#""content":"hello""#), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+}
+
+#[test]
+fn chat_validation_rejects_bad_messages() {
+    let s = start(Fixed("a".into()));
+    for body in [
+        r#"{}"#,
+        r#"{"messages":[]}"#,
+        r#"{"messages":[{"role":"user"}]}"#,
+        r#"{"messages":[{"role":"user","content":1}]}"#,
+    ] {
+        let r = post(s.addr(), "/v1/chat/completions", body);
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+        is_error_json(&r);
+    }
+}
+
+#[test]
 fn stream_field_must_be_boolean() {
     let s = start(Fixed("a".into()));
     let r = post(s.addr(), "/v1/completions", r#"{"prompt":"x","stream":1}"#);

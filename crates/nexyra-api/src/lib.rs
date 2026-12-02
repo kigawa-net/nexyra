@@ -303,7 +303,17 @@ fn handle_connection(
             }
             return;
         }
-        let (status, headers, body) = if req.path == "/v1/completions" && req.method == "POST" {
+        let (status, headers, body) = if req.path == "/v1/chat/completions" && req.method == "POST"
+        {
+            match chat_request(&req) {
+                Err(m) => (400, Vec::new(), error_body(&m, "invalid_request_error")),
+                Ok(creq) if creq.stream => {
+                    stream_chat(stream, completer, &creq);
+                    return;
+                }
+                Ok(creq) => chat_reply(completer, &creq),
+            }
+        } else if req.path == "/v1/completions" && req.method == "POST" {
             match parse_completion_request(&req) {
                 Err(m) => (400, Vec::new(), error_body(&m, "invalid_request_error")),
                 Ok(creq) if creq.stream => {
@@ -337,6 +347,7 @@ fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
     let allow = match req.path.as_str() {
         "/v1/models" | "/health" => "GET",
         "/v1/completions" => "POST",
+        "/v1/chat/completions" => "POST",
         _ => return bad(404, "not found"),
     };
     if req.method != allow {
@@ -406,6 +417,75 @@ fn parse_completion_request(req: &http::Request) -> std::result::Result<Completi
     })
 }
 
+fn chat_request(req: &http::Request) -> std::result::Result<CompletionRequest, String> {
+    if !req.has_content_length {
+        return Err("Content-Length header is required".into());
+    }
+    let text = std::str::from_utf8(&req.body).map_err(|_| "body is not valid UTF-8".to_string())?;
+    let json = Json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    if !matches!(json, Json::Object(_)) {
+        return Err("request body must be a JSON object".into());
+    }
+    let messages = match json.get("messages") {
+        Some(Json::Array(items)) if !items.is_empty() => items,
+        Some(Json::Array(_)) => return Err("'messages' must not be empty".into()),
+        Some(_) => return Err("'messages' must be an array".into()),
+        None => return Err("'messages' is required".into()),
+    };
+    let mut prompt = String::new();
+    for message in messages {
+        let role = match message.get("role") {
+            Some(Json::String(s)) => s.as_str(),
+            Some(_) => return Err("message 'role' must be a string".into()),
+            None => return Err("message 'role' is required".into()),
+        };
+        let content = match message.get("content") {
+            Some(Json::String(s)) => s.as_str(),
+            Some(_) => return Err("message 'content' must be a string".into()),
+            None => return Err("message 'content' is required".into()),
+        };
+        prompt.push_str(role);
+        prompt.push_str(": ");
+        prompt.push_str(content);
+        prompt.push('\n');
+    }
+    // completion モデルへの最後の合図。
+    prompt.push_str("assistant:");
+
+    let max_tokens = match json.get("max_tokens") {
+        None | Some(Json::Null) => 16,
+        Some(Json::Number(n)) => {
+            if n.fract() != 0.0 || *n < 0.0 || *n > f64::from(u32::MAX) {
+                return Err("'max_tokens' must be an integer in 0..=4294967295".into());
+            }
+            *n as usize
+        }
+        Some(_) => return Err("'max_tokens' must be a number".into()),
+    };
+    let temperature = match json.get("temperature") {
+        None | Some(Json::Null) => 0.0,
+        Some(Json::Number(n)) => {
+            let t = *n as f32;
+            if !t.is_finite() || t < 0.0 {
+                return Err("'temperature' must be a finite number >= 0".into());
+            }
+            t
+        }
+        Some(_) => return Err("'temperature' must be a number".into()),
+    };
+    let stream = match json.get("stream") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err("'stream' must be a boolean".into()),
+    };
+    Ok(CompletionRequest {
+        prompt,
+        max_tokens,
+        temperature,
+        stream,
+    })
+}
+
 fn next_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -438,6 +518,79 @@ fn completions_reply(completer: &dyn Completer, creq: &CompletionRequest) -> Rep
         escape(&resp.text)
     );
     (200, Vec::new(), body)
+}
+
+fn chat_reply(completer: &dyn Completer, creq: &CompletionRequest) -> Reply {
+    let resp = match catch_unwind(AssertUnwindSafe(|| completer.complete(creq))) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return bad(500, &format!("completion failed: {e}")),
+        Err(_) => return bad(500, "completion failed: internal error"),
+    };
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let body = format!(
+        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}}}",
+        escape(&next_id()),
+        escape(MODEL_ID),
+        escape(&resp.text)
+    );
+    (200, Vec::new(), body)
+}
+
+fn sse_chat_event(id: &str, created: u64, text: &str, finish_reason: Option<&str>) -> String {
+    let finish = match finish_reason {
+        Some(f) => escape(f),
+        None => "null".to_string(),
+    };
+    let delta = if text.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{\"content\":{}}}", escape(text))
+    };
+    format!(
+        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]}}\n\n",
+        escape(id),
+        escape(MODEL_ID)
+    )
+}
+
+fn stream_chat(
+    stream: &mut std::net::TcpStream,
+    completer: &dyn Completer,
+    creq: &CompletionRequest,
+) {
+    let id = next_id();
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let started = std::cell::Cell::new(false);
+    let outcome = {
+        let mut sink = |delta: &str| -> Result<()> {
+            if !started.get() {
+                http::start_chunked(stream, "text/event-stream")
+                    .map_err(|e| Error::io(format!("sse start: {e}")))?;
+                started.set(true);
+            }
+            http::write_chunk(stream, &sse_chat_event(&id, created, delta, None))
+                .map_err(|e| Error::io(format!("sse write: {e}")))
+        };
+        catch_unwind(AssertUnwindSafe(|| {
+            completer.complete_stream(creq, &mut sink)
+        }))
+    };
+    match outcome {
+        Ok(Ok(())) => {
+            if !started.get() {
+                let _ = http::start_chunked(stream, "text/event-stream");
+            }
+            let _ = http::write_chunk(stream, &sse_chat_event(&id, created, "", Some("stop")));
+            let _ = http::write_chunk(stream, "data: [DONE]\n\n");
+            let _ = http::end_chunks(stream);
+        }
+        Ok(Err(e)) => stream_error(stream, started.get(), &format!("completion failed: {e}")),
+        Err(_) => stream_error(stream, started.get(), "completion failed: internal error"),
+    }
 }
 
 /// SSE の 1 イベント（`data: {...}\n\n`）。
