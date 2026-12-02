@@ -10,7 +10,7 @@ impl Completer for Echo {
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
         Ok(CompletionResponse {
             text: format!("echo: {}", req.prompt),
-            model: "nexyra-lm".to_string(),
+            model: "nexyra-kotova".to_string(),
         })
     }
 }

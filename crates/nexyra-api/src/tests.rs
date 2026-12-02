@@ -140,7 +140,7 @@ fn get_models() {
     assert!(r.head.contains("Connection: close"));
     assert_eq!(
         r.body,
-        r#"{"object":"list","data":[{"id":"nexyra-lm","object":"model","owned_by":"nexyra"}]}"#
+        r#"{"object":"list","data":[{"id":"nexyra-kotova","object":"model","owned_by":"nexyra"}]}"#
     );
     let j = Json::parse(&r.body).unwrap();
     assert_eq!(j.get("object").and_then(Json::as_str), Some("list"));
@@ -182,7 +182,7 @@ fn completions_ok_and_content_length_matches() {
         .unwrap()
         .starts_with("cmpl-"));
     assert!(j.get("created").and_then(Json::as_f64).unwrap() > 1.0e9);
-    assert_eq!(j.get("model").and_then(Json::as_str), Some("nexyra-lm"));
+    assert_eq!(j.get("model").and_then(Json::as_str), Some("nexyra-kotova"));
     let Some(Json::Array(choices)) = j.get("choices") else {
         panic!("choices")
     };

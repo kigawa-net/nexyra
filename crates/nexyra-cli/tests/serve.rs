@@ -148,7 +148,7 @@ fn train_serve_http() {
         "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(st, 200, "{body}");
-    assert!(body.contains("nexyra-lm"));
+    assert!(body.contains("nexyra-kotova"));
 
     server.shutdown();
 }

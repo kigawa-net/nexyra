@@ -30,7 +30,7 @@ use json::{escape, Json};
 pub const CRATE_NAME: &str = "nexyra-api";
 
 /// API が公開するモデル ID。
-pub const MODEL_ID: &str = "nexyra-lm";
+pub const MODEL_ID: &str = "nexyra-kotova";
 
 /// 同時に処理する接続数の上限。超過分は 503 で即時に断る。
 const MAX_CONNECTIONS: usize = 64;

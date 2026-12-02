@@ -18,3 +18,10 @@ models/
 
 重みは `models/weights/`（`.gitignore` 対象）か外部ストレージに置き、
 チェックポイントの形式は `nexyra-checkpoint` の仕様に従います。
+
+## 配信中のデモモデル
+
+**Nexyra Kotova**（`nexyra-kotova`）は、kigawa-net の公開 README / docs で学習した
+約 1.56M パラメータのデモモデルです。重みとトークナイザは `deploy/model/` に置き、
+Kubernetes では initContainer が GitHub から取得します。API のモデル ID も
+`nexyra-kotova` です。
