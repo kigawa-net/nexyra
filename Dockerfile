@@ -3,21 +3,20 @@ FROM rust:bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p nexyra-cli
-# 小さなデモモデルをイメージ内で学習する（品質より疎通確認用）。
-# 同じコーパスを繰り返して、短文なら応答が返る程度まで学習する。
-RUN for i in $(seq 1 40); do cat deploy/corpus.txt; done > /tmp/corpus.txt \
-    && mkdir -p /models/nexyra \
+# 小さなデモモデルをイメージ内で学習する。
+# コーパスは Project Gutenberg のシェイクスピア（パブリックドメイン）。
+RUN mkdir -p /models/nexyra \
     && ./target/release/nexyra-cli train \
-        --corpus /tmp/corpus.txt \
+        --corpus deploy/corpus.txt \
         --out /models/nexyra \
-        --steps 400 \
-        --seq-len 32 \
-        --batch 4 \
-        --hidden 64 \
-        --layers 2 \
+        --steps 2000 \
+        --seq-len 48 \
+        --batch 8 \
+        --hidden 96 \
+        --layers 3 \
         --heads 4 \
-        --vocab 512 \
-        --lr 0.02 \
+        --vocab 1000 \
+        --lr 0.003 \
         --seed 7
 
 FROM debian:bookworm-slim

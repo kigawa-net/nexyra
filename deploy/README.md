@@ -2,13 +2,16 @@
 
 ## コンテナイメージ
 
-`Dockerfile` は `nexyra serve` と小さなデモモデル（`deploy/corpus.txt` から学習）を
-含むイメージを作ります。モデルは疎通確認用で、品質は高くありません。
+`Dockerfile` は `nexyra serve` と小さなデモモデルを含むイメージを作ります。
+モデルは `deploy/corpus.txt`（シェイクスピア、パブリックドメイン）で 2000 ステップ
+学習した約 50 万パラメータの Transformer です。デモ用で、実用品質ではありません。
 
 ```bash
 docker build -t harbor.kigawa.net/private/nexyra:main-<sha> .
 docker push harbor.kigawa.net/private/nexyra:main-<sha>
 ```
+
+ビルド時にデモモデルを学習するため、CPU で数分かかります。
 
 ## Kubernetes
 
