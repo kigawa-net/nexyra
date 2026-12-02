@@ -56,6 +56,7 @@ name = "nexyra-backend-levelzero"
 version = "0.1.0"
 dependencies = [
  "nexyra-backend-cpu",
+ "nexyra-backend-vulkan",
  "nexyra-compute",
  "nexyra-core",
  "nexyra-kernel",

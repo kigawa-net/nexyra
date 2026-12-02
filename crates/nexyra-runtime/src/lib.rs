@@ -153,6 +153,27 @@ mod tests {
     }
 
     #[test]
+    fn recovery_after_leave_is_quick() {
+        use std::time::{Duration, Instant};
+
+        let mut rt = Runtime::new(Membership::new(100).unwrap());
+        for id in 1..=4 {
+            rt.node_join(node(id, 100, 0)).unwrap();
+        }
+        rt.set_modules(vec![module("a", 40, 2), module("b", 40, 2)]);
+        rt.replan(0).unwrap();
+        let start = Instant::now();
+        let p = rt.handle_leave(4, 1).unwrap();
+        let elapsed = start.elapsed();
+        for (_, nodes) in p.iter() {
+            assert!(!nodes.contains(&4), "dead node 4 must not be placed");
+            assert_eq!(nodes.len(), 2);
+        }
+        assert!(elapsed < Duration::from_secs(1), "replan took {elapsed:?}");
+        println!("recovery after leave: {elapsed:?}");
+    }
+
+    #[test]
     fn expired_nodes_are_excluded() {
         let mut rt = Runtime::new(Membership::new(100).unwrap());
         rt.node_join(node(1, 100, 0)).unwrap();

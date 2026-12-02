@@ -176,6 +176,14 @@ impl Backend for LevelZeroBackend {
 mod tests {
     use super::*;
 
+    fn close(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            let tol = 1e-4f32.max(1e-4 * w.abs());
+            assert!((g - w).abs() <= tol, "{what}[{i}]: {g} vs {w}");
+        }
+    }
+
     #[test]
     fn add_and_matmul_match_cpu() {
         let be = LevelZeroBackend::new();
@@ -219,5 +227,83 @@ mod tests {
             assert_eq!(be.device(), Device::CPU);
             assert_eq!(be.name(), "cpu-fallback");
         }
+    }
+
+    #[test]
+    fn matches_cpu_for_all_ops() {
+        let lz = LevelZeroBackend::new();
+        let cpu = CpuBackend::new();
+        let a = [0.5f32, -1.0, 2.0, 3.5, -0.25, 0.0];
+        let b = [1.5f32, 0.5, -0.5, 2.0, 4.0, -2.0];
+        let mut got = [0.0f32; 6];
+        let mut want = [0.0f32; 6];
+        macro_rules! binary {
+            ($name:literal, $method:ident) => {{
+                lz.$method(&a, &b, &mut got).unwrap();
+                cpu.$method(&a, &b, &mut want).unwrap();
+                close(&got, &want, $name);
+            }};
+        }
+        binary!("add", add);
+        binary!("sub", sub);
+        binary!("mul", mul);
+        binary!("div", div);
+
+        macro_rules! unary {
+            ($name:literal, $method:ident) => {{
+                lz.$method(&a, &mut got).unwrap();
+                cpu.$method(&a, &mut want).unwrap();
+                close(&got, &want, $name);
+            }};
+        }
+        unary!("relu", relu);
+        unary!("silu", silu);
+        unary!("gelu", gelu);
+        close(&[lz.sum(&a).unwrap()], &[cpu.sum(&a).unwrap()], "sum");
+        close(&[lz.mean(&a).unwrap()], &[cpu.mean(&a).unwrap()], "mean");
+        close(&[lz.max(&a).unwrap()], &[cpu.max(&a).unwrap()], "max");
+
+        let x: Vec<f32> = (0..12).map(|i| (i as f32) * 0.2 - 1.0).collect();
+        let mut got = vec![0.0f32; 12];
+        let mut want = vec![0.0f32; 12];
+        lz.softmax(&x, &mut got, 3, 4).unwrap();
+        cpu.softmax(&x, &mut want, 3, 4).unwrap();
+        close(&got, &want, "softmax");
+
+        let weight = [1.0f32, 0.5, -1.0, 2.0];
+        lz.rms_norm(&x, &weight, &mut got, 3, 4, 1e-5).unwrap();
+        cpu.rms_norm(&x, &weight, &mut want, 3, 4, 1e-5).unwrap();
+        close(&got, &want, "rms_norm");
+
+        let bias = [0.1f32, -0.2, 0.3, 0.4];
+        lz.layer_norm(&x, &weight, &bias, &mut got, 3, 4, 1e-5)
+            .unwrap();
+        cpu.layer_norm(&x, &weight, &bias, &mut want, 3, 4, 1e-5)
+            .unwrap();
+        close(&got, &want, "layer_norm");
+    }
+
+    #[test]
+    fn vulkan_and_levelzero_agree() {
+        let Ok(vk) = nexyra_backend_vulkan::VulkanBackend::new() else {
+            return;
+        };
+        let lz = LevelZeroBackend::new();
+        let (a, b): (Vec<f32>, Vec<f32>) = (
+            (0..1031).map(|i| (i as f32) * 0.01 - 5.0).collect(),
+            (0..1031).map(|i| 3.0 / (i as f32 + 1.0) - 0.5).collect(),
+        );
+        let vk_add = vk.add(&a, &b).unwrap();
+        let mut lz_add = vec![0.0f32; a.len()];
+        lz.add(&a, &b, &mut lz_add).unwrap();
+        close(&lz_add, &vk_add, "add");
+
+        let (m, k, n) = (33usize, 35, 37);
+        let lhs: Vec<f32> = (0..m * k).map(|i| (i % 11) as f32 - 5.0).collect();
+        let rhs: Vec<f32> = (0..k * n).map(|i| (i % 7) as f32 - 3.0).collect();
+        let vk_mm = vk.matmul(&lhs, &rhs, m, k, n).unwrap();
+        let mut lz_mm = vec![0.0f32; m * n];
+        lz.matmul(&lhs, &rhs, &mut lz_mm, m, k, n).unwrap();
+        close(&lz_mm, &vk_mm, "matmul");
     }
 }

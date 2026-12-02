@@ -292,6 +292,18 @@
 
 ## Phase 7 — WAN Optimization
 
+前倒し・着手済み:
+
+- 疑似 WAN 遅延下の AllReduce 計測（`nexyra-collective` の `wan_all_reduce`。
+  3 ランク・48k floats で、遅延 1 ms/メッセージ → 4.6 ms（40 MiB/s）、
+  50 ms → 202 ms（0.9 MiB/s）。遅延に対してほぼ線形）
+- ノード離脱から再配置までの時間計測（`nexyra-runtime` の `recovery_bench`。
+  4 ノード・2 モジュールで avg 約 1.4 µs、max 約 4.4 µs。ネットワークと
+  チェックポイント復旧は含まない）
+- 異種 GPU バックエンド（Vulkan / Level Zero / HIP）の基盤。Level Zero は
+  CPU フォールバック付きで `Backend` に接続済み。Vulkan と Level Zero の
+  add / matmul が一致することをテストで検証
+
 **成果物**
 
 - 潜在表現の圧縮・活性化量子化
