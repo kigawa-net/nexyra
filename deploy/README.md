@@ -17,8 +17,9 @@ docker push harbor.kigawa.net/private/nexyra:main-<sha>
 
 マニフェストは `kigawa-net/kigawa-net-k8s` の `nexyra/` と `apps/nexyra-app.yml`。
 ArgoCD アプリ `kigawa-net-nexyra-app` が namespace `kigawa-net-nexyra` に
-Deployment / Service を作ります。イメージを更新するときは Deployment の
-`image` タグを変えて main に反映します。
+Deployment / Service を作ります。モデルは initContainer が GitHub の
+`deploy/model/`（コミット固定 URL）から `/models/nexyra` へダウンロードするため、
+モデルだけを差し替えるときはイメージを作り直さずに URL のコミットを変えられます。
 
 LiteLLM からは `nexyra` という completion モデルとして見えます
 （`kigawa-net-k8s/litellm/configmap.yaml`）。`mode: completion` と
