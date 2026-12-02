@@ -118,7 +118,7 @@
 - 生成結果がトークナイザの往復変換と一致する
 - `nexyra-cli` から学習と生成を実行できる
 
-## Phase 4 — GPU Compute（進行中）
+## Phase 4 — GPU Compute（完了）
 
 実装済み:
 
@@ -152,11 +152,9 @@
 - `vec4` 版 add（`elementwise_add_vec4` / `VulkanBackend::add_vec4`）を実装して評価。
   Arc A750 では 1024〜4M 要素で約 2〜8% 遅く、採用せず（`add_vec4_bench`）
 
-未着手:
+検討済み（不採用・保留）:
 
-- ダブルバッファ（現状の `add_batch` は 1 submit + device-local staging で十分なため保留）
-
-検討済み（不採用）:
+- ダブルバッファ: 現状の `add_batch` は 1 submit + device-local staging で十分なため保留
 
 - 64×64 レジスタブロッキング（各 4×4）: 256³ では workgroup が 16 個しか出ず、
   Arc A750 で 49–53 GFLOP/s と現行より遅い
@@ -256,7 +254,7 @@
 - ノードを 1 台落としても学習が再開する
 - 通信量・RTT・待機時間を計測できる
 
-## Phase 6 — Dynamic Neural Graph（進行中）
+## Phase 6 — Dynamic Neural Graph（完了）
 
 実装済み:
 
