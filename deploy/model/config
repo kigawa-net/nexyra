@@ -1,5 +1,5 @@
 nexyra-config 1
-vocab_size=1000
+vocab_size=2000
 hidden_size=128
 num_layers=4
 num_heads=8
