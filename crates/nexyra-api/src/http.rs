@@ -23,6 +23,10 @@ pub struct Request {
     pub path: String,
     pub body: Vec<u8>,
     pub has_content_length: bool,
+    /// `Connection: keep-alive` が指定されたか。
+    pub keep_alive: bool,
+    /// `Authorization` ヘッダ（あれば）。
+    pub authorization: Option<String>,
 }
 
 /// HTTP レベルのエラー（ステータスとメッセージ）。
@@ -43,6 +47,7 @@ pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -124,6 +129,8 @@ pub fn read_request(stream: &mut TcpStream, stop: &AtomicBool) -> Result<Request
     let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut keep_alive = false;
+    let mut authorization: Option<String> = None;
     let mut count = 0;
     for line in lines {
         count += 1;
@@ -139,6 +146,14 @@ pub fn read_request(stream: &mut TcpStream, stop: &AtomicBool) -> Result<Request
         let value = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(herr(400, "Transfer-Encoding (chunked) is not supported"));
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            keep_alive = value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("keep-alive"));
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            authorization = Some(value.to_string());
         }
         if name.eq_ignore_ascii_case("content-length") {
             if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -169,6 +184,8 @@ pub fn read_request(stream: &mut TcpStream, stop: &AtomicBool) -> Result<Request
         path,
         body: buf[body_start..body_start + len].to_vec(),
         has_content_length: content_length.is_some(),
+        keep_alive,
+        authorization,
     })
 }
 
@@ -179,8 +196,20 @@ pub fn write_response(
     extra_headers: &[(&str, &str)],
     body: &str,
 ) {
+    write_response_conn(stream, status, extra_headers, body, false);
+}
+
+/// `keep_alive` を指定してレスポンスを書き出す。
+pub fn write_response_conn(
+    stream: &mut TcpStream,
+    status: u16,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+    keep_alive: bool,
+) {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut out = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
         reason(status),
         body.len()
     );

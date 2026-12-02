@@ -90,6 +90,35 @@ fn start(c: impl Completer + 'static) -> RunningServer {
     Server::bind("127.0.0.1:0", c).unwrap()
 }
 
+fn start_with_token(c: impl Completer + 'static, token: &str) -> RunningServer {
+    Server::bind_with_config("127.0.0.1:0", c, ApiConfig::with_token(token).unwrap()).unwrap()
+}
+
+/// 1 レスポンス分だけ読む（Content-Length を使う）。
+fn read_one(s: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        s.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8(head.clone()).unwrap();
+    let len: usize = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).unwrap();
+    let mut out = text;
+    out.push_str(&String::from_utf8(body).unwrap());
+    out
+}
+
 fn is_error_json(r: &Resp) {
     let j = Json::parse(&r.body).unwrap();
     assert!(
@@ -531,4 +560,48 @@ fn stream_field_must_be_boolean() {
     let r = post(s.addr(), "/v1/completions", r#"{"prompt":"x","stream":1}"#);
     assert_eq!(r.status, 400);
     is_error_json(&r);
+}
+
+#[test]
+fn auth_requires_bearer_token() {
+    let s = start_with_token(Fixed("a".into()), "secret");
+    let addr = s.addr();
+
+    let r = get(addr, "/v1/models");
+    assert_eq!(r.status, 401);
+    assert!(r.head.contains("WWW-Authenticate: Bearer"));
+    is_error_json(&r);
+
+    let r = raw(
+        addr,
+        b"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\n\r\n",
+    );
+    assert_eq!(r.status, 401);
+
+    let r = raw(
+        addr,
+        b"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\n\r\n",
+    );
+    assert_eq!(r.status, 200);
+
+    // ヘルスチェックは認証不要。
+    assert_eq!(get(addr, "/health").status, 200);
+}
+
+#[test]
+fn keep_alive_serves_two_requests() {
+    let s = start(Fixed("a".into()));
+    let mut stream = TcpStream::connect(s.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    for _ in 0..2 {
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        let response = read_one(&mut stream);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("Connection: keep-alive"), "{response}");
+        assert!(response.ends_with(r#"{"status":"ok"}"#), "{response}");
+    }
 }

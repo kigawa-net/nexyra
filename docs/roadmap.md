@@ -329,7 +329,8 @@
   `/health`。HTTP/1.1 と JSON は自前実装。`Completer` トレイトでモデルを差し替える
 - `nexyra serve` で保存済みモデルを配信（CLI が `Completer` を実装、生成は Mutex で直列化）
 - SSE ストリーミング（`"stream": true`、chunked、CLI はトークン境界の UTF-8 を保持して配信）
-- 認証・keep-alive は未実装
+- Bearer 認証（`ApiConfig::with_token` / `Server::bind_with_config`。`/health` は除外。
+  トークン比較は定数時間）と keep-alive（`Connection: keep-alive` で複数リクエストを処理）
 
 **成果物**
 

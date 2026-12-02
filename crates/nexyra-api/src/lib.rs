@@ -57,6 +57,39 @@ pub struct CompletionResponse {
     pub model: String,
 }
 
+/// API サーバーの設定。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApiConfig {
+    /// 設定すると `Authorization: Bearer <token>` を要求する。`/health` は除外。
+    pub auth_token: Option<String>,
+}
+
+impl ApiConfig {
+    /// トークン付きの設定を作る。空文字はエラー。
+    pub fn with_token(token: impl Into<String>) -> Result<Self> {
+        let token = token.into();
+        if token.is_empty() || token.len() > 1024 {
+            return Err(Error::invalid_argument(
+                "api: auth token must be 1..=1024 bytes",
+            ));
+        }
+        Ok(Self {
+            auth_token: Some(token),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(token) = &self.auth_token {
+            if token.is_empty() || token.len() > 1024 {
+                return Err(Error::invalid_argument(
+                    "api: auth token must be 1..=1024 bytes",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 補完を行うバックエンド。複数の接続スレッドから同時に呼ばれる。
 pub trait Completer: Send + Sync {
     /// プロンプトを補完する。エラーは HTTP 500 として返される。
@@ -89,6 +122,12 @@ impl<C: Completer + 'static> Server<C> {
     ///
     /// ポート 0 を指定すると空きポートが割り当てられる（[`RunningServer::addr`] で取得）。
     pub fn bind(addr: &str, completer: C) -> Result<RunningServer> {
+        Self::bind_with_config(addr, completer, ApiConfig::default())
+    }
+
+    /// 認証などの設定を指定して起動する。
+    pub fn bind_with_config(addr: &str, completer: C, config: ApiConfig) -> Result<RunningServer> {
+        config.validate()?;
         let listener =
             TcpListener::bind(addr).map_err(|e| Error::io(format!("bind {addr}: {e}")))?;
         listener
@@ -99,10 +138,11 @@ impl<C: Completer + 'static> Server<C> {
             .map_err(|e| Error::io(e.to_string()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let completer: Arc<dyn Completer> = Arc::new(completer);
+        let config = Arc::new(config);
         let accept_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("nexyra-api-accept".into())
-            .spawn(move || accept_loop(&listener, &completer, &accept_stop))
+            .spawn(move || accept_loop(&listener, &completer, &accept_stop, &config))
             .map_err(|e| Error::io(e.to_string()))?;
         Ok(RunningServer {
             addr: local,
@@ -144,7 +184,12 @@ impl Drop for RunningServer {
     }
 }
 
-fn accept_loop(listener: &TcpListener, completer: &Arc<dyn Completer>, stop: &Arc<AtomicBool>) {
+fn accept_loop(
+    listener: &TcpListener,
+    completer: &Arc<dyn Completer>,
+    stop: &Arc<AtomicBool>,
+    config: &Arc<ApiConfig>,
+) {
     let active = Arc::new(AtomicUsize::new(0));
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
@@ -166,11 +211,12 @@ fn accept_loop(listener: &TcpListener, completer: &Arc<dyn Completer>, stop: &Ar
                 let completer = Arc::clone(completer);
                 let stop = Arc::clone(stop);
                 let active_c = Arc::clone(&active);
+                let config = Arc::clone(config);
                 let spawned =
                     thread::Builder::new()
                         .name("nexyra-api-conn".into())
                         .spawn(move || {
-                            handle_connection(&mut stream, completer.as_ref(), &stop);
+                            handle_connection(&mut stream, completer.as_ref(), &stop, &config);
                             active_c.fetch_sub(1, Ordering::SeqCst);
                         });
                 match spawned {
@@ -199,36 +245,81 @@ fn error_body(message: &str, kind: &str) -> String {
     )
 }
 
+fn token_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `Authorization: Bearer` を検証する。`/health` は認証不要。
+fn check_auth(req: &http::Request, config: &ApiConfig) -> Result<()> {
+    let Some(token) = &config.auth_token else {
+        return Ok(());
+    };
+    if req.path == "/health" {
+        return Ok(());
+    }
+    let supplied = req.authorization.as_deref().and_then(|value| {
+        let (scheme, rest) = value.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+    });
+    match supplied {
+        Some(value) if token_eq(value.as_bytes(), token.as_bytes()) => Ok(()),
+        _ => Err(Error::invalid_argument("unauthorized")),
+    }
+}
+
 fn handle_connection(
     stream: &mut std::net::TcpStream,
     completer: &dyn Completer,
     stop: &AtomicBool,
+    config: &ApiConfig,
 ) {
-    let req = match http::read_request(stream, stop) {
-        Ok(r) => r,
-        Err(e) => {
-            let kind = if e.status >= 500 {
-                "server_error"
-            } else {
-                "invalid_request_error"
-            };
-            http::write_response(stream, e.status, &[], &error_body(&e.message, kind));
-            return;
-        }
-    };
-    let (status, headers, body) = if req.path == "/v1/completions" && req.method == "POST" {
-        match parse_completion_request(&req) {
-            Err(m) => (400, Vec::new(), error_body(&m, "invalid_request_error")),
-            Ok(creq) if creq.stream => {
-                stream_completions(stream, completer, &creq);
+    loop {
+        let req = match http::read_request(stream, stop) {
+            Ok(r) => r,
+            Err(e) => {
+                let kind = if e.status >= 500 {
+                    "server_error"
+                } else {
+                    "invalid_request_error"
+                };
+                http::write_response(stream, e.status, &[], &error_body(&e.message, kind));
                 return;
             }
-            Ok(creq) => completions_reply(completer, &creq),
+        };
+        let keep_alive = req.keep_alive;
+        if check_auth(&req, config).is_err() {
+            http::write_response_conn(
+                stream,
+                401,
+                &[("WWW-Authenticate", "Bearer")],
+                &error_body("missing or invalid bearer token", "invalid_request_error"),
+                keep_alive,
+            );
+            if keep_alive {
+                continue;
+            }
+            return;
         }
-    } else {
-        route(&req, completer)
-    };
-    http::write_response(stream, status, &headers, &body);
+        let (status, headers, body) = if req.path == "/v1/completions" && req.method == "POST" {
+            match parse_completion_request(&req) {
+                Err(m) => (400, Vec::new(), error_body(&m, "invalid_request_error")),
+                Ok(creq) if creq.stream => {
+                    stream_completions(stream, completer, &creq);
+                    return;
+                }
+                Ok(creq) => completions_reply(completer, &creq),
+            }
+        } else {
+            route(&req, completer)
+        };
+        http::write_response_conn(stream, status, &headers, &body, keep_alive);
+        if !keep_alive {
+            return;
+        }
+    }
 }
 
 type Reply = (u16, Vec<(&'static str, &'static str)>, String);
