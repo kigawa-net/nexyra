@@ -1,0 +1,8 @@
+nexyra-config 1
+vocab_size=1000
+hidden_size=128
+num_layers=4
+num_heads=8
+max_seq_len=64
+rms_eps=0.00001
+tie_embeddings=false
