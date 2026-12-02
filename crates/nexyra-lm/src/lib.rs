@@ -265,6 +265,65 @@ impl TransformerLm {
         }
     }
 
+    /// 系列ごとの長さが異なるバッチ forward。
+    ///
+    /// 各系列を最長に合わせて 0 でパディングし、logits `[batch * max_len, vocab]` を
+    /// 返す。有効な行は各系列の先頭 `seqs[s].len()` 行だけ。`(logits, max_len)` を返す。
+    /// 空の系列、または最長が `max_seq_len` を超える場合はエラー。
+    pub fn forward_batch_varlen(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        seqs: &[&[u32]],
+    ) -> Result<(NodeId, usize)> {
+        if seqs.is_empty() {
+            return Err(Error::invalid_argument(
+                "TransformerLm: batch must be non-empty",
+            ));
+        }
+        let batch = seqs.len();
+        let lengths: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
+        if lengths.contains(&0) {
+            return Err(Error::invalid_argument(
+                "TransformerLm: every sequence must be non-empty",
+            ));
+        }
+        let max_len = *lengths.iter().max().expect("non-empty");
+        if max_len > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: max length {max_len} exceeds {}",
+                self.config.max_seq_len
+            )));
+        }
+        let mut tokens = Vec::with_capacity(batch * max_len);
+        for seq in seqs {
+            tokens.extend_from_slice(seq);
+            tokens.resize(tokens.len() + (max_len - seq.len()), 0);
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+        let mut x = self.embedding.forward(graph, be, &tokens)?;
+        for b in &self.blocks {
+            x = b.forward_batched_lengths(graph, be, x, batch, max_len, &lengths)?;
+        }
+        let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+        let out = match &self.head {
+            Some(head) => head.forward(graph, be, x)?,
+            None => {
+                let wt = graph.transpose(be, self.embedding_table())?;
+                graph.matmul(be, x, wt)?
+            }
+        };
+        Ok((out, max_len))
+    }
+
     /// 空の KV cache を作る。
     pub fn new_cache(&self) -> LmCache {
         LmCache {

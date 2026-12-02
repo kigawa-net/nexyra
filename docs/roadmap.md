@@ -97,14 +97,12 @@
 - 検証損失とベストチェックポイント（`--val-corpus`・`--val-every`・`--save-best`）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 
-残り（完了条件の外のフォローアップ）:
-
-- 可変長系列のバッチ（現状は同一 seq_len のみ）
-
-改善済み:
+フォローアップ:
 
 - 生成時のキャッシュ更新を in-place 化（`forward_step`。失敗時は追加分を切り詰めて
   元に戻すため、毎ステップの全体コピーが不要）
+- 可変長系列のバッチ（`forward_batch_varlen` / `forward_batched_lengths`。
+  パディング + 系列長マスク。2 系列で個別 forward と一致することを検証）
 
 **成果物**
 

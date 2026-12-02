@@ -452,6 +452,60 @@ impl Attention {
         self.forward_masked(graph, be, x, batch, seq)
     }
 
+    /// 系列ごとの長さを指定したバッチ forward。`x` は `[batch * max_len, hidden]` で、
+    /// 各系列は `max_len` 行に 0 パディングされている前提。
+    ///
+    /// マスクは「同じ系列・系列長未満・（causal なら）自分以前」だけを通す。
+    /// パディング行の出力は不定なので、呼び出し側は有効長だけを使うこと。
+    pub fn forward_batched_lengths(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        batch: usize,
+        max_len: usize,
+        lengths: &[usize],
+    ) -> Result<NodeId> {
+        if batch == 0 || max_len == 0 || lengths.len() != batch {
+            return Err(Error::invalid_argument(format!(
+                "Attention: batch {batch}, max_len {max_len}, lengths {}",
+                lengths.len()
+            )));
+        }
+        if let Some(&bad) = lengths.iter().find(|&&l| l == 0 || l > max_len) {
+            return Err(Error::invalid_argument(format!(
+                "Attention: length {bad} is outside 1..={max_len}"
+            )));
+        }
+        let n = batch * max_len;
+        match graph.value(x)?.shape().dims() {
+            &[rows, _] if rows == n => {}
+            d => {
+                return Err(Error::shape(format!(
+                    "Attention: expected [{n}, hidden], got {d:?}"
+                )))
+            }
+        }
+        let mut m = vec![0.0; n * n];
+        for i in 0..n {
+            let si = i / max_len;
+            let li = lengths[si];
+            for j in 0..n {
+                let sj = j / max_len;
+                let lj = lengths[sj];
+                let visible = si == sj
+                    && i % max_len < li
+                    && j % max_len < lj
+                    && (!self.causal || j % max_len <= i % max_len);
+                if !visible {
+                    m[i * n + j] = MASK_VALUE;
+                }
+            }
+        }
+        let mask = graph.leaf(tensor(&[n, n], m)?, false);
+        self.forward_core(graph, be, x, n, Some(mask))
+    }
+
     fn forward_masked(
         &self,
         graph: &mut Graph,
@@ -476,6 +530,17 @@ impl Attention {
         } else {
             None
         };
+        self.forward_core(graph, be, x, n, mask)
+    }
+
+    fn forward_core(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        n: usize,
+        mask: Option<NodeId>,
+    ) -> Result<NodeId> {
         let inv_sqrt = 1.0 / (self.head_dim as f32).sqrt();
         let mut acc: Option<NodeId> = None;
         for head in &self.heads {
@@ -686,6 +751,26 @@ impl TransformerBlock {
     ) -> Result<NodeId> {
         let n1 = self.norm1.forward(graph, be, x)?;
         let a = self.attn.forward_batched(graph, be, n1, batch, seq)?;
+        let x = graph.add(be, x, a)?;
+        let n2 = self.norm2.forward(graph, be, x)?;
+        let f = self.ff.forward(graph, be, n2)?;
+        graph.add(be, x, f)
+    }
+
+    /// 系列ごとの長さを指定したバッチ forward。`x` は `[batch * max_len, hidden]`。
+    pub fn forward_batched_lengths(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        batch: usize,
+        max_len: usize,
+        lengths: &[usize],
+    ) -> Result<NodeId> {
+        let n1 = self.norm1.forward(graph, be, x)?;
+        let a = self
+            .attn
+            .forward_batched_lengths(graph, be, n1, batch, max_len, lengths)?;
         let x = graph.add(be, x, a)?;
         let n2 = self.norm2.forward(graph, be, x)?;
         let f = self.ff.forward(graph, be, n2)?;

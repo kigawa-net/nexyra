@@ -251,6 +251,34 @@ fn forward_batch_matches_individual_forwards() {
 }
 
 #[test]
+fn forward_batch_varlen_matches_individual_forwards() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    let a = [1u32, 2, 3, 4, 5];
+    let b = [7u32, 6, 5];
+    let (y, max_len) = lm.forward_batch_varlen(&mut g, &be, &[&a, &b]).unwrap();
+    assert_eq!(max_len, 5);
+    assert_eq!(g.value(y).unwrap().shape().dims(), &[10, 20]);
+    let got = g.value(y).unwrap().to_vec();
+    let ya = lm.forward(&mut g, &be, &a).unwrap();
+    let yb = lm.forward(&mut g, &be, &b).unwrap();
+    let want_a = g.value(ya).unwrap().to_vec();
+    let want_b = g.value(yb).unwrap().to_vec();
+    close(&got[..5 * 20], &want_a);
+    close(&got[5 * 20..8 * 20], &want_b);
+}
+
+#[test]
+fn forward_batch_varlen_errors() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    assert!(lm.forward_batch_varlen(&mut g, &be, &[]).is_err());
+    assert!(lm.forward_batch_varlen(&mut g, &be, &[&[]]).is_err());
+    let long = vec![1u32; 65];
+    assert!(lm.forward_batch_varlen(&mut g, &be, &[&long]).is_err());
+}
+
+#[test]
 fn forward_batch_errors() {
     let be = CpuBackend::new();
     let (mut g, lm) = setup(false);
