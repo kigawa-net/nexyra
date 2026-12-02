@@ -433,6 +433,7 @@ fn chat_request(req: &http::Request) -> std::result::Result<CompletionRequest, S
         None => return Err("'messages' is required".into()),
     };
     let mut prompt = String::new();
+    let mut first = true;
     for message in messages {
         let role = match message.get("role") {
             Some(Json::String(s)) => s.as_str(),
@@ -446,8 +447,11 @@ fn chat_request(req: &http::Request) -> std::result::Result<CompletionRequest, S
         };
         // ベースモデルなので、ロール名は付けず本文を続ける。
         let _ = role;
+        if !first {
+            prompt.push('\n');
+        }
+        first = false;
         prompt.push_str(content);
-        prompt.push('\n');
     }
 
     let max_tokens = match json.get("max_tokens") {
