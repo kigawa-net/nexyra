@@ -158,6 +158,77 @@ pub fn all_gather(
     Ok(())
 }
 
+/// 全ランクが全ランクへ別々のチャンクを送るための直接リンク。
+///
+/// リングではなく全対全の接続を前提とする。送信は全ピア分を先に行い、その後で
+/// 受信する（小さなチャンク向け。大きなチャンクは非同期送信が必要）。
+pub trait MeshLink {
+    /// `to` ランクへチャンクを送る。
+    fn send_to(&mut self, to: usize, chunk: &[f32]) -> Result<()>;
+    /// `from` ランクからチャンクを受け取る。
+    fn recv_from(&mut self, from: usize) -> Result<Vec<f32>>;
+}
+
+/// 全ランクが全ランクへ別々のチャンクを送る（all-to-all、直接リンク版）。
+///
+/// `send` は `world` 個のチャンクを連結したもので、`send[d*chunk..(d+1)*chunk]`
+/// がランク `d` 宛て。`recv` も同じ長さで、ランク `s` から届いたチャンクが
+/// `recv[s*chunk..(s+1)*chunk]` に入る。
+///
+/// 分割テンソルの再配置（各ランクが担当シャードを入れ替える）に使う。
+/// `send.len()` が `world` で割り切れない場合は `Error::InvalidArgument`。
+pub fn all_to_all_mesh(
+    link: &mut impl MeshLink,
+    rank: usize,
+    world: usize,
+    send: &[f32],
+    recv: &mut [f32],
+) -> Result<()> {
+    if world == 0 {
+        return Err(invalid("world size must be greater than 0"));
+    }
+    if rank >= world {
+        return Err(invalid(format!("rank {rank} is outside world {world}")));
+    }
+    if send.len() % world != 0 {
+        return Err(invalid(format!(
+            "all_to_all_mesh: send length {} is not divisible by world {world}",
+            send.len()
+        )));
+    }
+    if recv.len() != send.len() {
+        return Err(Error::shape(format!(
+            "all_to_all_mesh: expected {} floats, got {}",
+            send.len(),
+            recv.len()
+        )));
+    }
+    let chunk = send.len() / world;
+    recv[rank * chunk..(rank + 1) * chunk].copy_from_slice(&send[rank * chunk..(rank + 1) * chunk]);
+    if world == 1 || chunk == 0 {
+        return Ok(());
+    }
+    for to in 0..world {
+        if to != rank {
+            link.send_to(to, &send[to * chunk..(to + 1) * chunk])?;
+        }
+    }
+    for from in 0..world {
+        if from == rank {
+            continue;
+        }
+        let incoming = link.recv_from(from)?;
+        if incoming.len() != chunk {
+            return Err(Error::shape(format!(
+                "all_to_all_mesh: expected {chunk} floats from rank {from}, got {}",
+                incoming.len()
+            )));
+        }
+        recv[from * chunk..(from + 1) * chunk].copy_from_slice(&incoming);
+    }
+    Ok(())
+}
+
 /// `root` の `data` を全ランクへ配る（リング順に転送する）。
 ///
 /// `world == 1` は何もしない。`root >= world` は `Error::InvalidArgument`。
@@ -220,6 +291,27 @@ mod tests {
 
         fn recv_prev(&mut self) -> Result<Vec<f32>> {
             self.rx
+                .recv()
+                .map_err(|e| Error::io(format!("collective recv: {e}")))
+        }
+    }
+
+    struct SimMesh {
+        tx: Vec<Sender<Vec<f32>>>,
+        rx: Vec<Option<Receiver<Vec<f32>>>>,
+    }
+
+    impl MeshLink for SimMesh {
+        fn send_to(&mut self, to: usize, chunk: &[f32]) -> Result<()> {
+            self.tx[to]
+                .send(chunk.to_vec())
+                .map_err(|e| Error::io(format!("collective send: {e}")))
+        }
+
+        fn recv_from(&mut self, from: usize) -> Result<Vec<f32>> {
+            self.rx[from]
+                .as_ref()
+                .expect("receiver")
                 .recv()
                 .map_err(|e| Error::io(format!("collective recv: {e}")))
         }
@@ -316,6 +408,45 @@ mod tests {
             .collect()
     }
 
+    fn simulate_all_to_all_mesh(per_rank: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        let world = per_rank.len();
+        let mut senders: Vec<Vec<Option<Sender<Vec<f32>>>>> =
+            (0..world).map(|_| vec![None; world]).collect();
+        let mut receivers: Vec<Vec<Option<Receiver<Vec<f32>>>>> = (0..world)
+            .map(|_| (0..world).map(|_| None).collect())
+            .collect();
+        for from in 0..world {
+            for to in 0..world {
+                let (tx, rx) = mpsc::channel();
+                senders[from][to] = Some(tx);
+                receivers[to][from] = Some(rx);
+            }
+        }
+        let len = per_rank[0].len();
+        let mut handles = Vec::with_capacity(world);
+        for (rank, send) in per_rank.into_iter().enumerate() {
+            let tx = senders[rank]
+                .iter()
+                .map(|s| s.clone().expect("sender"))
+                .collect();
+            let rx = receivers[rank]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, r)| if i == rank { None } else { r.take() })
+                .collect();
+            let mut link = SimMesh { tx, rx };
+            handles.push(thread::spawn(move || {
+                let mut recv = vec![0.0f32; len];
+                all_to_all_mesh(&mut link, rank, world, &send, &mut recv).unwrap();
+                recv
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("rank thread"))
+            .collect()
+    }
+
     #[test]
     fn four_ranks_sum() {
         let per_rank: Vec<Vec<f32>> = (0..4)
@@ -389,5 +520,45 @@ mod tests {
         let mut single = vec![3.0];
         broadcast(&mut link, 0, 1, 0, &mut single).unwrap();
         assert_eq!(single, vec![3.0]);
+    }
+
+    #[test]
+    fn all_to_all_mesh_transposes_chunks() {
+        let world = 4;
+        let chunk = 2;
+        let per_rank: Vec<Vec<f32>> = (0..world)
+            .map(|r| {
+                (0..world)
+                    .flat_map(|d| [(r * 10 + d) as f32, (r * 10 + d) as f32 + 0.5])
+                    .collect()
+            })
+            .collect();
+        for (r, recv) in simulate_all_to_all_mesh(per_rank).into_iter().enumerate() {
+            let want: Vec<f32> = (0..world)
+                .flat_map(|s| {
+                    let base = s * 10 + r;
+                    [base as f32, base as f32 + 0.5]
+                })
+                .collect();
+            assert_eq!(recv.len(), world * chunk);
+            assert_eq!(recv, want);
+        }
+    }
+
+    #[test]
+    fn all_to_all_mesh_validation() {
+        let (tx, _rx) = mpsc::channel();
+        let mut link = SimMesh {
+            tx: vec![tx],
+            rx: vec![None],
+        };
+        let mut recv = vec![0.0; 4];
+        assert!(all_to_all_mesh(&mut link, 0, 0, &[1.0], &mut recv).is_err());
+        assert!(all_to_all_mesh(&mut link, 2, 2, &[1.0], &mut recv).is_err());
+        assert!(all_to_all_mesh(&mut link, 0, 2, &[1.0, 2.0, 3.0], &mut recv[..3]).is_err());
+        assert!(all_to_all_mesh(&mut link, 0, 2, &[1.0, 2.0], &mut recv[..3]).is_err());
+        let mut one = vec![0.0, 0.0];
+        all_to_all_mesh(&mut link, 0, 1, &[4.0, 5.0], &mut one).unwrap();
+        assert_eq!(one, vec![4.0, 5.0]);
     }
 }

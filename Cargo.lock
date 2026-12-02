@@ -220,6 +220,7 @@ dependencies = [
  "nexyra-graph",
  "nexyra-neural",
  "nexyra-optimizer",
+ "nexyra-protocol",
  "nexyra-tensor",
 ]
 

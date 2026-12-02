@@ -17,8 +17,10 @@ use nexyra_graph::{Graph, NodeId};
 use nexyra_neural::Linear;
 use nexyra_tensor::{Shape, Tensor};
 
+pub mod expert_net;
 pub mod moe;
 
+pub use expert_net::{exchange_tokens, ExpertPlacement, TokenLink};
 pub use moe::Moe;
 
 /// クレート名。

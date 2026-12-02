@@ -529,6 +529,71 @@ mod tests {
     }
 
     #[test]
+    fn four_ranks_train_identical_models_over_tcp() {
+        let (out0, in1) = pair();
+        let (out1, in2) = pair();
+        let (out2, in3) = pair();
+        let (out3, in0) = pair();
+
+        let run = |rank: usize, out: Connection, inc: Connection| {
+            thread::spawn(move || {
+                let be = CpuBackend::new();
+                let mut graph = Graph::new();
+                let cfg = LmConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    num_layers: 1,
+                    num_heads: 2,
+                    max_seq_len: 16,
+                    rms_eps: 1e-5,
+                    tie_embeddings: false,
+                };
+                let lm = TransformerLm::init(&mut graph, cfg, 7).unwrap();
+                let fixed = graph.len();
+                let tokens: Vec<u32> = (0..64).map(|i| ((i * 7 + rank) % 30) as u32).collect();
+                let dataset = TokenDataset::from_tokens(tokens);
+                let config = TrainConfig {
+                    seq_len: 8,
+                    batch_size: 2,
+                    steps: 2,
+                    learning_rate: 0.01,
+                    seed: 1,
+                    checkpoint_every: None,
+                    schedule: LrSchedule::Constant,
+                    max_grad_norm: None,
+                };
+                let mut trainer = Trainer::new(config).unwrap();
+                let mut link = FrameLink::new(out, inc);
+                let report = trainer
+                    .run_distributed(&mut graph, &be, &lm, &dataset, fixed, &mut link, rank, 4)
+                    .unwrap();
+                let params: Vec<Vec<f32>> = lm
+                    .params()
+                    .iter()
+                    .map(|&p| graph.value(p).unwrap().to_vec())
+                    .collect();
+                (report, params)
+            })
+        };
+        let handles = [
+            run(0, out0, in0),
+            run(1, out1, in1),
+            run(2, out2, in2),
+            run(3, out3, in3),
+        ];
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (report, params) in &results {
+            assert_eq!(report.steps, 2);
+            assert!(report.final_loss.is_finite());
+            for (a, b) in params.iter().zip(&results[0].1) {
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() < 1e-6, "{x} vs {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn distributed_resume_continues_from_rank_zero_checkpoint() {
         let (out0, in1) = pair();
         let (out1, in0) = pair();
