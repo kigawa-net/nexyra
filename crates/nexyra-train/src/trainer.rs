@@ -595,6 +595,30 @@ impl Trainer {
         ckpt.save(store, key)
     }
 
+    /// [`Self::save`] の非同期版。パラメータを複製したあと、書き込みを別スレッドで行う。
+    ///
+    /// 返したハンドルを join すると保存結果が得られる。学習ステップを進めながら
+    /// チェックポイントのディスク書き込みを重ねられる。
+    pub fn save_async<S>(
+        &self,
+        graph: &Graph,
+        lm: &TransformerLm,
+        store: S,
+        key: String,
+    ) -> Result<std::thread::JoinHandle<Result<()>>>
+    where
+        S: Store + Send + 'static,
+    {
+        let mut ckpt = Checkpoint::new();
+        for (name, id) in lm.named_params(graph) {
+            ckpt.insert(name, graph.value(id)?.clone())?;
+        }
+        std::thread::Builder::new()
+            .name("nexyra-checkpoint".into())
+            .spawn(move || ckpt.save(&store, &key))
+            .map_err(|e| Error::io(format!("checkpoint thread: {e}")))
+    }
+
     /// `store` の `key` から読み、`lm` の既存パラメータ葉を `set_value` で更新する。
     ///
     /// key が無いとき `must_exist` が真ならエラー、偽なら `Ok(false)`（何も変更しない）。

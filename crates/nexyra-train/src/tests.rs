@@ -5,7 +5,7 @@ use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
 use nexyra_lm::{LmConfig, TransformerLm};
 use nexyra_optimizer::LrSchedule;
-use nexyra_storage::Store;
+use nexyra_storage::{LocalStore, Store};
 
 use super::*;
 
@@ -229,6 +229,37 @@ fn checkpoint_roundtrip() {
 
     assert!(!Trainer::load(&mut g2, &lm2, &store, "nope", false).unwrap());
     assert!(Trainer::load(&mut g2, &lm2, &store, "nope", true).is_err());
+}
+
+#[test]
+fn async_checkpoint_overlaps_training() {
+    let be = CpuBackend::new();
+    let dir = std::env::temp_dir().join(format!("nexyra-ckpt-async-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = LocalStore::new(&dir);
+
+    let mut g = Graph::new();
+    let lm = tiny_lm(&mut g);
+    let fixed = g.len();
+    let before = logits(&mut g, &be, &lm);
+    g.truncate(fixed);
+    let mut t = Trainer::new(cfg(2)).unwrap();
+    // 保存を開始してから学習を進める（保存内容は学習前のパラメータ）。
+    let handle = t
+        .save_async(&g, &lm, store, "async.ckpt".to_string())
+        .unwrap();
+    t.run(&mut g, &be, &lm, &repeating(), fixed).unwrap();
+    handle.join().unwrap().unwrap();
+
+    g.truncate(fixed);
+    let mut g2 = Graph::new();
+    let lm2 = tiny_lm(&mut g2);
+    g2.truncate(fixed);
+    let store2 = LocalStore::new(&dir);
+    assert!(Trainer::load(&mut g2, &lm2, &store2, "async.ckpt", true).unwrap());
+    assert_eq!(logits(&mut g2, &be, &lm2), before);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
