@@ -277,8 +277,8 @@ impl TransformerLm {
     /// logits `[tokens.len(), vocab_size]` を返す。位置はキャッシュ長から続く。
     ///
     /// `cache.len + tokens.len() <= max_seq_len`、各 token は `< vocab_size`
-    /// （違反は `Error`、キャッシュは変更されない）。層ごとのキャッシュは作業用コピーで
-    /// 進め、成功時のみ反映する（そのぶん毎ステップ O(len) の追加コピーがある）。
+    /// （違反は `Error`、キャッシュは変更されない）。層ごとのキャッシュは直接更新し、
+    /// 途中でエラーになった場合は追加分を切り詰めて元に戻す（毎ステップの全体コピーをしない）。
     /// 過去の K/V へ勾配は流れない。batch 非対応。
     pub fn forward_step(
         &self,
@@ -310,22 +310,43 @@ impl TransformerLm {
             });
         }
         let start = cache.len;
-        let mut work = cache.layers.clone();
+        // 失敗時に切り詰めるための、ヘッドごとの K/V 長（f32 のコピーはしない）。
+        let saved: Vec<Vec<(usize, usize)>> = cache
+            .layers
+            .iter()
+            .map(|l| l.heads.iter().map(|h| (h.k.len(), h.v.len())).collect())
+            .collect();
         let mut x = self.embedding.forward(graph, be, tokens)?;
-        for (b, lc) in self.blocks.iter().zip(work.iter_mut()) {
-            x = b.forward_step(graph, be, x, lc, start)?;
-        }
-        let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
-        let out = match &self.head {
-            Some(head) => head.forward(graph, be, x)?,
-            None => {
-                let wt = graph.transpose(be, self.embedding_table())?;
-                graph.matmul(be, x, wt)?
+        let result = (|| -> Result<NodeId> {
+            for (b, lc) in self.blocks.iter().zip(cache.layers.iter_mut()) {
+                x = b.forward_step(graph, be, x, lc, start)?;
             }
-        };
-        cache.layers = work;
-        cache.len += tokens.len();
-        Ok(out)
+            let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+            match &self.head {
+                Some(head) => head.forward(graph, be, x),
+                None => {
+                    let wt = graph.transpose(be, self.embedding_table())?;
+                    graph.matmul(be, x, wt)
+                }
+            }
+        })();
+        match result {
+            Ok(out) => {
+                cache.len += tokens.len();
+                Ok(out)
+            }
+            Err(e) => {
+                for (layer, lens) in cache.layers.iter_mut().zip(&saved) {
+                    layer.len = start;
+                    for (head, &(k_len, v_len)) in layer.heads.iter_mut().zip(lens) {
+                        head.k.truncate(k_len);
+                        head.v.truncate(v_len);
+                        head.len = start;
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// 全学習対象パラメータ（重複なし）。
