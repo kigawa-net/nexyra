@@ -257,7 +257,7 @@ text
 `PrefixCache`）が複数系列をまとめて 1 トークンずつ進め、量子化推論はワーカー内で
 1 系列ずつ実行します。優先度と分割 prefill を持つスケジューラは実装済みです。
 デコード込みのトークン予算・待ち時間上限とブロック単位の KV cache ページングは
-まだありません（7.2）。
+まだありません（7.2）。観測は `GET /metrics`（Prometheus テキスト）で行えます。
 
 ### 3.2 動的ニューラル経路（◐ 部品のみ）
 
@@ -446,13 +446,17 @@ client
   ブロック単位の確保・解放と、任意位置の prefix 共有は未実装。
 - API の非同期化: `Completer` をキュー経由にし、生成ワーカーと HTTP スレッドを分離する（実装済み）。
   購読をやめた系列（切断・sink エラー）は次のステップで取り消す。
-- 計測: tokens/sec、TTFT p50/p95、バッチ稼働率、KV cache 使用率。
+- 計測: `GET /metrics` で Prometheus テキストを公開（実装済み）。リクエスト数、
+  応答結果、生成トークン数、プロンプトトークン数、ステップ数、TTFT の count/sum/max、
+  バッチの active/prefilling/pending、KV/prefix キャッシュのヒット数を含む。
+  TTFT の p50/p95 ヒストグラムと tokens/sec の専用メトリクスは未実装。
 
 現状は `forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`（キャンセル付き）・
 `KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）・
-API の生成ワーカー（上限付きキュー、優先度とエージング、分割 prefill）まで実装済み。
-`f32` 推論は複数リクエストをバッチし、量子化推論はワーカー内で直列に処理する。残りは
-デコード込みの最大バッチトークン・待ち時間上限と、ブロック単位の KV cache ページングである。
+API の生成ワーカー（上限付きキュー、優先度とエージング、分割 prefill）・
+`/metrics`（Prometheus）まで実装済み。`f32` 推論は複数リクエストをバッチし、
+量子化推論はワーカー内で直列に処理する。残りはデコード込みの最大バッチトークン・
+待ち時間上限と、ブロック単位の KV cache ページングである。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -646,9 +650,10 @@ drain のタイムアウトは実行層の責務です。
    キューは上限付きで、優先度（0..=255）と待ちステップによるエージングで受付順を
    決め、長いプロンプトは `max_prefill_tokens` で分割して他の系列のデコードを
    止めない。購読をやめた系列は `BatchRunner::cancel` で除去する。完了したプロンプトは
-   `PrefixCache` で保持し、同じ prefix の prefill を省く。次はデコード込みの
-   最大バッチトークン・待ち時間上限、明示的なキャンセル API、ブロック単位の
-   KV cache ページングを進める。
+   `PrefixCache` で保持し、同じ prefix の prefill を省く。`GET /metrics` で
+   リクエスト数・TTFT・キャッシュヒットを公開する。次はデコード込みの
+   最大バッチトークン・待ち時間上限、TTFT の p50/p95 ヒストグラム、明示的な
+   キャンセル API、ブロック単位の KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
    GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は

@@ -291,6 +291,46 @@ fn serve_handles_concurrent_requests() {
     server.shutdown();
 }
 
+/// Prometheus テキストから `key value` 行の値を取り出す。
+fn metric_value(body: &str, key: &str) -> u64 {
+    body.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("metric {key} not found in {body}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn serve_exposes_metrics() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 3,
+        temperature: 0.0,
+        seed: 1,
+    };
+    let server = start_server(&model, "127.0.0.1:0", &defaults).unwrap();
+    let addr = server.addr();
+    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+    assert_eq!(st, 200, "{body}");
+
+    let (st, body) = http(
+        addr,
+        "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(metric_value(&body, "nexyra_serve_requests_total"), 1);
+    assert_eq!(
+        metric_value(&body, "nexyra_serve_responses_total{result=\"ok\"}"),
+        1
+    );
+    assert_eq!(metric_value(&body, "nexyra_serve_tokens_total"), 2);
+    assert_eq!(metric_value(&body, "nexyra_serve_ttft_seconds_count"), 1);
+    assert!(metric_value(&body, "nexyra_serve_prompt_tokens_total") > 0);
+    assert!(metric_value(&body, "nexyra_serve_steps_total") > 0);
+    server.shutdown();
+}
+
 #[test]
 fn serve_streams_sse() {
     let tmp = TempDir::new();

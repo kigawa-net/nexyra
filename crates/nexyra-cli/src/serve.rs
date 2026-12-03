@@ -31,6 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nexyra_api::{Completer, CompletionRequest, CompletionResponse, RunningServer, Server};
 use nexyra_autograd::Graph;
@@ -115,6 +116,103 @@ struct State {
     quantized: Option<QuantizedTransformerLm>,
 }
 
+/// サーブ中の生成メトリクス。ワーカーが更新し、`/metrics` で公開する。
+#[derive(Debug, Default)]
+struct Metrics {
+    requests: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+    cancelled: AtomicU64,
+    prompt_tokens: AtomicU64,
+    tokens: AtomicU64,
+    steps: AtomicU64,
+    ttft_count: AtomicU64,
+    ttft_micros_sum: AtomicU64,
+    ttft_micros_max: AtomicU64,
+    active: AtomicU64,
+    prefilling: AtomicU64,
+    pending: AtomicU64,
+    prefix_hits: AtomicU64,
+    prefix_misses: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+}
+
+impl Metrics {
+    fn record_ttft(&self, elapsed: Duration) {
+        let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.ttft_count.fetch_add(1, Ordering::Relaxed);
+        self.ttft_micros_sum.fetch_add(micros, Ordering::Relaxed);
+        self.ttft_micros_max.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    fn render(&self) -> String {
+        let v = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let ttft_sum = v(&self.ttft_micros_sum) as f64 / 1_000_000.0;
+        let ttft_max = v(&self.ttft_micros_max) as f64 / 1_000_000.0;
+        format!(
+            "\
+# HELP nexyra_serve_requests_total Accepted completion requests.
+# TYPE nexyra_serve_requests_total counter
+nexyra_serve_requests_total {}
+# HELP nexyra_serve_responses_total Finished requests by result.
+# TYPE nexyra_serve_responses_total counter
+nexyra_serve_responses_total{{result=\"ok\"}} {}
+nexyra_serve_responses_total{{result=\"error\"}} {}
+nexyra_serve_responses_total{{result=\"cancelled\"}} {}
+# HELP nexyra_serve_tokens_total Generated tokens.
+# TYPE nexyra_serve_tokens_total counter
+nexyra_serve_tokens_total {}
+# HELP nexyra_serve_prompt_tokens_total Prompt tokens submitted.
+# TYPE nexyra_serve_prompt_tokens_total counter
+nexyra_serve_prompt_tokens_total {}
+# HELP nexyra_serve_steps_total Batched inference steps.
+# TYPE nexyra_serve_steps_total counter
+nexyra_serve_steps_total {}
+# HELP nexyra_serve_ttft_seconds Time to first token.
+# TYPE nexyra_serve_ttft_seconds summary
+nexyra_serve_ttft_seconds_count {}
+nexyra_serve_ttft_seconds_sum {:.6}
+nexyra_serve_ttft_seconds_max {:.6}
+# HELP nexyra_serve_batch_active Active sequences.
+# TYPE nexyra_serve_batch_active gauge
+nexyra_serve_batch_active {}
+# HELP nexyra_serve_batch_prefilling Sequences in prefill.
+# TYPE nexyra_serve_batch_prefilling gauge
+nexyra_serve_batch_prefilling {}
+# HELP nexyra_serve_batch_pending Queued requests.
+# TYPE nexyra_serve_batch_pending gauge
+nexyra_serve_batch_pending {}
+# HELP nexyra_serve_prefix_cache_total Prompt prefix cache lookups.
+# TYPE nexyra_serve_prefix_cache_total counter
+nexyra_serve_prefix_cache_total{{result=\"hit\"}} {}
+nexyra_serve_prefix_cache_total{{result=\"miss\"}} {}
+# HELP nexyra_serve_kv_cache_total KV cache pool lookups.
+# TYPE nexyra_serve_kv_cache_total counter
+nexyra_serve_kv_cache_total{{result=\"hit\"}} {}
+nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
+",
+            v(&self.requests),
+            v(&self.completed),
+            v(&self.failed),
+            v(&self.cancelled),
+            v(&self.tokens),
+            v(&self.prompt_tokens),
+            v(&self.steps),
+            v(&self.ttft_count),
+            ttft_sum,
+            ttft_max,
+            v(&self.active),
+            v(&self.prefilling),
+            v(&self.pending),
+            v(&self.prefix_hits),
+            v(&self.prefix_misses),
+            v(&self.cache_hits),
+            v(&self.cache_misses),
+        )
+    }
+}
+
 /// 生成ワーカーへの依頼。
 struct Job {
     prompt: Vec<u32>,
@@ -138,6 +236,7 @@ struct Worker {
     /// 実行中・待機中のリクエストの応答先。
     jobs: HashMap<u64, mpsc::Sender<Reply>>,
     next_id: u64,
+    metrics: Arc<Metrics>,
 }
 
 impl Worker {
@@ -170,6 +269,7 @@ impl Worker {
                 self.jobs.insert(id, reply);
             }
             Err(e) => {
+                self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                 let _ = reply.send(Reply::Done(Err(e)));
             }
         }
@@ -183,8 +283,10 @@ impl Worker {
         max_new: usize,
         reply: mpsc::Sender<Reply>,
     ) {
+        let metrics = Arc::clone(&self.metrics);
         let state = &mut self.state;
         let Some(model) = &state.quantized else {
+            metrics.failed.fetch_add(1, Ordering::Relaxed);
             let _ = reply.send(Reply::Done(Err(Error::io(
                 "serve: quantized worker has no quantized model",
             ))));
@@ -197,13 +299,20 @@ impl Worker {
             &mut sampler,
             max_new,
             |token| {
+                metrics.tokens.fetch_add(1, Ordering::Relaxed);
                 let _ = reply.send(Reply::Token(token));
                 Ok(())
             },
         );
         let done = match result {
-            Ok(_) => Reply::Done(Ok(())),
-            Err(e) => Reply::Done(Err(e)),
+            Ok(_) => {
+                metrics.completed.fetch_add(1, Ordering::Relaxed);
+                Reply::Done(Ok(()))
+            }
+            Err(e) => {
+                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                Reply::Done(Err(e))
+            }
         };
         let _ = reply.send(done);
     }
@@ -221,6 +330,7 @@ impl Worker {
         for event in events {
             match event {
                 BatchEvent::Token { id, token } => {
+                    self.metrics.tokens.fetch_add(1, Ordering::Relaxed);
                     if let Some(reply) = self.jobs.get(&id) {
                         if reply.send(Reply::Token(token)).is_err() {
                             // 呼び出し側が購読をやめた（切断・sink エラー）。
@@ -229,6 +339,7 @@ impl Worker {
                     }
                 }
                 BatchEvent::Finished { id, .. } => {
+                    self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                     if let Some(reply) = self.jobs.remove(&id) {
                         let _ = reply.send(Reply::Done(Ok(())));
                     }
@@ -240,9 +351,42 @@ impl Worker {
                 self.jobs.remove(id);
             }
             if let Some(runner) = self.runner.as_mut() {
-                runner.cancel(&cancelled);
+                let n = runner.cancel(&cancelled);
+                self.metrics
+                    .cancelled
+                    .fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+    }
+
+    /// runner の現在値をゲージとキャッシュ統計に反映する。
+    fn publish(&self) {
+        let (active, prefilling, pending, prefix_hits, prefix_misses, cache_hits, cache_misses) =
+            match self.runner.as_ref() {
+                Some(runner) => (
+                    runner.active_len() as u64,
+                    runner.prefilling_len() as u64,
+                    runner.pending_len() as u64,
+                    runner.prefix_cache().hits(),
+                    runner.prefix_cache().misses(),
+                    runner.cache_pool().hits(),
+                    runner.cache_pool().misses(),
+                ),
+                None => (0, 0, 0, 0, 0, 0, 0),
+            };
+        self.metrics.active.store(active, Ordering::Relaxed);
+        self.metrics.prefilling.store(prefilling, Ordering::Relaxed);
+        self.metrics.pending.store(pending, Ordering::Relaxed);
+        self.metrics
+            .prefix_hits
+            .store(prefix_hits, Ordering::Relaxed);
+        self.metrics
+            .prefix_misses
+            .store(prefix_misses, Ordering::Relaxed);
+        self.metrics.cache_hits.store(cache_hits, Ordering::Relaxed);
+        self.metrics
+            .cache_misses
+            .store(cache_misses, Ordering::Relaxed);
     }
 
     /// ステップ失敗時に実行中・待機中の全リクエストを失敗させ、runner を作り直す。
@@ -279,6 +423,7 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
+            self.publish();
             let idle = match self.runner.as_ref() {
                 Some(runner) => runner.is_idle(),
                 None => true,
@@ -287,15 +432,20 @@ impl Worker {
                 match jobs.recv() {
                     Ok(job) => {
                         self.submit(job);
+                        self.publish();
                         continue;
                     }
                     Err(_) => return,
                 }
             }
+            if self.runner.is_some() {
+                self.metrics.steps.fetch_add(1, Ordering::Relaxed);
+            }
             match self.step() {
                 Ok(events) => self.dispatch(events),
                 Err(e) => self.fail_all(e),
             }
+            self.publish();
         }
     }
 }
@@ -306,6 +456,7 @@ struct ModelCompleter {
     max_seq_len: usize,
     defaults: ServeDefaults,
     counter: AtomicU64,
+    metrics: Arc<Metrics>,
 }
 
 impl ModelCompleter {
@@ -336,12 +487,20 @@ impl ModelCompleter {
     }
 
     fn enqueue(&self, job: Job) -> Result<(), Error> {
+        let prompt_tokens = job.prompt.len() as u64;
         let tx = self
             .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tx.send(job)
-            .map_err(|_| Error::io("serve: inference worker stopped"))
+        tx.send(job).map_err(|_| {
+            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+            Error::io("serve: inference worker stopped")
+        })?;
+        self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -355,6 +514,7 @@ impl Completer for ModelCompleter {
                 model,
             });
         }
+        let started = Instant::now();
         let (tx, rx) = mpsc::channel();
         self.enqueue(Job {
             prompt,
@@ -366,7 +526,12 @@ impl Completer for ModelCompleter {
         let mut tokens = Vec::new();
         loop {
             match rx.recv() {
-                Ok(Reply::Token(token)) => tokens.push(token),
+                Ok(Reply::Token(token)) => {
+                    if tokens.is_empty() {
+                        self.metrics.record_ttft(started.elapsed());
+                    }
+                    tokens.push(token);
+                }
                 Ok(Reply::Done(Ok(()))) => break,
                 Ok(Reply::Done(Err(e))) => return Err(e),
                 Err(_) => return Err(Error::io("serve: inference worker stopped")),
@@ -385,6 +550,7 @@ impl Completer for ModelCompleter {
         if max_new == 0 {
             return Ok(());
         }
+        let started = Instant::now();
         let (tx, rx) = mpsc::channel();
         self.enqueue(Job {
             prompt,
@@ -394,9 +560,14 @@ impl Completer for ModelCompleter {
             reply: tx,
         })?;
         let mut pending: Vec<u8> = Vec::new();
+        let mut first = true;
         loop {
             match rx.recv() {
                 Ok(Reply::Token(token)) => {
+                    if first {
+                        self.metrics.record_ttft(started.elapsed());
+                        first = false;
+                    }
                     if let Some(bytes) = self.tokenizer.token_bytes(token) {
                         pending.extend_from_slice(bytes);
                     }
@@ -411,6 +582,10 @@ impl Completer for ModelCompleter {
             sink(&String::from_utf8_lossy(&pending))?;
         }
         Ok(())
+    }
+
+    fn metrics(&self) -> Option<String> {
+        Some(self.metrics.render())
     }
 }
 
@@ -502,6 +677,7 @@ fn start(
             MAX_PREFILL_TOKENS,
         )?)
     };
+    let metrics = Arc::new(Metrics::default());
     let worker = Worker {
         state: State {
             graph,
@@ -512,6 +688,7 @@ fn start(
         runner,
         jobs: HashMap::new(),
         next_id: 0,
+        metrics: Arc::clone(&metrics),
     };
     let (jobs_tx, jobs_rx) = mpsc::sync_channel(MAX_QUEUED_JOBS);
     std::thread::Builder::new()
@@ -524,6 +701,7 @@ fn start(
         max_seq_len,
         defaults: defaults.clone(),
         counter: AtomicU64::new(0),
+        metrics,
     };
     let server = Server::bind(addr, completer)?;
     Ok((server, info))
