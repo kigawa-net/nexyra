@@ -67,9 +67,7 @@ GENERATE OPTIONS:
     --top-p <F>         nucleus threshold (0,1]   [default: 1.0]
     --seed <N>          sampling seed             [default: 0]
     --quantized <S>     quantize weights for inference: i8|i4 [default: off]
-    --backend <S>       execution backend for --quantized: cpu|vulkan
-                                                   [default: cpu]
-                        --backend without --quantized is a usage error.
+    --backend <S>       execution backend: cpu|vulkan [default: cpu]
 
 SERVE OPTIONS:
     --model <dir>       model directory written by `train` (required)
@@ -78,9 +76,7 @@ SERVE OPTIONS:
     --temperature <F>   default temperature       [default: 0.0]
     --seed <N>          base sampling seed        [default: 0]
     --quantized <S>     quantize weights for inference: i8|i4 [default: off]
-    --backend <S>       execution backend for --quantized: cpu|vulkan
-                                                   [default: cpu]
-                        --backend without --quantized is a usage error.
+    --backend <S>       execution backend: cpu|vulkan [default: cpu]
 
 EXIT CODES:
     0 success, 1 runtime error, 2 usage error
@@ -514,7 +510,6 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
         true => Some(o.value("quantized", QuantizedMode::I8)?),
         false => None,
     };
-    let backend_given = o.map.contains_key("backend");
     let backend = o.value("backend", d.backend)?;
     let a = GenerateArgs {
         model: model.into(),
@@ -527,9 +522,6 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
         quantized,
         backend,
     };
-    if backend_given && quantized.is_none() {
-        return Err(usage("--backend requires --quantized"));
-    }
     if !a.temperature.is_finite() || a.temperature < 0.0 {
         return Err(usage("--temperature must be finite and >= 0"));
     }
@@ -556,7 +548,6 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, CliError> {
         true => Some(o.value("quantized", QuantizedMode::I8)?),
         false => None,
     };
-    let backend_given = o.map.contains_key("backend");
     let a = ServeArgs {
         model: model.into(),
         addr: o.value("addr", d.addr)?,
@@ -566,9 +557,6 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, CliError> {
         quantized,
         backend: o.value("backend", d.backend)?,
     };
-    if backend_given && quantized.is_none() {
-        return Err(usage("--backend requires --quantized"));
-    }
     if a.addr.parse::<std::net::SocketAddr>().is_err() {
         return Err(usage(format!(
             "invalid --addr {:?} (expected <ip>:<port>)",
@@ -871,8 +859,12 @@ mod tests {
         assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
         assert!(is_usage(parse_args(&with(&["--quantized", "i16"]))));
         assert!(is_usage(parse_args(&with(&["--quantized", "I8"]))));
-        // --backend は --quantized と一緒にだけ使える。
-        assert!(is_usage(parse_args(&with(&["--backend", "vulkan"]))));
+        // --backend は量子化なしでも使える（f32 推論の実行先）。
+        let Command::Generate(a) = parse_args(&with(&["--backend", "vulkan"])).unwrap() else {
+            panic!()
+        };
+        assert_eq!((a.quantized, a.backend), (None, InferenceBackend::Vulkan));
+        assert!(is_usage(parse_args(&with(&["--backend", "cuda"]))));
         assert!(is_usage(parse_args(&with(&[
             "--quantized",
             "i8",
@@ -940,7 +932,11 @@ mod tests {
         assert!(is_usage(parse_args(&with(&["--bogus", "1"]))));
         assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
         assert!(is_usage(parse_args(&with(&["--quantized", "i16"]))));
-        assert!(is_usage(parse_args(&with(&["--backend", "vulkan"]))));
+        let Command::Serve(a) = parse_args(&with(&["--backend", "vulkan"])).unwrap() else {
+            panic!()
+        };
+        assert_eq!((a.quantized, a.backend), (None, InferenceBackend::Vulkan));
+        assert!(is_usage(parse_args(&with(&["--backend", "cuda"]))));
         assert!(is_usage(parse_args(&with(&[
             "--quantized",
             "i8",
