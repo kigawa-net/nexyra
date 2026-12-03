@@ -36,7 +36,10 @@ struct Inspect;
 impl Completer for Inspect {
     fn complete(&self, r: &CompletionRequest) -> Result<CompletionResponse> {
         Ok(CompletionResponse {
-            text: format!("{}|{}|{}", r.prompt, r.max_tokens, r.temperature),
+            text: format!(
+                "{}|{}|{}|{}",
+                r.prompt, r.max_tokens, r.temperature, r.priority
+            ),
             model: "x".into(),
         })
     }
@@ -226,7 +229,7 @@ fn request_defaults_and_unicode_prompt() {
     };
     assert_eq!(
         c[0].get("text").and_then(Json::as_str),
-        Some("日😀\"q\"\n|16|0")
+        Some("日😀\"q\"\n|16|0|0")
     );
     // 生の UTF-8 と null のデフォルト扱い。
     let r = post(
@@ -235,6 +238,37 @@ fn request_defaults_and_unicode_prompt() {
         r#"{"prompt":"絵😀","max_tokens":null,"temperature":1.5}"#,
     );
     assert!(r.body.contains("絵😀|16|1.5"), "{}", r.body);
+}
+
+#[test]
+fn priority_is_parsed_and_validated() {
+    let s = start(Inspect);
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"a","priority":7}"#,
+    );
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("|16|0|7"), "{}", r.body);
+
+    let r = post(
+        s.addr(),
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"hi"}],"priority":9}"#,
+    );
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("|16|0|9"), "{}", r.body);
+
+    for body in [
+        r#"{"prompt":"a","priority":-1}"#,
+        r#"{"prompt":"a","priority":256}"#,
+        r#"{"prompt":"a","priority":1.5}"#,
+        r#"{"prompt":"a","priority":"high"}"#,
+    ] {
+        let r = post(s.addr(), "/v1/completions", body);
+        assert_eq!(r.status, 400, "body {body}");
+        is_error_json(&r);
+    }
 }
 
 #[test]

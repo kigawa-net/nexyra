@@ -20,8 +20,9 @@
 //! バッチ非対応なので、ワーカー内で 1 リクエストずつ実行する。
 //!
 //! キュー長には上限（[`MAX_QUEUED_JOBS`]）があり、あふれた分は HTTP スレッドを
-//! ブロックさせてバックプレッシャにする。呼び出し側が購読をやめた系列は、
-//! 次のステップで [`BatchRunner::cancel`] により取り消す。
+//! ブロックさせてバックプレッシャにする。受付は `priority` と待ちステップによる
+//! エージングで決める。呼び出し側が購読をやめた系列は、次のステップで
+//! [`BatchRunner::cancel`] により取り消す。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -114,6 +115,7 @@ struct Job {
     prompt: Vec<u32>,
     sampler: Sampler,
     max_new: usize,
+    priority: u8,
     reply: mpsc::Sender<Reply>,
 }
 
@@ -139,6 +141,7 @@ impl Worker {
             prompt,
             sampler,
             max_new,
+            priority,
             reply,
         } = job;
         if self.runner.is_none() {
@@ -154,6 +157,7 @@ impl Worker {
             max_new_tokens: max_new,
             eos_token: None,
             stop_on_eos: true,
+            priority,
         };
         let runner = self.runner.as_mut().expect("checked above");
         match runner.submit(request) {
@@ -299,7 +303,7 @@ struct ModelCompleter {
 
 impl ModelCompleter {
     /// リクエストから生成に必要な部品を作る（プロンプトは末尾 `max_seq_len` に切る）。
-    fn prepare(&self, req: &CompletionRequest) -> Result<(usize, Vec<u32>, Sampler), Error> {
+    fn prepare(&self, req: &CompletionRequest) -> Result<(usize, Vec<u32>, Sampler, u8), Error> {
         let max_new = req.max_tokens.min(self.defaults.max_tokens);
         let temperature = if req.temperature > 0.0 {
             req.temperature
@@ -321,7 +325,7 @@ impl ModelCompleter {
         if prompt.len() > self.max_seq_len {
             prompt.drain(..prompt.len() - self.max_seq_len);
         }
-        Ok((max_new, prompt, sampler))
+        Ok((max_new, prompt, sampler, req.priority))
     }
 
     fn enqueue(&self, job: Job) -> Result<(), Error> {
@@ -336,7 +340,7 @@ impl ModelCompleter {
 
 impl Completer for ModelCompleter {
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, Error> {
-        let (max_new, prompt, sampler) = self.prepare(req)?;
+        let (max_new, prompt, sampler, priority) = self.prepare(req)?;
         let model = nexyra_api::MODEL_ID.to_string();
         if max_new == 0 {
             return Ok(CompletionResponse {
@@ -349,6 +353,7 @@ impl Completer for ModelCompleter {
             prompt,
             sampler,
             max_new,
+            priority,
             reply: tx,
         })?;
         let mut tokens = Vec::new();
@@ -369,7 +374,7 @@ impl Completer for ModelCompleter {
         req: &CompletionRequest,
         sink: &mut dyn FnMut(&str) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let (max_new, prompt, sampler) = self.prepare(req)?;
+        let (max_new, prompt, sampler, priority) = self.prepare(req)?;
         if max_new == 0 {
             return Ok(());
         }
@@ -378,6 +383,7 @@ impl Completer for ModelCompleter {
             prompt,
             sampler,
             max_new,
+            priority,
             reply: tx,
         })?;
         let mut pending: Vec<u8> = Vec::new();

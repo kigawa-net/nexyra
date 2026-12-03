@@ -369,10 +369,12 @@ pub struct BatchRequest {
     pub eos_token: Option<u32>,
     /// eos で止めるか。
     pub stop_on_eos: bool,
+    /// 受付の優先度（大きいほど先に受付。既定 0）。
+    pub priority: u8,
 }
 
 impl BatchRequest {
-    /// eos なし・`max_new_tokens` 指定で作る。
+    /// eos なし・`max_new_tokens` 指定・優先度 0 で作る。
     pub fn new(id: u64, prompt: Vec<u32>, sampler: Sampler, max_new_tokens: usize) -> Self {
         Self {
             id,
@@ -381,7 +383,14 @@ impl BatchRequest {
             max_new_tokens,
             eos_token: None,
             stop_on_eos: true,
+            priority: 0,
         }
+    }
+
+    /// 受け付けの優先度を設定する。
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
     }
 }
 
@@ -418,6 +427,20 @@ struct Active {
     stop_on_eos: bool,
 }
 
+/// まだ受付していないリクエストと、待ったステップ数（エージング用）。
+#[derive(Debug, Clone)]
+struct Pending {
+    request: BatchRequest,
+    waited: u32,
+}
+
+impl Pending {
+    /// エージング込みの実効優先度。待つほど上がるので低優先度も飢えない。
+    fn effective_priority(&self) -> u32 {
+        u32::from(self.request.priority).saturating_add(self.waited)
+    }
+}
+
 /// 途中でリクエストを追加できる簡易 continuous batching 実行器。
 ///
 /// `step` の境界で待ち行列から受付し、系列ごとに 1 トークンずつ進める。
@@ -428,7 +451,7 @@ pub struct BatchRunner {
     max_batch: usize,
     vocab_size: usize,
     max_seq_len: usize,
-    pending: std::collections::VecDeque<BatchRequest>,
+    pending: std::collections::VecDeque<Pending>,
     active: Vec<Active>,
     cache: LmBatchCache,
     pool: KvCachePool,
@@ -514,7 +537,8 @@ impl BatchRunner {
             return 0;
         }
         let before = self.pending.len();
-        self.pending.retain(|request| !ids.contains(&request.id));
+        self.pending
+            .retain(|pending| !ids.contains(&pending.request.id));
         let mut cancelled = before - self.pending.len();
 
         let mut keep = Vec::new();
@@ -555,6 +579,19 @@ impl BatchRunner {
         }
     }
 
+    /// 次に受付ける待機リクエストの位置。実効優先度が最大で、同値なら古い順。
+    fn next_pending(&self) -> Option<usize> {
+        self.pending
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| {
+                a.effective_priority()
+                    .cmp(&b.effective_priority())
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(i, _)| i)
+    }
+
     /// リクエストを待ち行列に積む。入力の妥当性はここで検査する。
     pub fn submit(&mut self, request: BatchRequest) -> Result<()> {
         if request.prompt.is_empty() || request.prompt.len() > self.max_seq_len {
@@ -579,7 +616,7 @@ impl BatchRunner {
                 self.vocab_size
             )));
         }
-        self.pending.push_back(request);
+        self.pending.push_back(Pending { request, waited: 0 });
         Ok(())
     }
 
@@ -591,8 +628,14 @@ impl BatchRunner {
         lm: &TransformerLm,
     ) -> Result<Vec<BatchEvent>> {
         let vocab = self.vocab_size;
+        for pending in &mut self.pending {
+            pending.waited = pending.waited.saturating_add(1);
+        }
         while self.active.len() < self.max_batch {
-            let Some(mut request) = self.pending.pop_front() else {
+            let Some(pos) = self.next_pending() else {
+                break;
+            };
+            let Some(Pending { mut request, .. }) = self.pending.remove(pos) else {
                 break;
             };
             let prompt = std::mem::take(&mut request.prompt);
@@ -1155,6 +1198,49 @@ mod tests {
         assert_eq!(second[&2], individual(&[3, 4], 1, 64));
         assert_eq!(g.len(), runner.fixed_len());
         assert_eq!(first.len(), 1);
+    }
+
+    #[test]
+    fn batch_runner_prefers_higher_priority() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 1).unwrap();
+        runner.submit(request(1, &[1], 1)).unwrap();
+        runner.submit(request(2, &[2], 2).with_priority(5)).unwrap();
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BatchEvent::Token { id: 2, .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, BatchEvent::Token { id: 1, .. })));
+        assert_eq!(runner.pending_len(), 1);
+
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&1], individual(&[1], 1, 64));
+        assert_eq!(finals[&2], individual(&[2], 2, 64));
+    }
+
+    #[test]
+    fn batch_runner_ages_low_priority() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 1).unwrap();
+        runner.submit(request(1, &[1], 1)).unwrap();
+        runner.submit(request(2, &[2], 1).with_priority(1)).unwrap();
+        // 優先度 1 の 2 が先に受付され、1 は待つ。
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BatchEvent::Token { id: 2, .. })));
+        assert_eq!(runner.pending_len(), 1);
+
+        // 後から同じ優先度 1 の 3 を積んでも、待った 1 が先になる。
+        runner.submit(request(3, &[3], 1).with_priority(1)).unwrap();
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BatchEvent::Token { id: 1, .. })));
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&3], individual(&[3], 1, 64));
     }
 
     #[test]
