@@ -85,6 +85,14 @@ pub trait Backend: Send + Sync {
     /// 実装名（例: "cpu-scalar"）。
     fn name(&self) -> &'static str;
 
+    /// デバイスの VRAM 容量（バイト）。不明なら `None`。
+    ///
+    /// 統合 GPU では共有メモリのうち device-local とされた領域を返す。
+    /// 検出できないバックエンドは既定の `None` のままでよい。
+    fn vram_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// 未完了の非同期処理を完了させる。CPU 実装では何もしない。
     fn synchronize(&self) -> Result<()>;
 

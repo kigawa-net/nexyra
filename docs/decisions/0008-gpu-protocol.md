@@ -38,8 +38,8 @@ GPU の増減を実行中に扱うには、ノードが「どの GPU を、ど�
 - `nexyra-protocol`: `VERSION = 2`、`NodeInfo` の GPU 一覧の符号化・復号、
   v1 ペイロードの読み取り（実装済み）。
 - `nexyra-runtime`: `node_join` が `gpus` を台帳へ変換（実装済み）。
-- 未実装: バックエンドが VRAM を自動検出して `GpuInfo` を埋めること。
-  Vulkan / Level Zero / HIP のメモリヒープから取得する。
+- `nexyra-backend-vulkan`: `VulkanBackend::vram_bytes` と `detect_devices` で
+  device-local ヒープから VRAM を自動検出する（実装済み）。Level Zero / HIP は未実装。
 - `docs/protocol.md` を v2 に更新する。
 
 ## 検討した代替案

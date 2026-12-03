@@ -45,7 +45,8 @@ Nexyra の現在の実行経路は、GPU があることを前提にしつつも
 - `nexyra-protocol` の NodeInfo を拡張する（v2。実装済み）。
 - `nexyra-runtime` の再配置をデバイス単位に広げる（実装済み）。GPU の増減は
   [0007](0007-hot-gpu.md) に分けて扱う。
-- `nexyra-backend-vulkan` / `levelzero` / `hip` が VRAM 予算を公開する（未実装）。
+- `nexyra-backend-vulkan` が VRAM 予算を公開する（実装済み。`vram_bytes` と
+  `detect_devices`）。`levelzero` / `hip` は未実装。
 - `nexyra-tensor` の INT8 / INT4 を GPU カーネルへ展開する（未実装）。
 - `benchmarks/` に「4 GB GPU で動く最大モデル」「OOM からの縮小再試行」を追加する。
 
