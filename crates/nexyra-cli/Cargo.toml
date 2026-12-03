@@ -19,6 +19,7 @@ nexyra-infer.workspace = true
 nexyra-runtime.workspace = true
 nexyra-autograd.workspace = true
 nexyra-backend-cpu.workspace = true
+nexyra-backend-vulkan.workspace = true
 nexyra-compute.workspace = true
 nexyra-lm.workspace = true
 nexyra-storage.workspace = true

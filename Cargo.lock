@@ -88,6 +88,7 @@ dependencies = [
  "nexyra-api",
  "nexyra-autograd",
  "nexyra-backend-cpu",
+ "nexyra-backend-vulkan",
  "nexyra-compute",
  "nexyra-core",
  "nexyra-infer",

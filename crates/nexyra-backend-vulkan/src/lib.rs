@@ -20,6 +20,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use nexyra_core::{Error, Result};
 
+use nexyra_backend_cpu::CpuBackend;
+use nexyra_compute::{Backend, Device, DeviceKind};
+
 use ffi::{check, cstr, Fns, Handle, Library};
 
 /// クレート名。
@@ -944,6 +947,28 @@ impl VulkanBackend {
                 message: format!("{label}: length mismatch ({} vs {})", a.len(), b.len()),
             });
         }
+        if a.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 1 回の dispatch で扱える要素数を超える場合は分割する。
+        let max = MAX_GROUPS as usize * nexyra_kernel::kernels::LOCAL_SIZE_X as usize;
+        if a.len() <= max {
+            return self.add_chunk(a, b, pipeline, layout);
+        }
+        let mut out = Vec::with_capacity(a.len());
+        for (ca, cb) in a.chunks(max).zip(b.chunks(max)) {
+            out.extend_from_slice(&self.add_chunk(ca, cb, pipeline, layout)?);
+        }
+        Ok(out)
+    }
+
+    fn add_chunk(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        pipeline: Handle,
+        layout: Handle,
+    ) -> Result<Vec<f32>> {
         let n = a.len();
         if n == 0 {
             return Ok(Vec::new());
@@ -1883,6 +1908,117 @@ impl Drop for Call<'_> {
     fn drop(&mut self) {
         // 呼び出しの成否に関わらず、取得したバッファをプールへ返す。
         self.release_all();
+    }
+}
+
+/// Vulkan が対応する `add` / `matmul` だけ GPU で実行し、それ以外は CPU に
+/// フォールバックする [`Backend`] 実装。学習・推論の行列積を GPU に逃がす。
+impl Backend for VulkanBackend {
+    fn device(&self) -> Device {
+        Device::new(DeviceKind::Vulkan, 0)
+    }
+
+    fn name(&self) -> &'static str {
+        "vulkan"
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        let got = VulkanBackend::add(self, a, b)?;
+        if got.len() != out.len() {
+            return Err(Error::shape("vulkan add: output length mismatch"));
+        }
+        out.copy_from_slice(&got);
+        Ok(())
+    }
+
+    fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().sub(a, b, out)
+    }
+
+    fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().mul(a, b, out)
+    }
+
+    fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().div(a, b, out)
+    }
+
+    fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        let got = VulkanBackend::matmul(self, a, b, m, k, n)?;
+        if got.len() != out.len() {
+            return Err(Error::shape("vulkan matmul: output length mismatch"));
+        }
+        out.copy_from_slice(&got);
+        Ok(())
+    }
+
+    fn transpose(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        CpuBackend::new().transpose(a, out, rows, cols)
+    }
+
+    fn sum(&self, a: &[f32]) -> Result<f32> {
+        CpuBackend::new().sum(a)
+    }
+
+    fn mean(&self, a: &[f32]) -> Result<f32> {
+        CpuBackend::new().mean(a)
+    }
+
+    fn max(&self, a: &[f32]) -> Result<f32> {
+        CpuBackend::new().max(a)
+    }
+
+    fn relu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().relu(a, out)
+    }
+
+    fn silu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().silu(a, out)
+    }
+
+    fn gelu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().gelu(a, out)
+    }
+
+    fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        CpuBackend::new().softmax(a, out, rows, cols)
+    }
+
+    fn rms_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        CpuBackend::new().rms_norm(x, weight, out, rows, cols, eps)
+    }
+
+    fn layer_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        CpuBackend::new().layer_norm(x, weight, bias, out, rows, cols, eps)
     }
 }
 

@@ -21,6 +21,7 @@
 #![warn(missing_docs)]
 
 pub mod args;
+mod backend;
 pub mod config;
 pub mod error;
 pub mod serve;
@@ -28,8 +29,10 @@ pub mod serve;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use backend::select_backend;
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
+use nexyra_compute::Backend;
 use nexyra_core::Error;
 use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
@@ -247,9 +250,11 @@ pub fn run_train_logged(
     let saver = trainer.clone();
     let mut best_val: Option<(usize, f32)> = None;
     let mut saved_best = false;
+    let backend = select_backend();
+    writeln!(out, "backend: {}", backend.name()).map_err(log_err)?;
     let report = trainer.run_with_validation(
         &mut graph,
-        &CpuBackend::new(),
+        &backend,
         &lm,
         &dataset,
         val_dataset.as_ref(),
