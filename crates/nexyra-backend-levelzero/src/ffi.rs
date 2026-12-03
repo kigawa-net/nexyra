@@ -18,6 +18,8 @@ extern "C" {
 
 const RTLD_NOW: c_int = 2;
 const ZE_RESULT_SUCCESS: i32 = 0;
+const ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES: u32 = 0x7;
+const ZE_MAX_DEVICE_NAME: usize = 256;
 
 macro_rules! cstr {
     ($s:literal) => {
@@ -33,11 +35,53 @@ type DeviceHandle = *mut c_void;
 type ZeInit = unsafe extern "C" fn(u32) -> i32;
 type ZeDriverGet = unsafe extern "C" fn(*mut u32, *mut DriverHandle) -> i32;
 type ZeDeviceGet = unsafe extern "C" fn(DriverHandle, *mut u32, *mut DeviceHandle) -> i32;
+type ZeDeviceGetMemoryProperties =
+    unsafe extern "C" fn(DeviceHandle, *mut u32, *mut DeviceMemoryProperties) -> i32;
+
+/// `ze_device_memory_properties_t` のレイアウト。
+///
+/// ドライバが全フィールドを書き込むため、読まないフィールドもレイアウトに必要。
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct DeviceMemoryProperties {
+    stype: u32,
+    p_next: *mut c_void,
+    flags: u32,
+    max_clock_rate: u32,
+    max_bus_width: u32,
+    total_size: u64,
+    name: [u8; ZE_MAX_DEVICE_NAME],
+}
+
+impl Default for DeviceMemoryProperties {
+    fn default() -> Self {
+        Self {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES,
+            p_next: core::ptr::null_mut(),
+            flags: 0,
+            max_clock_rate: 0,
+            max_bus_width: 0,
+            total_size: 0,
+            name: [0; ZE_MAX_DEVICE_NAME],
+        }
+    }
+}
+
+/// 検出した Level Zero デバイスのメモリ情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceMemory {
+    /// メモリ名（取得できなければ空）。
+    pub name: String,
+    /// デバイスローカルメモリの合計（バイト）。
+    pub memory_bytes: u64,
+}
 
 struct Fns {
     init: ZeInit,
     driver_get: ZeDriverGet,
     device_get: ZeDeviceGet,
+    device_get_memory_properties: ZeDeviceGetMemoryProperties,
 }
 
 /// `libze_loader.so.1` を開いた Level Zero ランタイム。
@@ -77,6 +121,14 @@ impl LevelZero {
                 return Err(e);
             }
         };
+        let device_get_memory_properties: ZeDeviceGetMemoryProperties =
+            match resolve(handle, cstr!("zeDeviceGetMemoryProperties")) {
+                Ok(f) => f,
+                Err(e) => {
+                    unsafe { dlclose(handle) };
+                    return Err(e);
+                }
+            };
         // SAFETY: 関数ポインタは Level Zero 仕様のシグネチャで解決済み。
         let r = unsafe { init(0) };
         if r != ZE_RESULT_SUCCESS {
@@ -90,6 +142,7 @@ impl LevelZero {
                 init,
                 driver_get,
                 device_get,
+                device_get_memory_properties,
             },
         })
     }
@@ -141,6 +194,95 @@ impl LevelZero {
             Err(Error::Unsupported("zeInit failed"))
         }
     }
+
+    /// 全ドライバのデバイスごとに、メモリ名とデバイスローカルメモリの合計を返す。
+    ///
+    /// メモリプロパティを持たないデバイスは `memory_bytes = 0` になる。
+    pub fn memory_info(&self) -> Result<Vec<DeviceMemory>> {
+        let mut out = Vec::new();
+        for driver in self.drivers()? {
+            for device in self.devices(driver)? {
+                let mut count = 0u32;
+                // SAFETY: device は有効なハンドル。count は有効な出力先で、配列は null。
+                let r = unsafe {
+                    (self.fns.device_get_memory_properties)(
+                        device,
+                        &mut count,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if r != ZE_RESULT_SUCCESS {
+                    return Err(Error::Unsupported("zeDeviceGetMemoryProperties failed"));
+                }
+                let mut properties = vec![DeviceMemoryProperties::default(); count as usize];
+                let mut got = count;
+                // SAFETY: properties は got 個以上の要素を持つ。
+                let r = unsafe {
+                    (self.fns.device_get_memory_properties)(
+                        device,
+                        &mut got,
+                        properties.as_mut_ptr(),
+                    )
+                };
+                if r != ZE_RESULT_SUCCESS {
+                    return Err(Error::Unsupported("zeDeviceGetMemoryProperties failed"));
+                }
+                let properties = &properties[..(got as usize).min(properties.len())];
+                let memory_bytes = properties
+                    .iter()
+                    .map(|p| p.total_size)
+                    .fold(0u64, u64::saturating_add);
+                let name = properties
+                    .first()
+                    .map(|p| c_string(&p.name))
+                    .unwrap_or_default();
+                out.push(DeviceMemory { name, memory_bytes });
+            }
+        }
+        Ok(out)
+    }
+
+    fn drivers(&self) -> Result<Vec<DriverHandle>> {
+        let count = self.driver_count()?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut handles = vec![core::ptr::null_mut(); count as usize];
+        let mut got = count;
+        // SAFETY: handles は got 個の要素を持つ。
+        let r = unsafe { (self.fns.driver_get)(&mut got, handles.as_mut_ptr()) };
+        if r != ZE_RESULT_SUCCESS {
+            return Err(Error::Unsupported("zeDriverGet failed"));
+        }
+        handles.truncate((got as usize).min(handles.len()));
+        Ok(handles)
+    }
+
+    fn devices(&self, driver: DriverHandle) -> Result<Vec<DeviceHandle>> {
+        let mut count = 0u32;
+        // SAFETY: driver は有効なハンドル。count は有効な出力先で、配列は null。
+        let r = unsafe { (self.fns.device_get)(driver, &mut count, core::ptr::null_mut()) };
+        if r != ZE_RESULT_SUCCESS {
+            return Err(Error::Unsupported("zeDeviceGet failed"));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut handles = vec![core::ptr::null_mut(); count as usize];
+        let mut got = count;
+        // SAFETY: handles は got 個の要素を持つ。
+        let r = unsafe { (self.fns.device_get)(driver, &mut got, handles.as_mut_ptr()) };
+        if r != ZE_RESULT_SUCCESS {
+            return Err(Error::Unsupported("zeDeviceGet failed"));
+        }
+        handles.truncate((got as usize).min(handles.len()));
+        Ok(handles)
+    }
+}
+
+fn c_string(bytes: &[u8]) -> String {
+    let len = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
 impl Drop for LevelZero {
@@ -167,12 +309,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_properties_layout_matches_header() {
+        assert_eq!(core::mem::size_of::<DeviceMemoryProperties>(), 296);
+        assert_eq!(core::mem::offset_of!(DeviceMemoryProperties, stype), 0);
+        assert_eq!(core::mem::offset_of!(DeviceMemoryProperties, p_next), 8);
+        assert_eq!(core::mem::offset_of!(DeviceMemoryProperties, flags), 16);
+        assert_eq!(
+            core::mem::offset_of!(DeviceMemoryProperties, max_clock_rate),
+            20
+        );
+        assert_eq!(
+            core::mem::offset_of!(DeviceMemoryProperties, max_bus_width),
+            24
+        );
+        assert_eq!(
+            core::mem::offset_of!(DeviceMemoryProperties, total_size),
+            32
+        );
+        assert_eq!(core::mem::offset_of!(DeviceMemoryProperties, name), 40);
+    }
+
+    #[test]
     fn probe_reports_or_rejects_without_driver() {
         match LevelZero::open() {
             Ok(lz) => {
                 assert!(lz.driver_count().unwrap() >= 1);
                 // デバイスが無い環境でも 0 で成功してよい。
-                assert!(lz.device_count().is_ok());
+                let devices = lz.device_count().unwrap();
+                assert!(lz.memory_info().unwrap().len() == devices as usize);
                 lz.reinit().unwrap();
             }
             Err(e) => {
