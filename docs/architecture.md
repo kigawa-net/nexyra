@@ -405,7 +405,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 | --- | --- | --- | --- |
 | 1 | API の直列化 | `Mutex` で 1 リクエストずつ生成 | リクエストキュー + バッチスケジューラ |
 | 2 | 推論バッチ未対応 | `CachedGenerator` は 1 系列 | continuous batching と KV cache プール |
-| 3 | GPU 未接続 | CLI / API は `CpuBackend` 固定。Vulkan は `Backend` 未実装 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする |
+| 3 | GPU 未接続 | Vulkan は `Backend` 接続済み（add / matmul を GPU、他は CPU フォールバック）。CLI / API の f32 経路は `CpuBackend` 固定（量子化は Vulkan 選択可） | CLI / API の f32 経路もバックエンド選択可能にする |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
 | 5 | 転送量 | 圧縮・量子化フラグは定義のみ | 活性化量子化・潜在圧縮 |
 | 6 | 配置が静的同期的 | メモリ・GPU 名・遅延のみ。VRAM を見ない | 帯域・負荷・VRAM・レプリカ数を入力に追加 |
@@ -622,8 +622,10 @@ drain のタイムアウトは実行層の責務です。
    `nexyra-runtime` に寄せるか、上位の運用層に置くかを決める。
 7. **API の並行性とバッチ推論**: モデルを `Mutex` で直列化し、`CachedGenerator` は
    1 系列ずつ動く。`forward_step_batch`、KV cache プール、リクエストキューが必要。
-8. **GPU バックエンドの接続**: Vulkan は `Backend` トレイトを実装しておらず、CLI / API は
-   `CpuBackend` 固定。スループットの前提として最優先で接続する。
+8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、add / matmul を GPU、
+   未対応演算を CPU フォールバックで処理する。CLI / API の f32 経路はまだ
+   `CpuBackend` 固定で、量子化経路だけバックエンドを選べる。f32 の生成・配信からも
+   選べるようにする。
 9. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
    `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
    `docs/crates.md` はこの見直しで更新済み。

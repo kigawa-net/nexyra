@@ -187,6 +187,8 @@
 - Vulkan の INT8 / INT4 行列積（`matmul_i8` / `matmul_i4`。i32 累積、i8 は u32、
   INT4 重みは 8 個/語にパック。16×16 共有メモリタイル。CPU 参照実装との一致テストと
   `int_matmul_bench`。スケールは呼び出し側で適用）
+- Vulkan の `Backend` 接続（add / matmul を GPU、未対応演算は CPU フォールバック。
+  `TransformerLm::forward` の CPU 一致テスト）
 - 量子化推論のバックエンド接続（`QuantizedMatmul` と `CpuQuantizedMatmul`。
   `QuantizedLinear::forward_with` / `QuantizedTransformerLm::forward_with` から
   CPU / Vulkan を選択。Vulkan と CPU の logits 一致テスト）
