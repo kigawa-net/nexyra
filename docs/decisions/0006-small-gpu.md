@@ -40,8 +40,9 @@ Nexyra の現在の実行経路は、GPU があることを前提にしつつも
 
 - `nexyra-scheduler` に `DeviceCapacity` / `DevicePlacement` / `plan_devices` を追加する
   （実装済み）。GPU に収まるモジュールを優先し、収まらない分を CPU に逃がす。
-- `nexyra-mesh` の `Capabilities` に GPU の VRAM と種類を追加する（未実装）。
-- `nexyra-protocol` の NodeInfo を後方互換に拡張する（未実装）。
+- `nexyra-mesh` の `Capabilities` に GPU の VRAM と種類を追加する（実装済み）。
+  `protocol` v2 で伝達する（[0008](0008-gpu-protocol.md)）。
+- `nexyra-protocol` の NodeInfo を拡張する（v2。実装済み）。
 - `nexyra-runtime` の再配置をデバイス単位に広げる（実装済み）。GPU の増減は
   [0007](0007-hot-gpu.md) に分けて扱う。
 - `nexyra-backend-vulkan` / `levelzero` / `hip` が VRAM 予算を公開する（未実装）。

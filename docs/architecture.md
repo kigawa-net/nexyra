@@ -316,7 +316,7 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 | 責務 | 状態 | 実装 |
 | --- | --- | --- |
 | ノードの参加・離脱・ハートビート | ✅ | `mesh::Membership`。時刻は呼び出し側がミリ秒で渡す |
-| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名）は手動設定。GPU の VRAM と ID は `runtime` のデバイス台帳に手動登録。自動検出は未実装 |
+| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名・GPU 一覧）は手動設定。GPU 一覧は `protocol` v2 で伝達し、`runtime::node_join` が台帳に載せる。自動検出は未実装 |
 | モジュール配置とレプリケーション | ✅ | `scheduler::plan`。置けない場合は部分配置を返さずエラー |
 | GPU の増減 | ◐ | `runtime::attach_gpu` / `detach_gpu` / `replan_devices` が台帳を更新し、`DeviceChange` の差分を返す。実行層が差分を適用する drain は未実装 |
 | トポロジ把握と経路選択 | ◐ | `Topology` と `LatencyTable`。経路選択は未実装 |
@@ -360,8 +360,8 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 
 ### 6.1 実装済み
 
-- フレーム: 16 バイトヘッダ（magic `NXYR`、version 1、type、flags、stream、length）。
-  1 フレームのペイロード上限は 16 MiB。
+- フレーム: 16 バイトヘッダ（magic `NXYR`、version 2、type、flags、stream、length）。
+  1 フレームのペイロード上限は 16 MiB。v1 とは非互換。
 - TCP トランスポート: `Connection`、増分デコーダ `FrameDecoder`、ストリーム多重化
   `MuxConnection`。
 - テンソル転送: `TensorMeta` + `TensorChunk`、最終チャンクフラグ、ACK 付きウィンドウ、
@@ -370,7 +370,7 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
   バックグラウンドの送受信スレッドで処理する。
 - 暗号: ChaCha20-Poly1305、X25519 ハンドシェイク、Ed25519 署名、SHA-256 による
   セッション鍵派生。
-- メッセージ: Hello、NodeInfo、Heartbeat の符号化。
+- メッセージ: Hello、NodeInfo（GPU 一覧を含む）、Heartbeat の符号化。
 
 `FLAG_COMPRESSED` と `FLAG_QUANTIZED` はフレーム上で定義済みですが、圧縮・転送時量子化は
 まだ実装していません。
@@ -515,7 +515,8 @@ client
 `plan_devices` は実装済みで、4 GB の GPU に 3 GB のモジュールを置き、残り 2 GB の
 モジュールを CPU へ逃がす組合せと、1 ノード 2 枚の GPU を使い分ける組合せを
 テストしています。`runtime` のデバイス台帳と実行中の増減も実装済みです。
-`Capabilities` の VRAM 追加、`mesh` / `protocol` での伝達、VRAM の自動検出は未実装です。
+GPU 一覧は `Capabilities` から `protocol` v2 で伝達し、`node_join` が自動で台帳に載せます。
+VRAM の自動検出だけが未実装です。
 
 ### 8.3 推論
 
@@ -604,9 +605,9 @@ detach_gpu(node, gpu_id)
 9. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
    `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
    `docs/crates.md` はこの見直しで更新済み。
-10. **小さい GPU の接続**: `plan_devices` と `runtime` のデバイス台帳・増減は実装済みだが、
-    `Capabilities` に VRAM がなく、`mesh` / `protocol` でデバイス情報を伝達していない。
-    VRAM の自動検出と、GPU 側の INT8 / INT4 カーネルが必要。
+10. **小さい GPU の自動検出**: `plan_devices`、デバイス台帳、増減、`protocol` v2 での
+    GPU 一覧伝達は実装済み。残るのは、バックエンドが VRAM を自動検出して
+    `GpuInfo` を埋めることと、GPU 側の INT8 / INT4 カーネル。
 11. **GPU 増減の実行層**: `runtime` は `DeviceChange` まで返すが、実行層が drain して
     差分を適用する仕組みは未接続。in-flight リクエストの完了待ち、drain のタイムアウト、
     追加 GPU のウォームアップを決める必要がある。
@@ -622,3 +623,4 @@ detach_gpu(node, gpu_id)
 - [0005 分散とスループットを第一優先にする](decisions/0005-throughput-first.md)
 - [0006 小さい GPU を一級市民にする](decisions/0006-small-gpu.md)
 - [0007 実行中に GPU を増減する](decisions/0007-hot-gpu.md)
+- [0008 GPU 台帳をプロトコル v2 で伝達する](decisions/0008-gpu-protocol.md)

@@ -41,9 +41,10 @@ GPU は起動時に固定された資源ではありません。ノードを止�
   1 ノード複数 GPU を扱う（実装済み）。
 - `nexyra-runtime` はデバイス台帳、`attach_gpu` / `detach_gpu` / `replan_devices`、
   `DeviceUpdate` / `DeviceChange`、`handle_device_leave` / `handle_device_expired` を持つ
-  （実装済み）。
-- 未実装: `mesh` / `protocol` でのデバイス情報の伝達、実行層が `DeviceChange` を適用する
-  drain、VRAM の自動検出、in-flight リクエストの完了待ち。
+  （実装済み）。GPU 一覧は `Capabilities::gpus` と `protocol` v2 で伝達する
+  （[0008](0008-gpu-protocol.md)）。
+- 未実装: 実行層が `DeviceChange` を適用する drain、VRAM の自動検出、
+  in-flight リクエストの完了待ち。
 - `benchmarks/` に「実行中の GPU 追加・撤去」を追加し、再配置時間、停止したレプリカ数、
   落としたリクエスト数を測る。
 

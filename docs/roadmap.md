@@ -190,7 +190,7 @@
 
 前倒し・着手済み:
 
-- Nexyra Protocol v1 のフレーム（16 バイトヘッダ、種別、フラグ、ストリーム、
+- Nexyra Protocol のフレーム（v2、16 バイトヘッダ、種別、フラグ、ストリーム、
   増分デコーダ、最大 16 MiB。`nexyra-protocol`）
 - TCP トランスポート（`Connection::connect/send/recv`、タイムアウト、フレーム境界の復元）
 - ストリーム多重化（`MuxConnection`。1 接続で複数ストリーム、受信バッファ 16 MiB）
@@ -207,6 +207,8 @@
   `nexyra-runtime`）
 - デバイス台帳と GPU の増減（`attach_gpu` / `detach_gpu` / `replan_devices`。1 ノード複数 GPU、
   安定した GPU ID、旧配置との `DeviceChange` 差分。`nexyra-runtime`）
+- GPU 一覧の伝達（`Capabilities::gpus` と `GpuInfo`、`protocol` v2 の NodeInfo、
+  `node_join` での台帳への自動登録。`nexyra-mesh` / `nexyra-protocol` / `nexyra-runtime`）
 - 並行実行（`runtime::run_parallel`。固定ワーカーで独立ジョブを実行し提出順に結果を返す）
 - リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
   `nexyra-collective`）と、TCP 上の `FrameLink`（2 ランクの AllReduce を実機で検証）
@@ -359,7 +361,7 @@ Phase 7 / 8 の完了条件とは別に、スループットを主指標とし�
 | 1 | API の直列化解除と continuous batching | batch 8 の tokens/sec が batch 1 の 3 倍以上（単機） |
 | 2 | `forward_step_batch` と KV cache プール | 複数系列の生成が個別生成と一致し、バッチ稼働率を計測できる |
 | 3 | Vulkan の `Backend` 接続（Level Zero と選択可能に） | CLI / API からバックエンドを選択でき、CPU と数値一致 |
-| 4 | VRAM 検出とデバイス情報の `mesh` / `protocol` 接続（`runtime` の増減は実装済み） | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
+| 4 | VRAM の自動検出（GPU 一覧の `mesh` / `protocol` v2 伝達と `runtime` の増減は実装済み） | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
 | 5 | 勾配バケットと AllReduce オーバーラップ | 4 ランクでスケーリング効率 70% 以上 |
 | 6 | 帯域・負荷を考慮した配置 | レプリカ数と帯域を入力にした配置をテストで検証 |
 | 7 | Pipeline 並列（WAN） | 2 ランクで計算と転送がオーバーラップする |

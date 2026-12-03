@@ -162,17 +162,42 @@ impl Runtime {
 
     /// ノードの参加を記録する。配置は自動では変えない（[`Runtime::replan`] を呼ぶ）。
     ///
-    /// デバイス構成が未登録のノードには、ホストメモリだけを持つ CPU の構成を入れる。
-    /// GPU は [`Runtime::attach_gpu`] で追加する。
+    /// `Capabilities::gpus` があれば、それをデバイス台帳の初期構成として登録する。
+    /// GPU が無い場合はホストメモリだけを持つ CPU の構成を入れる。再参加で構成が
+    /// 変わった場合は、呼び出し側が [`Runtime::replan_devices`] を呼ぶこと。
     pub fn node_join(&mut self, info: NodeInfo) -> Result<()> {
         let id = info.id;
         let memory = info.capabilities.memory_bytes;
+        let gpus: Vec<GpuDevice> = info
+            .capabilities
+            .gpus
+            .iter()
+            .map(|gpu| GpuDevice {
+                id: gpu.id,
+                name: gpu.name.clone(),
+                memory_bytes: gpu.memory_bytes,
+            })
+            .collect();
         self.membership.join(info)?;
-        self.devices.entry(id).or_insert(DeviceCapacity {
-            node: id,
-            gpus: Vec::new(),
-            cpu_memory_bytes: memory,
-        });
+        match self.devices.get_mut(&id) {
+            Some(entry) if gpus.is_empty() => {
+                entry.cpu_memory_bytes = memory;
+            }
+            Some(entry) => {
+                entry.gpus = gpus;
+                entry.cpu_memory_bytes = memory;
+            }
+            None => {
+                self.devices.insert(
+                    id,
+                    DeviceCapacity {
+                        node: id,
+                        gpus,
+                        cpu_memory_bytes: memory,
+                    },
+                );
+            }
+        }
         Ok(())
     }
 
@@ -381,6 +406,7 @@ mod tests {
                 cpu_cores: 4,
                 memory_bytes: memory,
                 gpu: None,
+                gpus: Vec::new(),
             },
             last_seen_ms: seen,
         }
@@ -462,7 +488,7 @@ mod tests {
 #[cfg(test)]
 mod device_tests {
     use super::*;
-    use nexyra_mesh::Capabilities;
+    use nexyra_mesh::{Capabilities, GpuInfo};
     use nexyra_scheduler::DeviceKind;
 
     fn node(id: u64, memory: u64) -> NodeInfo {
@@ -473,6 +499,7 @@ mod device_tests {
                 cpu_cores: 4,
                 memory_bytes: memory,
                 gpu: None,
+                gpus: Vec::new(),
             },
             last_seen_ms: 0,
         }
@@ -703,6 +730,34 @@ mod device_tests {
         assert_eq!(
             update.placement().devices("m").unwrap(),
             &[assignment(2, DeviceKind::Gpu(2))]
+        );
+    }
+
+    #[test]
+    fn node_join_loads_gpus_from_capabilities() {
+        let mut rt = Runtime::new(Membership::new(100).unwrap());
+        let mut info = node(1, 16 << 30);
+        info.capabilities.gpus = vec![GpuInfo {
+            id: 5,
+            name: "small".into(),
+            memory_bytes: 4 << 30,
+        }];
+        rt.node_join(info).unwrap();
+        assert_eq!(rt.device(1).unwrap().gpus.len(), 1);
+        assert_eq!(rt.device(1).unwrap().gpus[0].id, 5);
+
+        rt.set_modules(vec![module("m", 3 << 30)]);
+        let update = rt.replan_devices(0).unwrap();
+        assert_eq!(
+            update.placement().devices("m").unwrap(),
+            &[assignment(1, DeviceKind::Gpu(5))]
+        );
+        assert_eq!(
+            update.changes(),
+            &[DeviceChange::Added {
+                module: "m".into(),
+                to: assignment(1, DeviceKind::Gpu(5)),
+            }]
         );
     }
 }

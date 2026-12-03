@@ -45,8 +45,8 @@
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-mesh` | ノード管理・参加と離脱・ハートビート・トポロジ | core | 5 |
-| `nexyra-protocol` | フレーム・シリアライズ・多重化・テンソル転送・暗号 | core, mesh | 5 |
+| `nexyra-mesh` | ノード管理・参加と離脱・ハートビート・トポロジ・GPU 一覧 | core | 5 |
+| `nexyra-protocol` | フレーム・シリアライズ（v2）・多重化・テンソル転送・暗号 | core, mesh | 5 |
 | `nexyra-collective` | AllReduce・AllGather・Broadcast・AllToAll・TCP リンク | core, tensor, mesh, protocol | 5 |
 | `nexyra-storage` | ローカル・分散ストレージ抽象 | core | 5 |
 | `nexyra-checkpoint` | チェックポイント保存・復旧 | core, tensor, storage | 5 |

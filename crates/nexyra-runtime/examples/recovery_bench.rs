@@ -19,6 +19,7 @@ fn node(id: u64) -> NodeInfo {
             cpu_cores: 8,
             memory_bytes: 8 << 30,
             gpu: None,
+            gpus: Vec::new(),
         },
         last_seen_ms: 0,
     }

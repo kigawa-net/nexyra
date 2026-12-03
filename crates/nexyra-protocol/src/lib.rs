@@ -56,7 +56,9 @@ pub const CRATE_NAME: &str = "nexyra-protocol";
 pub const MAGIC: [u8; 4] = *b"NXYR";
 
 /// プロトコルバージョン。
-pub const VERSION: u8 = 1;
+///
+/// v2 で `NodeInfo` に GPU 一覧を追加した。v1 とは相互運用できない。
+pub const VERSION: u8 = 2;
 
 /// 固定ヘッダ長（バイト）。
 pub const HEADER_LEN: usize = 16;
