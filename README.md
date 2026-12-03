@@ -102,34 +102,35 @@ LAN では細粒度の分散演算を許容し、WAN ではモジュール単位
 
 ## クレート構成
 
-28 個のクレートを設計レイヤー順に並べています。各クレートの責務と依存は
-[docs/crates.md](docs/crates.md) を参照してください。
+28 個のクレートを責務ごとに並べています。各クレートの責務と依存は
+[docs/crates.md](docs/crates.md) を参照してください。分散基盤は単一レイヤーではなく、
+複数の層から利用する横断クレート群として扱います（[ADR 0004](docs/decisions/0004-distributed-substrate.md)）。
 
 | レイヤー | クレート | 役割 |
 | --- | --- | --- |
-| L0 | `nexyra-core` | 共通型・エラー・識別子 |
-| L1 | `nexyra-memory` | アロケータ・メモリプール |
-| L1 | `nexyra-compute` | バックエンド抽象 |
-| L1 | `nexyra-kernel` | カーネル記述と起動 |
-| L2 | `nexyra-tensor` | テンソルと基本演算 |
-| L2 | `nexyra-autograd` | 自動微分 |
-| L2 | `nexyra-graph` | 動的計算グラフ |
-| L2 | `nexyra-tokenizer` | 独自 BPE |
-| L3 | `nexyra-neural` | ニューラルモジュール |
-| L3 | `nexyra-optimizer` | SGD・AdamW |
-| L3 | `nexyra-router` | Neural Router |
-| L3 | `nexyra-lm` | 言語モデル本体 |
-| L4 | `nexyra-infer` | 推論エンジン |
-| L4 | `nexyra-train` | 学習ループ |
-| L5 | `nexyra-api` | OpenAI 互換 API |
-| L6 | `nexyra-runtime` | 分散ランタイム |
-| L6 | `nexyra-scheduler` | スケジューラ |
-| L6 | `nexyra-mesh` | ノード管理 |
-| L6 | `nexyra-protocol` | Nexyra Protocol |
-| L6 | `nexyra-collective` | 集合通信 |
-| L6 | `nexyra-storage` | ストレージ抽象 |
-| L6 | `nexyra-checkpoint` | チェックポイント |
-| L7 | `nexyra-cli` | CLI |
+| 共通 | `nexyra-core` | 共通型・エラー・識別子 |
+| 基盤 | `nexyra-memory` | アロケータ・メモリプール |
+| 基盤 | `nexyra-compute` | バックエンド抽象 |
+| 基盤 | `nexyra-kernel` | カーネル記述と起動 |
+| テンソル・微分 | `nexyra-tensor` | テンソルと基本演算 |
+| テンソル・微分 | `nexyra-autograd` | 自動微分 |
+| テンソル・微分 | `nexyra-graph` | 動的計算グラフ |
+| テンソル・微分 | `nexyra-tokenizer` | 独自 BPE |
+| モデル | `nexyra-neural` | ニューラルモジュール |
+| モデル | `nexyra-optimizer` | SGD・AdamW |
+| モデル | `nexyra-router` | Neural Router・MoE |
+| モデル | `nexyra-lm` | 言語モデル本体 |
+| 実行 | `nexyra-infer` | 推論エンジン |
+| 実行 | `nexyra-train` | 学習ループ |
+| インターフェース | `nexyra-api` | OpenAI 互換 API |
+| インターフェース | `nexyra-cli` | CLI |
+| 分散基盤 | `nexyra-runtime` | 分散ランタイム |
+| 分散基盤 | `nexyra-scheduler` | モジュール配置 |
+| 分散基盤 | `nexyra-mesh` | ノード管理 |
+| 分散基盤 | `nexyra-protocol` | Nexyra Protocol |
+| 分散基盤 | `nexyra-collective` | 集合通信 |
+| 分散基盤 | `nexyra-storage` | ストレージ抽象 |
+| 分散基盤 | `nexyra-checkpoint` | チェックポイント |
 | Backend | `nexyra-backend-cpu` | CPU（スカラー / SIMD） |
 | Backend | `nexyra-backend-vulkan` | Vulkan Compute |
 | Backend | `nexyra-backend-cuda` | CUDA Driver API |

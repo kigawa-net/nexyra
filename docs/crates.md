@@ -2,72 +2,75 @@
 
 各クレートは 1 つの責務に絞り、依存は下位レイヤーにだけ向けます。
 `[dependencies]` は `Cargo.toml` に記載済みで、この表と一致させます。
+分散基盤（`mesh` / `protocol` / `collective` / `storage` / `checkpoint` /
+`scheduler` / `runtime`）は単一レイヤーではなく横断クレートとして扱います
+（[0004](decisions/0004-distributed-substrate.md)）。
 
 ## 基盤
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
 | `nexyra-core` | 共通型・エラー・識別子・バージョン情報 | なし | 1 |
-| `nexyra-memory` | アロケータ・メモリプール・デバイスメモリ | core | 1 |
+| `nexyra-memory` | ホストアロケータ・メモリプール | core | 1 |
 | `nexyra-compute` | バックエンド抽象（Device・Buffer・Queue） | core | 1 |
-| `nexyra-kernel` | カーネル記述と起動インターフェース | core | 1 |
+| `nexyra-kernel` | カーネル記述・SPIR-V 組み立て・起動設定 | core | 1 |
 
 ## テンソルと自動微分
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-tensor` | shape・stride・dtype・基本演算・量子化 | core, memory, compute | 1 |
-| `nexyra-autograd` | 逆方向自動微分・勾配 | core, tensor | 2 |
+| `nexyra-tensor` | shape・stride・dtype・基本演算・量子化・分割/結合 | core, memory, compute | 1 |
+| `nexyra-autograd` | 逆方向自動微分・勾配 | core, tensor, compute | 2 |
 | `nexyra-graph` | 動的計算グラフ・実行計画 | core, tensor, autograd | 2 |
+| `nexyra-tokenizer` | 独自 BPE（学習・encode/decode・保存） | core | 3 |
 
 ## モデル
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-neural` | Attention・SSM・FFN・Expert・Memory などのモジュール | core, tensor, graph, memory | 3 |
-| `nexyra-router` | 経路選択・計算深度の決定 | core, neural | 6 |
-| `nexyra-tokenizer` | 独自 BPE | core | 3 |
-| `nexyra-lm` | backbone と LM head | core, tensor, neural, tokenizer | 3 |
-| `nexyra-optimizer` | SGD・AdamW | core, tensor, autograd | 2 |
+| `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention・TransformerBlock・量子化線形層 | core, tensor, graph, memory, compute, autograd | 3 |
+| `nexyra-router` | Router・MoE・計算深度・Expert 配置とトークン転送・整合性損失 | core, neural, graph, compute, tensor, protocol | 6 |
+| `nexyra-lm` | backbone と LM head、KV cache、batch forward | core, tensor, neural, tokenizer, compute, autograd | 3 |
+| `nexyra-optimizer` | SGD・AdamW・勾配クリップ・学習率スケジュール | core, tensor, autograd | 2 |
 
 ## 学習と推論
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-train` | 学習ループ・分散学習 | core, tensor, graph, neural, optimizer, checkpoint, collective | 3 |
-| `nexyra-infer` | KV cache・batching・投機的デコード | core, tensor, graph, neural, router, lm, memory, tokenizer | 3 |
-| `nexyra-api` | OpenAI 互換 API | core, infer, lm, tokenizer | 8 |
+| `nexyra-train` | 学習ループ・検証・分散学習・チェックポイント連携 | core, tensor, graph, neural, optimizer, checkpoint, collective, lm, tokenizer, autograd, compute, storage | 3 / 5 |
+| `nexyra-infer` | 自己回帰生成・KV cache 生成・サンプリング | core, tensor, graph, neural, router, lm, memory, tokenizer, compute, autograd | 3 |
+| `nexyra-api` | OpenAI 互換 API（HTTP/1.1・JSON・SSE を自前実装） | core, infer, lm, tokenizer | 8（前倒し実装済み） |
 
 ## 分散
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-mesh` | ノード管理・参加と離脱・トポロジ | core | 5 |
-| `nexyra-protocol` | フレーム・シリアライズ・多重化 | core, mesh | 5 |
-| `nexyra-collective` | AllReduce・AllGather・Broadcast | core, tensor, mesh, protocol | 5 |
+| `nexyra-mesh` | ノード管理・参加と離脱・ハートビート・トポロジ | core | 5 |
+| `nexyra-protocol` | フレーム・シリアライズ・多重化・テンソル転送・暗号 | core, mesh | 5 |
+| `nexyra-collective` | AllReduce・AllGather・Broadcast・AllToAll・TCP リンク | core, tensor, mesh, protocol | 5 |
 | `nexyra-storage` | ローカル・分散ストレージ抽象 | core | 5 |
 | `nexyra-checkpoint` | チェックポイント保存・復旧 | core, tensor, storage | 5 |
-| `nexyra-scheduler` | 計算グラフのスケジューリング | core, graph | 5 |
-| `nexyra-runtime` | 配置・障害検出・再スケジューリング | core, graph, scheduler, mesh, protocol, collective, checkpoint | 5 |
+| `nexyra-scheduler` | モジュール配置（メモリ・GPU アフィニティ・遅延） | core, graph | 5 |
+| `nexyra-runtime` | メンバーシップ・再配置・並行実行 | core, graph, scheduler, mesh, protocol, collective, checkpoint | 5 |
 
 ## バックエンド
 
 GPU バックエンドは `unsafe` を許可し、OS・GPU ドライバ API の呼び出しを閉じ込めます。
 外部 crate のバインディングは使わず、必要なシンボルは自前で宣言します。
 
-| クレート | 対象 | 優先度 | 実装フェーズ |
-| --- | --- | --- | --- |
-| `nexyra-backend-cpu` | 汎用 CPU（スカラー / SIMD） | 1 | 1 |
-| `nexyra-backend-vulkan` | Intel / AMD / NVIDIA | 2 | 4 |
-| `nexyra-backend-cuda` | NVIDIA（Driver API） | 3 | 4 |
-| `nexyra-backend-levelzero` | Intel | 4 | 7 |
-| `nexyra-backend-hip` | AMD | 5 | 7 |
+| クレート | 対象 | 依存 | 状態 | 実装フェーズ |
+| --- | --- | --- | --- | --- |
+| `nexyra-backend-cpu` | 汎用 CPU（スカラー / AVX2 / INT8） | core, memory, compute, kernel, tensor | 実装済み | 1 |
+| `nexyra-backend-vulkan` | Intel / AMD / NVIDIA | core, compute, kernel | add・matmul・融合カーネル | 4 |
+| `nexyra-backend-cuda` | NVIDIA（Driver API） | core, compute, kernel | FFI の骨格のみ | 4 |
+| `nexyra-backend-levelzero` | Intel | core, compute, kernel, backend-cpu | add・matmul（CPU フォールバック付き） | 7 |
+| `nexyra-backend-hip` | AMD | core, compute, kernel | デバイス列挙・転送・HSACO 起動 | 7 |
 
 ## ツール
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-cli` | CLI エントリポイント | core, api, train, infer, runtime | 3 |
+| `nexyra-cli` | CLI エントリポイント・モデル保存/読み込み・合成ルート | core, api, train, infer, runtime, autograd, backend-cpu, compute, lm, storage, tokenizer | 3 |
 
 ## 追加時のルール
 
