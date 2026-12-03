@@ -29,6 +29,7 @@
 | GPU 増減 | VRAM 検出 | `VulkanBackend::vram_bytes` / `detect_devices`、Level Zero / HIP の `memory_info` | device-local / 総メモリが返り、`GpuInfo` を作れる |
 | GPU 増減 | GPU 検出 CLI | `nexyra gpus` | 実機の GPU 名と VRAM が TSV で出る（ソフトウェア Vulkan は出ない） |
 | GPU 量子化 | INT8 / INT4 行列積 | `VulkanBackend::matmul_i8` / `matmul_i4` と CPU 参照 | i8 × i8 / i8 × i4 → i32 が一致（パック境界でない列数と 0 次元を含む） |
+| GPU 量子化 | INT8 / INT4 タイル化 | `int_matmul_bench` で 256³ / 512³ / 1024³ を計測 | Arc A750 で 512³ が約 1.5〜1.9 ms（タイル化前は約 4.0〜7.5 ms） |
 | GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |
 | GPU 量子化 | 量子化 KV cache | `QuantizedCache` でプロンプト + 1 トークンずつ伸ばし、全系列 forward と比較 | 最終行の logits が 1e-5 以内で一致（i8 / i4） |
 | CLI 量子化 | `generate --quantized i8|i4` | `train` した小モデルから CPU で生成、フラグ経由でも実行 | i8 / i4 とも決定的で `max_seq_len` で打ち切られる |

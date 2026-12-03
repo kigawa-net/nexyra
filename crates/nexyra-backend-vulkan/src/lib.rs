@@ -577,11 +577,11 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.fused_set_layout, &fused_code, 12)?;
         self.fused_pipeline_layout = layout;
         self.fused_pipeline = pipeline;
-        let i8_code = nexyra_kernel::kernels::matmul_i8_i32();
+        let i8_code = nexyra_kernel::kernels::matmul_i8_i32_tiled();
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &i8_code, 12)?;
         self.matmul_i8_pipeline_layout = layout;
         self.matmul_i8_pipeline = pipeline;
-        let i4_code = nexyra_kernel::kernels::matmul_i4_i32();
+        let i4_code = nexyra_kernel::kernels::matmul_i4_i32_tiled();
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &i4_code, 12)?;
         self.matmul_i4_pipeline_layout = layout;
         self.matmul_i4_pipeline = pipeline;
@@ -1378,13 +1378,7 @@ impl VulkanBackend {
         let x_bytes = packed_x.len().checked_mul(4).ok_or(Error::Overflow)?;
         let w_bytes = packed_w.len().checked_mul(4).ok_or(Error::Overflow)?;
         let out_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
-        let groups = u32::try_from(mn.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X as usize))
-            .map_err(|_| Error::Overflow)?;
-        if groups > MAX_GROUPS {
-            return Err(Error::Unsupported(
-                "matmul_i8: matrix too large for one dispatch",
-            ));
-        }
+        let groups = int_dispatch_groups(m, n, "matmul_i8: matrix too large for one dispatch")?;
         let mut push = [0u8; 12];
         push[0..4].copy_from_slice(&m32.to_ne_bytes());
         push[4..8].copy_from_slice(&n32.to_ne_bytes());
@@ -1399,7 +1393,7 @@ impl VulkanBackend {
             set,
             (self.matmul_i8_pipeline, self.matmul_i8_pipeline_layout),
             &push,
-            [groups, 1, 1],
+            groups,
         )?;
         Ok(call.read_i32(2, mn))
     }
@@ -1435,13 +1429,7 @@ impl VulkanBackend {
         let x_bytes = packed_x.len().checked_mul(4).ok_or(Error::Overflow)?;
         let w_bytes = packed_w.len().checked_mul(4).ok_or(Error::Overflow)?;
         let out_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
-        let groups = u32::try_from(mn.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X as usize))
-            .map_err(|_| Error::Overflow)?;
-        if groups > MAX_GROUPS {
-            return Err(Error::Unsupported(
-                "matmul_i4: matrix too large for one dispatch",
-            ));
-        }
+        let groups = int_dispatch_groups(m, n, "matmul_i4: matrix too large for one dispatch")?;
         let mut push = [0u8; 12];
         push[0..4].copy_from_slice(&m32.to_ne_bytes());
         push[4..8].copy_from_slice(&n32.to_ne_bytes());
@@ -1456,7 +1444,7 @@ impl VulkanBackend {
             set,
             (self.matmul_i4_pipeline, self.matmul_i4_pipeline_layout),
             &push,
-            [groups, 1, 1],
+            groups,
         )?;
         Ok(call.read_i32(2, mn))
     }
@@ -1500,13 +1488,8 @@ impl VulkanBackend {
         let x_bytes = packed_x.len().checked_mul(4).ok_or(Error::Overflow)?;
         let w_bytes = packed_w.len().checked_mul(4).ok_or(Error::Overflow)?;
         let out_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
-        let groups = u32::try_from(mn.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X as usize))
-            .map_err(|_| Error::Overflow)?;
-        if groups > MAX_GROUPS {
-            return Err(Error::Unsupported(
-                "matmul_i4_packed: matrix too large for one dispatch",
-            ));
-        }
+        let groups =
+            int_dispatch_groups(m, n, "matmul_i4_packed: matrix too large for one dispatch")?;
         let mut push = [0u8; 12];
         push[0..4].copy_from_slice(&m32.to_ne_bytes());
         push[4..8].copy_from_slice(&n32.to_ne_bytes());
@@ -1521,10 +1504,21 @@ impl VulkanBackend {
             set,
             (self.matmul_i4_pipeline, self.matmul_i4_pipeline_layout),
             &push,
-            [groups, 1, 1],
+            groups,
         )?;
         Ok(call.read_i32(2, mn))
     }
+}
+
+fn int_dispatch_groups(m: usize, n: usize, too_large: &'static str) -> Result<[u32; 3]> {
+    let x = u32::try_from(n.div_ceil(nexyra_kernel::kernels::MATMUL_LOCAL_X as usize))
+        .map_err(|_| Error::Overflow)?;
+    let y = u32::try_from(m.div_ceil(nexyra_kernel::kernels::MATMUL_LOCAL_Y as usize))
+        .map_err(|_| Error::Overflow)?;
+    if x > MAX_GROUPS || y > MAX_GROUPS {
+        return Err(Error::Unsupported(too_large));
+    }
+    Ok([x, y, 1])
 }
 
 fn pack_i4_bytes(data: &[u8]) -> Vec<u32> {

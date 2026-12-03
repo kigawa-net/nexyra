@@ -444,6 +444,251 @@ pub fn matmul_i4_i32() -> Vec<u32> {
     build_matmul_int(4)
 }
 
+/// 16x16 の共有メモリタイルを使う INT8 行列積。
+///
+/// 契約は [`matmul_i8_i32`] と同じ。`LocalSize = 16, 16, 1` で、
+/// ディスパッチは `(ceil(n/16), ceil(m/16), 1)`。範囲外は 0 として扱う。
+pub fn matmul_i8_i32_tiled() -> Vec<u32> {
+    build_matmul_int_tiled(8)
+}
+
+/// 16x16 の共有メモリタイルを使う INT4 重みの行列積。
+///
+/// 契約は [`matmul_i4_i32`] と同じ。`LocalSize = 16, 16, 1`、ディスパッチは
+/// `(ceil(n/16), ceil(m/16), 1)`。
+pub fn matmul_i4_i32_tiled() -> Vec<u32> {
+    build_matmul_int_tiled(4)
+}
+
+fn build_matmul_int_tiled(weight_bits: u32) -> Vec<u32> {
+    assert!(
+        weight_bits == 4 || weight_bits == 8,
+        "weight_bits must be 4 or 8"
+    );
+    const T: u32 = MATMUL_LOCAL_X;
+    let w_per_word = 32 / weight_bits;
+    let w_word_shift = w_per_word.trailing_zeros();
+    let w_lane_mask = w_per_word - 1;
+    let w_lane_shift = weight_bits.trailing_zeros();
+    let w_value_mask = if weight_bits == 8 { 0xff } else { 0x0f };
+    let w_sign_shift = 32 - weight_bits;
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let i32t = b.type_i32();
+    let fn_void = b.type_function(void, &[]);
+
+    // storage buffer: struct { uint data[]; } と struct { int data[]; }。
+    let rt_u32 = b.type_runtime_array(u32t);
+    b.decorate_array_stride(rt_u32, 4);
+    let sb_u32_struct = b.type_struct(&[rt_u32]);
+    b.decorate_block(sb_u32_struct);
+    b.decorate_member_offset(sb_u32_struct, 0, 0);
+    let sb_u32_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_u32_struct);
+    let sb_u32_elem_ptr = b.type_pointer(StorageClass::StorageBuffer, u32t);
+
+    let rt_i32 = b.type_runtime_array(i32t);
+    b.decorate_array_stride(rt_i32, 4);
+    let sb_i32_struct = b.type_struct(&[rt_i32]);
+    b.decorate_block(sb_i32_struct);
+    b.decorate_member_offset(sb_i32_struct, 0, 0);
+    let sb_i32_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_i32_struct);
+    let sb_i32_elem_ptr = b.type_pointer(StorageClass::StorageBuffer, i32t);
+
+    // push constant: { uint m; uint n; uint k; }。
+    let pc_struct = b.type_struct(&[u32t, u32t, u32t]);
+    b.decorate_block(pc_struct);
+    for i in 0..3 {
+        b.decorate_member_offset(pc_struct, i, i * 4);
+    }
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c24 = b.const_u32(24);
+    let c_t = b.const_u32(T);
+    let c_tt = b.const_u32(T * T);
+    let c_scope_wg = b.const_u32(2); // Scope::Workgroup
+    let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
+    let mask = b.const_u32(0xff);
+    let zero = b.const_i32(0);
+    let c_w_word = b.const_u32(w_word_shift);
+    let c_w_lane_mask = b.const_u32(w_lane_mask);
+    let c_w_lane_shift = b.const_u32(w_lane_shift);
+    let c_w_mask = b.const_u32(w_value_mask);
+    let c_w_sign = b.const_u32(w_sign_shift);
+
+    // 共有メモリ: i32 tile[T * T] を A 用・B 用に 1 つずつ（行優先 [ly * T + lx]）。
+    let tile_ty = b.type_array(i32t, c_tt);
+    let tile_ptr = b.type_pointer(StorageClass::Workgroup, tile_ty);
+    let tile_i32_ptr = b.type_pointer(StorageClass::Workgroup, i32t);
+    let tile_a = b.variable(tile_ptr, StorageClass::Workgroup);
+    let tile_b = b.variable(tile_ptr, StorageClass::Workgroup);
+
+    let gid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
+    let lid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(lid_var, BuiltIn::LocalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer_u32 = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_u32_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_x = buffer_u32(&mut b, 0);
+    let buf_w = buffer_u32(&mut b, 1);
+    let buf_out = {
+        let v = b.variable(sb_i32_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, 2);
+        v
+    };
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let header = b.new_label();
+    let loop_body = b.new_label();
+    let cont = b.new_label();
+    let after = b.new_label();
+    let store_l = b.new_label();
+    let merge_l = b.new_label();
+    let kb_next = b.reserve_value_id();
+    let sum_next = b.reserve_value_id();
+
+    b.place_label(entry);
+    let gx_p = b.access_chain(gid_u32_ptr, gid_var, &[c0]);
+    let col = b.load(u32t, gx_p);
+    let gy_p = b.access_chain(gid_u32_ptr, gid_var, &[c1]);
+    let row = b.load(u32t, gy_p);
+    let lx_p = b.access_chain(gid_u32_ptr, lid_var, &[c0]);
+    let lx = b.load(u32t, lx_p);
+    let ly_p = b.access_chain(gid_u32_ptr, lid_var, &[c1]);
+    let ly = b.load(u32t, ly_p);
+    let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
+    let m = b.load(u32t, m_p);
+    let n_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
+    let n = b.load(u32t, n_p);
+    let k_p = b.access_chain(pc_u32_ptr, pc_var, &[c2]);
+    let k = b.load(u32t, k_p);
+    let row_ok = b.ult(boolean, row, m);
+    let col_ok = b.ult(boolean, col, n);
+    let row_k = b.imul(u32t, row, k);
+    let col_k = b.imul(u32t, col, k);
+    let ly_t = b.imul(u32t, ly, c_t);
+    let my_slot = b.iadd(u32t, ly_t, lx);
+    b.branch(header);
+
+    // header: kb（k 方向のタイル先頭）と sum の Phi、kb < k で継続。
+    b.place_label(header);
+    let kb = b.phi(u32t, &[(c0, entry), (kb_next, cont)]);
+    let sum = b.phi(i32t, &[(zero, entry), (sum_next, cont)]);
+    let more = b.ult(boolean, kb, k);
+    b.loop_merge(after, cont);
+    b.branch_conditional(more, loop_body, after);
+
+    b.place_label(loop_body);
+    // A タイル: row 行の kb..kb+T 列。
+    let a_col = b.iadd(u32t, kb, lx);
+    let a_col_ok = b.ult(boolean, a_col, k);
+    let a_ok = b.logical_and(boolean, row_ok, a_col_ok);
+    let a_line = b.iadd(u32t, row_k, a_col);
+    let a_safe = b.select(u32t, a_ok, a_line, c0);
+    let x_word = b.shift_right_logical(u32t, a_safe, c2);
+    let x_lane = b.bitwise_and(u32t, a_safe, c3);
+    let x_shift = b.shift_left_logical(u32t, x_lane, c3);
+    let xp = b.access_chain(sb_u32_elem_ptr, buf_x, &[c0, x_word]);
+    let xw = b.load(u32t, xp);
+    let xb = {
+        let shifted = b.shift_right_logical(u32t, xw, x_shift);
+        b.bitwise_and(u32t, shifted, mask)
+    };
+    let xi = b.bitcast(i32t, xb);
+    let xi = b.shift_left_logical(i32t, xi, c24);
+    let xi = b.shift_right_arithmetic(i32t, xi, c24);
+    let xi = b.select(i32t, a_ok, xi, zero);
+    let sa_p = b.access_chain(tile_i32_ptr, tile_a, &[my_slot]);
+    b.store(sa_p, xi);
+
+    // B タイル: col 行（重みの出力次元）の kb..kb+T 列。
+    let b_row = b.iadd(u32t, kb, ly);
+    let b_row_ok = b.ult(boolean, b_row, k);
+    let b_ok = b.logical_and(boolean, b_row_ok, col_ok);
+    let w_line = b.iadd(u32t, col_k, b_row);
+    let w_safe = b.select(u32t, b_ok, w_line, c0);
+    let w_word = b.shift_right_logical(u32t, w_safe, c_w_word);
+    let w_lane = b.bitwise_and(u32t, w_safe, c_w_lane_mask);
+    let w_shift = b.shift_left_logical(u32t, w_lane, c_w_lane_shift);
+    let wp = b.access_chain(sb_u32_elem_ptr, buf_w, &[c0, w_word]);
+    let ww = b.load(u32t, wp);
+    let wb = {
+        let shifted = b.shift_right_logical(u32t, ww, w_shift);
+        b.bitwise_and(u32t, shifted, c_w_mask)
+    };
+    let wi = b.bitcast(i32t, wb);
+    let wi = b.shift_left_logical(i32t, wi, c_w_sign);
+    let wi = b.shift_right_arithmetic(i32t, wi, c_w_sign);
+    let wi = b.select(i32t, b_ok, wi, zero);
+    let sb_p = b.access_chain(tile_i32_ptr, tile_b, &[my_slot]);
+    b.store(sb_p, wi);
+
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+
+    let mut acc = sum;
+    for j in 0..T {
+        let cj = b.const_u32(j);
+        let a_off = b.iadd(u32t, ly_t, cj);
+        let ap = b.access_chain(tile_i32_ptr, tile_a, &[a_off]);
+        let av = b.load(i32t, ap);
+        let cjt = b.const_u32(j * T);
+        let b_off = b.iadd(u32t, cjt, lx);
+        let bp = b.access_chain(tile_i32_ptr, tile_b, &[b_off]);
+        let bv = b.load(i32t, bp);
+        let prod = b.imul(i32t, av, bv);
+        acc = if j + 1 == T {
+            b.iadd_into(sum_next, i32t, acc, prod);
+            sum_next
+        } else {
+            b.iadd(i32t, acc, prod)
+        };
+    }
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+    b.branch(cont);
+
+    b.place_label(cont);
+    b.iadd_into(kb_next, u32t, kb, c_t);
+    b.branch(header);
+
+    b.place_label(after);
+    let in_range = b.logical_and(boolean, row_ok, col_ok);
+    b.selection_merge(merge_l);
+    b.branch_conditional(in_range, store_l, merge_l);
+
+    b.place_label(store_l);
+    let row_n = b.imul(u32t, row, n);
+    let out_idx = b.iadd(u32t, row_n, col);
+    let out_p = b.access_chain(sb_i32_elem_ptr, buf_out, &[c0, out_idx]);
+    b.store(out_p, sum);
+    b.branch(merge_l);
+
+    b.place_label(merge_l);
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[gid_var, lid_var]);
+    b.execution_mode_local_size(main, MATMUL_LOCAL_X, MATMUL_LOCAL_Y, 1);
+    b.finish()
+}
+
 fn build_matmul_int(weight_bits: u32) -> Vec<u32> {
     assert!(
         weight_bits == 4 || weight_bits == 8,
@@ -1727,5 +1972,22 @@ mod tests {
         assert_eq!(w4[1], VERSION_1_3);
         assert_eq!(w4, matmul_i4_i32());
         assert_ne!(w, w4);
+
+        let t8 = matmul_i8_i32_tiled();
+        assert_eq!(t8[0], MAGIC);
+        assert_eq!(t8[1], VERSION_1_3);
+        assert_eq!(t8, matmul_i8_i32_tiled());
+        assert_ne!(t8, w);
+        let t4 = matmul_i4_i32_tiled();
+        assert_eq!(t4, matmul_i4_i32_tiled());
+        assert_ne!(t4, w4);
+        assert_ne!(t8, t4);
+        // 共有メモリ（Workgroup の i32 配列）を使う。
+        for w in [&t8, &t4] {
+            let instructions = parse(w);
+            assert!(instructions
+                .iter()
+                .any(|(op, o)| *op == 59 && o.contains(&4)));
+        }
     }
 }
