@@ -15,13 +15,17 @@ nexyra - Nexyra command line interface
 
 USAGE:
     nexyra --help | --version
+    nexyra gpus
     nexyra train --corpus <path> --out <dir> [OPTIONS]
     nexyra generate --model <dir> --prompt <text> [OPTIONS]
     nexyra serve --model <dir> [OPTIONS]
 
+GPUS:
+    Prints detected GPUs as TSV: backend, name, VRAM.
+    Vulkan, Level Zero and HIP are probed; missing drivers are skipped.
+
 TRAIN OPTIONS:
-    --corpus <path>     UTF-8 text corpus (required)
-    --out <dir>         output model directory (required)
+    --corpus <path>     UTF-8 text corpus (required)    --out <dir>         output model directory (required)
     --steps <N>         training steps            [default: 200]
     --seq-len <N>       sequence length           [default: 32]
     --batch <N>         batch size                [default: 2]
@@ -232,6 +236,8 @@ pub enum Command {
     Help,
     /// バージョンを表示する。
     Version,
+    /// 検出した GPU と VRAM を表示する。
+    Gpus,
     /// 学習。
     Train(TrainArgs),
     /// 生成。
@@ -477,6 +483,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
         "train" | "generate" | "serve" if rest.iter().any(|a| a == "--help" || a == "-h") => {
             Ok(Command::Help)
         }
+        "gpus" if rest.iter().any(|a| a == "--help" || a == "-h") => Ok(Command::Help),
+        "gpus" if rest.is_empty() => Ok(Command::Gpus),
+        "gpus" => Err(usage("gpus takes no options")),
         "train" => parse_train(rest).map(Command::Train),
         "generate" => parse_generate(rest).map(Command::Generate),
         "serve" => parse_serve(rest).map(Command::Serve),
@@ -800,5 +809,12 @@ mod tests {
             "--save-best=1"
         ]))));
         assert!(is_usage(parse_args(&with(&["--val-corpus"]))));
+    }
+
+    #[test]
+    fn gpus_command_takes_no_options() {
+        assert_eq!(parse_args(&v(&["gpus"])).unwrap(), Command::Gpus);
+        assert_eq!(parse_args(&v(&["gpus", "-h"])).unwrap(), Command::Help);
+        assert!(is_usage(parse_args(&v(&["gpus", "--json"]))));
     }
 }

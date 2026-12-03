@@ -316,7 +316,7 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 | 責務 | 状態 | 実装 |
 | --- | --- | --- |
 | ノードの参加・離脱・ハートビート | ✅ | `mesh::Membership`。時刻は呼び出し側がミリ秒で渡す |
-| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名・GPU 一覧）は手動設定。GPU 一覧は `protocol` v2 で伝達し、`runtime::node_join` が台帳に載せる。VRAM は Vulkan の `detect_devices`、Level Zero / HIP の `memory_info` で自動検出できる |
+| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名・GPU 一覧）は手動設定。GPU 一覧は `protocol` v2 で伝達し、`runtime::node_join` が台帳に載せる。VRAM は Vulkan の `detect_devices`、Level Zero / HIP の `memory_info` で自動検出でき、`nexyra gpus` で一覧できる |
 | モジュール配置とレプリケーション | ✅ | `scheduler::plan`。置けない場合は部分配置を返さずエラー |
 | GPU の増減 | ◐ | `runtime::attach_gpu` / `detach_gpu` / `replan_devices` が台帳を更新し、`DeviceChange` の差分を返す。`apply_device_update` が prepare → drain → stop → start の順を固定。実際の `DeviceExecutor` は未接続 |
 | トポロジ把握と経路選択 | ◐ | `Topology` と `LatencyTable`。経路選択は未実装 |
