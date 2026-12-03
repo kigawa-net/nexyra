@@ -91,7 +91,7 @@ L6 に置くと、`router`（モデル層）や `train`（実行層）から見�
 | 領域 | 状態 | 内容 |
 | --- | --- | --- |
 | 単機の学習・推論 | ✅ | Transformer LM、BPE、KV cache、CLI、OpenAI 互換 API |
-| GPU 演算 | ◐ | Vulkan の add / matmul / 融合カーネル、Level Zero と HIP の基盤。CUDA は FFI の骨格のみ |
+| GPU 演算 | ◐ | Vulkan の add / matmul / 融合カーネル、Level Zero と HIP の基盤。CUDA は FFI の骨格のみ。小さい GPU 向けのデバイス配置は `plan_devices` まで実装 |
 | 分散データ並列 | ✅ | 2〜4 ランクの AllReduce、勾配平均、チェックポイント配布 |
 | 分散モジュール並列 | ◐ | 配置計算と Expert のトークン転送。モデル実行への接続は未完了 |
 | 動的計算グラフ | ◐ | Router / MoE / 計算深度の部品。推論・学習の既定経路には未接続 |
@@ -305,6 +305,7 @@ rank 0 のチェックポイントを `broadcast_checkpoint_bytes` で全ラン�
 | Pipeline | ○ | 未実装 |
 | Data | ✅ | `all_reduce_gradients`、`Trainer::run_distributed`、2〜4 ランクで検証 |
 | Tensor | ◐ | `tensor::split` / `concat`、`all_to_all_mesh`。モデルへの適用は未実装 |
+| Device | ◐ | `scheduler::plan_devices`（GPU に収まれば GPU、収まらなければ CPU）。`runtime` への接続は未実装 |
 
 WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単位の粗粒度分散を
 優先する方針です。現状はこの方針に沿って、データ並列とモジュール配置の部品が先に
@@ -406,7 +407,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 | 3 | GPU 未接続 | CLI / API は `CpuBackend` 固定。Vulkan は `Backend` 未実装 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
 | 5 | 転送量 | 圧縮・量子化フラグは定義のみ | 活性化量子化・潜在圧縮 |
-| 6 | 配置が静的同期的 | メモリ・GPU・遅延のみを使う | 帯域・負荷・レプリカ数を入力に追加 |
+| 6 | 配置が静的同期的 | メモリ・GPU 名・遅延のみ。VRAM を見ない | 帯域・負荷・VRAM・レプリカ数を入力に追加 |
 
 ### 7.2 推論スループット（○ 計画）
 
@@ -462,11 +463,12 @@ client
 | 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli` |
 | 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer` |
 | 3 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする | 大 | `nexyra-backend-vulkan`, `nexyra-cli` |
-| 4 | 勾配バケットと AllReduce のオーバーラップ | 大 | `nexyra-train`, `nexyra-collective` |
-| 5 | 帯域・負荷を考慮した配置とレプリカ | 中 | `nexyra-scheduler`, `nexyra-runtime` |
-| 6 | Pipeline 並列（WAN 向け） | 中 | `nexyra-train`, `nexyra-infer`, `nexyra-protocol` |
-| 7 | 転送時圧縮・量子化 | 中 | `nexyra-protocol`, `nexyra-tensor` |
-| 8 | 自動復旧・エラスティック増減 | 小（初期） | `nexyra-runtime` |
+| 4 | VRAM 検出と `plan_devices` の `runtime` 接続 | 大 | `nexyra-mesh`, `nexyra-protocol`, `nexyra-scheduler`, `nexyra-runtime` |
+| 5 | 勾配バケットと AllReduce のオーバーラップ | 大 | `nexyra-train`, `nexyra-collective` |
+| 6 | 帯域・負荷を考慮した配置とレプリカ | 中 | `nexyra-scheduler`, `nexyra-runtime` |
+| 7 | Pipeline 並列（WAN 向け） | 中 | `nexyra-train`, `nexyra-infer`, `nexyra-protocol` |
+| 8 | 転送時圧縮・量子化 | 中 | `nexyra-protocol`, `nexyra-tensor` |
+| 9 | 自動復旧・エラスティック増減 | 小（初期） | `nexyra-runtime` |
 
 ### 7.6 初期目標
 
@@ -481,7 +483,71 @@ client
 
 数値は達成すべき契約ではなく、設計判断を比較するための基準として扱います。
 
-## 8. 設計上の負債と次の判断
+## 8. 小さい GPU の扱い
+
+大きな GPU を 1 枚持つ構成を前提にしません。4〜8 GB の GPU、integrated GPU、CPU だけの
+ノードが混在しても、モデルを分割して動かせることを目標にします。方針は
+[0006](decisions/0006-small-gpu.md) に記録しています。
+
+### 8.1 前提とするデバイス
+
+| デバイス | 想定 | 扱い |
+| --- | --- | --- |
+| 小さい discrete GPU | 4〜8 GB VRAM | 収まるモジュールだけ担当。収まらない分は CPU / 他ノードへ |
+| Integrated GPU | 共有メモリ | Vulkan 経由。VRAM 予算は控えめに見積もる |
+| CPU only | 大容量 RAM | フォールバック先。推論・学習の一部を担当 |
+| 大きい GPU | 24 GB 以上 | 大きいモジュールやレプリカを優先配置 |
+
+### 8.2 メモリ予算と配置
+
+現状の `Capabilities` は CPU コア数・ホストメモリ・GPU 名だけで、VRAM を持っていません。
+`NodeCapacity` もノード単位のメモリだけを見るため、同じノードの GPU と CPU を区別できません。
+次のように拡張します。
+
+- `Capabilities` に GPU の VRAM と種類（discrete / integrated）を追加する。
+- `scheduler` にデバイス単位の配置（`DeviceCapacity` / `DevicePlacement` / `plan_devices`）を追加する。
+- モジュールが GPU に収まれば GPU、収まらなければ同じノードの CPU、それも無理なら他ノードへ置く。
+- GPU は「収まる中で最も小さい空き」を選び、大きい GPU を温存する。
+- 量子化・分割を先に検討し、それでも収まらない場合だけエラーにする。
+
+`plan_devices` は実装済みで、4 GB の GPU に 3 GB のモジュールを置き、残り 2 GB の
+モジュールを CPU へ逃がす組合せをテストしています。`Capabilities` の VRAM 追加と
+`runtime` への接続は未実装です。
+
+### 8.3 推論
+
+- 重みは INT8 / INT4、活性は必要に応じて INT8 に量子化する。CPU は実装済み、GPU は未実装。
+- KV cache は系列ごとに予算を持ち、上限を超えたら batch を縮小するか cache を退避する。
+- モデルが 1 デバイスに収まらない場合は、層またはモジュール単位で分割し、
+  Pipeline / Module 並列で動かす。
+- batch size は空き VRAM から決める。固定値にしない。
+- OOM は回復可能な状態として扱い、batch と cache を下げて再試行する。
+
+### 8.4 学習
+
+- 小さい GPU では勾配蓄積で実効バッチを稼ぎ、活性チェックポイントでメモリを抑える。
+- AdamW の optimizer 状態はパラメータの 2 倍のメモリを使うため、必要なら CPU へオフロードする。
+- 収まらないモデルは Pipeline 並列で分割する。WAN では Module 並列を優先する。
+- 小さい GPU はデータ並列の参加者として、自分のバッチだけを処理する。
+- デバイス間で速度差があるため、最も遅いノードに合わせず、マイクロバッチで負荷をならす。
+
+### 8.5 バックエンドとフォールバック
+
+- Vulkan を移植性の基準にする。integrated / discrete を問わず動かせる。
+- Level Zero / HIP / CUDA は追加の高速化として扱い、必須にしない。
+- 各バックエンドは VRAM 予算を公開する。Vulkan は取得済みのメモリヒープから算出できる。
+- デバイス初期化に失敗したら CPU へフォールバックし、起動自体は失敗させない。
+- OOM 時は「batch 縮小 → KV cache 縮小 → CPU オフロード → 別ノード」の順で試す。
+
+### 8.6 受け入れ条件
+
+- 4 GB の GPU で、収まるモジュールを GPU、収まらないモジュールを CPU に置いて起動できる。
+- 小さい GPU と大きい GPU が混在するクラスタで、`plan_devices` が決定的に配置を返す。
+- VRAM 不足時に batch または KV cache を縮小して生成を継続できる。
+- OOM でプロセスが異常終了しない。
+- 同じモデルを CPU 単機で動かした場合より、小さい GPU を使った方が tokens/sec が高い。
+
+## 9. 設計上の負債と次の判断
 
 1. **`nexyra-router` → `nexyra-protocol`**: `TcpTokenLink` をモデル層から追い出す。
    `TokenLink` トレイトは `nexyra-router` に残し、TCP 実装を `nexyra-collective` か
@@ -499,10 +565,13 @@ client
 8. **GPU バックエンドの接続**: Vulkan は `Backend` トレイトを実装しておらず、CLI / API は
    `CpuBackend` 固定。スループットの前提として最優先で接続する。
 9. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
-   `nexyra-scheduler` の「遅延は未考慮」、`nexyra-api` のエンドポイント一覧など、
-   実装より先行・不足した記述が残っている。`docs/crates.md` はこの見直しで更新済み。
+   `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
+   `docs/crates.md` はこの見直しで更新済み。
+10. **小さい GPU の接続**: `plan_devices` は実装済みだが、`Capabilities` に VRAM がなく、
+    `runtime` もデバイス単位の配置を使っていない。`mesh` / `protocol` / `runtime` への
+    接続と、GPU 側の INT8 / INT4 カーネルが必要。
 
-## 9. 決定事項
+## 10. 決定事項
 
 設計判断は [decisions/](decisions/) に ADR として記録します。
 
@@ -511,3 +580,4 @@ client
 - [0003 ワークスペース構成](decisions/0003-workspace-layout.md)
 - [0004 分散基盤を横断レイヤーとして扱う](decisions/0004-distributed-substrate.md)
 - [0005 分散とスループットを第一優先にする](decisions/0005-throughput-first.md)
+- [0006 小さい GPU を一級市民にする](decisions/0006-small-gpu.md)
