@@ -63,6 +63,75 @@ pub struct DeviceInfo {
     pub queue_count: u32,
 }
 
+/// 検出した GPU の名前と VRAM。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceMemoryInfo {
+    /// デバイス名。
+    pub name: String,
+    /// device-local ヒープの合計（バイト）。
+    pub vram_bytes: u64,
+}
+
+/// compute 対応の Vulkan デバイスを列挙し、名前と VRAM を返す。
+///
+/// バックエンド（パイプライン）は初期化しない。ノード情報の `GpuInfo` を作る
+/// 前段で使う。device-local ヒープを持たないデバイスは `vram_bytes = 0` になる。
+pub fn detect_devices() -> Result<Vec<DeviceMemoryInfo>> {
+    let ctx = Context::new()?;
+    let pds = ctx.physical_devices()?;
+    let mut devices = Vec::new();
+    for pd in pds {
+        if ctx.compute_family(pd).is_none() {
+            continue;
+        }
+        let mut props = ffi::PhysicalDeviceProperties {
+            api_version: 0,
+            driver_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            device_type: 0,
+            device_name: [0; 256],
+            pipeline_cache_uuid: [0; 16],
+            limits: Default::default(),
+            tail: [0; 512],
+        };
+        // SAFETY: pd は有効。props はドライバの書き込み量以上の領域を持つ。
+        unsafe { (ctx.fns.get_physical_device_properties)(pd, &mut props) };
+        let mut mem_props = ffi::PhysicalDeviceMemoryProperties {
+            memory_type_count: 0,
+            memory_types: [ffi::MemoryType::default(); 32],
+            memory_heap_count: 0,
+            memory_heaps: [[0; 2]; 16],
+        };
+        // SAFETY: pd は有効で、mem_props は VkPhysicalDeviceMemoryProperties と同レイアウト。
+        unsafe { (ctx.fns.get_memory_properties)(pd, &mut mem_props) };
+        devices.push(DeviceMemoryInfo {
+            name: device_name(&props),
+            vram_bytes: device_local_bytes(&mem_props),
+        });
+    }
+    Ok(devices)
+}
+
+fn device_name(props: &ffi::PhysicalDeviceProperties) -> String {
+    let len = props
+        .device_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(props.device_name.len());
+    String::from_utf8_lossy(&props.device_name[..len]).into_owned()
+}
+
+/// device-local なヒープのサイズを合計する。
+fn device_local_bytes(props: &ffi::PhysicalDeviceMemoryProperties) -> u64 {
+    let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+    props.memory_heaps[..count]
+        .iter()
+        .filter(|heap| heap[1] & u64::from(ffi::MEMORY_DEVICE_LOCAL) != 0)
+        .map(|heap| heap[0])
+        .fold(0u64, u64::saturating_add)
+}
+
 /// ローダ・インスタンス・関数テーブルの組。Drop でインスタンスを破棄する。
 ///
 /// フィールドの宣言順により、`Drop::drop`（インスタンス破棄）の後に
@@ -229,6 +298,18 @@ impl VulkanBackend {
         Ok(Context::new()?.physical_devices()?.len())
     }
 
+    /// このバックエンドのデバイス情報。
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    /// device-local ヒープの合計（VRAM の上限、バイト）。
+    ///
+    /// 統合 GPU では共有メモリのうち device-local とされた領域を返す。
+    pub fn vram_bytes(&self) -> u64 {
+        device_local_bytes(&self.mem_props)
+    }
+
     /// 最初に初期化できたデバイスでバックエンドを作る。
     ///
     /// 物理デバイスを列挙順に試し、compute キューを持ち初期化に成功した最初の 1 台を使う。
@@ -270,13 +351,8 @@ impl VulkanBackend {
         };
         // SAFETY: pd は有効。props はドライバの書き込み量（824 バイト）以上の領域を持つ。
         unsafe { (ctx.fns.get_physical_device_properties)(pd, &mut props) };
-        let name_len = props
-            .device_name
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(props.device_name.len());
         let info = DeviceInfo {
-            name: String::from_utf8_lossy(&props.device_name[..name_len]).into_owned(),
+            name: device_name(&props),
             api_version: (
                 props.api_version >> 22,
                 (props.api_version >> 12) & 0x3ff,
@@ -2495,5 +2571,49 @@ mod tests {
         assert!(matches!(err, Err(Error::Shape { .. })));
         let err = be.matmul_bias_relu(&[], &[], &[], usize::MAX, 2, 1);
         assert!(matches!(err, Err(Error::Overflow)));
+    }
+
+    #[test]
+    fn device_name_stops_at_nul() {
+        let mut props = ffi::PhysicalDeviceProperties {
+            api_version: 0,
+            driver_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            device_type: 0,
+            device_name: [0; 256],
+            pipeline_cache_uuid: [0; 16],
+            limits: Default::default(),
+            tail: [0; 512],
+        };
+        props.device_name[..4].copy_from_slice(b"gpu!");
+        assert_eq!(device_name(&props), "gpu!");
+    }
+
+    #[test]
+    fn device_local_bytes_sums_only_device_local_heaps() {
+        let mut heaps = [[0u64; 2]; 16];
+        heaps[0] = [8 << 30, u64::from(ffi::MEMORY_DEVICE_LOCAL)];
+        heaps[1] = [16 << 30, 0];
+        heaps[2] = [4 << 30, u64::from(ffi::MEMORY_DEVICE_LOCAL)];
+        let props = ffi::PhysicalDeviceMemoryProperties {
+            memory_type_count: 0,
+            memory_types: [ffi::MemoryType::default(); 32],
+            memory_heap_count: 3,
+            memory_heaps: heaps,
+        };
+        assert_eq!(device_local_bytes(&props), 12 << 30);
+    }
+
+    #[test]
+    fn detect_devices_reports_compute_devices() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let devices = detect_devices().unwrap();
+        assert!(!devices.is_empty());
+        for device in devices {
+            assert!(!device.name.is_empty());
+        }
     }
 }

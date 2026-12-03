@@ -363,7 +363,7 @@ Phase 7 / 8 の完了条件とは別に、スループットを主指標とし�
 | 1 | API の直列化解除と continuous batching | batch 8 の tokens/sec が batch 1 の 3 倍以上（単機） |
 | 2 | `forward_step_batch` と KV cache プール | 複数系列の生成が個別生成と一致し、バッチ稼働率を計測できる |
 | 3 | Vulkan の `Backend` 接続（Level Zero と選択可能に） | CLI / API からバックエンドを選択でき、CPU と数値一致 |
-| 4 | VRAM の自動検出（GPU 一覧の `mesh` / `protocol` v2 伝達と `runtime` の増減は実装済み） | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
+| 4 | Level Zero / HIP の VRAM 検出（Vulkan の検出、GPU 一覧の `mesh` / `protocol` v2 伝達、`runtime` の増減は実装済み） | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
 | 5 | 勾配バケットと AllReduce オーバーラップ | 4 ランクでスケーリング効率 70% 以上 |
 | 6 | 帯域・負荷を考慮した配置 | レプリカ数と帯域を入力にした配置をテストで検証 |
 | 7 | Pipeline 並列（WAN） | 2 ランクで計算と転送がオーバーラップする |

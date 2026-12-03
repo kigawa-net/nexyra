@@ -316,7 +316,7 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 | 責務 | 状態 | 実装 |
 | --- | --- | --- |
 | ノードの参加・離脱・ハートビート | ✅ | `mesh::Membership`。時刻は呼び出し側がミリ秒で渡す |
-| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名・GPU 一覧）は手動設定。GPU 一覧は `protocol` v2 で伝達し、`runtime::node_join` が台帳に載せる。自動検出は未実装 |
+| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名・GPU 一覧）は手動設定。GPU 一覧は `protocol` v2 で伝達し、`runtime::node_join` が台帳に載せる。VRAM は Vulkan の `detect_devices` で自動検出できる。Level Zero / HIP の検出は未実装 |
 | モジュール配置とレプリケーション | ✅ | `scheduler::plan`。置けない場合は部分配置を返さずエラー |
 | GPU の増減 | ◐ | `runtime::attach_gpu` / `detach_gpu` / `replan_devices` が台帳を更新し、`DeviceChange` の差分を返す。`apply_device_update` が prepare → drain → stop → start の順を固定。実際の `DeviceExecutor` は未接続 |
 | トポロジ把握と経路選択 | ◐ | `Topology` と `LatencyTable`。経路選択は未実装 |
@@ -516,7 +516,8 @@ client
 モジュールを CPU へ逃がす組合せと、1 ノード 2 枚の GPU を使い分ける組合せを
 テストしています。`runtime` のデバイス台帳と実行中の増減も実装済みです。
 GPU 一覧は `Capabilities` から `protocol` v2 で伝達し、`node_join` が自動で台帳に載せます。
-VRAM の自動検出だけが未実装です。
+VRAM は Vulkan の `detect_devices` / `VulkanBackend::vram_bytes` で検出できます。
+Level Zero / HIP の VRAM 検出は未実装です。
 
 ### 8.3 推論
 
@@ -539,7 +540,8 @@ VRAM の自動検出だけが未実装です。
 
 - Vulkan を移植性の基準にする。integrated / discrete を問わず動かせる。
 - Level Zero / HIP / CUDA は追加の高速化として扱い、必須にしない。
-- 各バックエンドは VRAM 予算を公開する。Vulkan は取得済みのメモリヒープから算出できる。
+- 各バックエンドは VRAM 予算を公開する。Vulkan は `VulkanBackend::vram_bytes` と
+  `detect_devices` で device-local ヒープの合計を返す（実装済み）。Level Zero / HIP は未実装。
 - デバイス初期化に失敗したら CPU へフォールバックし、起動自体は失敗させない。
 - OOM 時は「batch 縮小 → KV cache 縮小 → CPU オフロード → 別ノード」の順で試す。
 
@@ -619,8 +621,8 @@ drain のタイムアウトは実行層の責務です。
    `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
    `docs/crates.md` はこの見直しで更新済み。
 10. **小さい GPU の自動検出**: `plan_devices`、デバイス台帳、増減、`protocol` v2 での
-    GPU 一覧伝達は実装済み。残るのは、バックエンドが VRAM を自動検出して
-    `GpuInfo` を埋めることと、GPU 側の INT8 / INT4 カーネル。
+    GPU 一覧伝達、Vulkan の VRAM 検出は実装済み。残るのは Level Zero / HIP の
+    VRAM 検出と、GPU 側の INT8 / INT4 カーネル。
 11. **GPU 増減の実行層**: `runtime` は `DeviceChange` と `apply_device_update` の
     適用順（prepare → drain → stop → start）まで持つ。実際にモジュールを起動・停止する
     `DeviceExecutor` の実装、in-flight リクエストの完了待ち、drain のタイムアウト、

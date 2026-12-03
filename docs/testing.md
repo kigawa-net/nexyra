@@ -26,6 +26,7 @@
 | GPU 増減 | 落としたリクエスト数 | drain 中のリクエストを数える | 0（強制終了しない） |
 | GPU 増減 | GPU 一覧の伝達 | `NodeInfo` v2 の roundtrip と `node_join` | 台帳に同じ ID・VRAM で載る |
 | GPU 増減 | 差分の適用順 | `apply_device_update` と記録用 executor | prepare → drain → stop → start。prepare 失敗時は停止しない |
+| GPU 増減 | VRAM 検出 | `VulkanBackend::vram_bytes` / `detect_devices` | device-local ヒープの合計が返り、`GpuInfo` を作れる |
 | 耐障害性 | 復旧時間 | ノード停止から再開まで | 目標時間内に再開する |
 | 拡張性 | モジュール追加時の性能変化 | 追加前後の比較 | 既存品質を劣化させない |
 | 数値精度 | 演算誤差・勾配誤差 | 参照実装・数値微分との比較 | FP32 で 1e-5 目安 |
@@ -82,6 +83,8 @@
 
 - 対象は 4〜8 GB の discrete GPU、integrated GPU、CPU だけのノード。
 - VRAM ピークはバックエンドのアロケータから取得し、検出した予算と比較する。
+- VRAM の検出値は `VulkanBackend::vram_bytes`（device-local ヒープの合計）と
+  `detect_devices` の一覧を使い、実際に確保できる量と大きく乖離しないことを確認する。
 - 4 GB GPU で「GPU に収まるモジュール + CPU に逃がすモジュール」を同時に動かし、
   `plan_devices` の配置どおりに起動するかを確認する。
 - OOM は人為的に注入する。batch 縮小 → KV cache 縮小 → CPU オフロード → 別ノードの
