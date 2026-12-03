@@ -496,7 +496,9 @@ impl Backend for SelectedBackend {
     fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<(), Error> {
         match self {
             Self::Cpu(be) => be.softmax(a, out, rows, cols),
-            Self::Vulkan(be) => be.softmax(a, out, rows, cols),
+            Self::Vulkan(be) => {
+                <VulkanBackend as Backend>::softmax(be.as_ref(), a, out, rows, cols)
+            }
         }
     }
 
@@ -511,7 +513,9 @@ impl Backend for SelectedBackend {
     ) -> Result<(), Error> {
         match self {
             Self::Cpu(be) => be.rms_norm(x, weight, out, rows, cols, eps),
-            Self::Vulkan(be) => be.rms_norm(x, weight, out, rows, cols, eps),
+            Self::Vulkan(be) => {
+                <VulkanBackend as Backend>::rms_norm(be.as_ref(), x, weight, out, rows, cols, eps)
+            }
         }
     }
 

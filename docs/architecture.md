@@ -405,7 +405,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 | --- | --- | --- | --- |
 | 1 | API の直列化 | `Mutex` で 1 リクエストずつ生成 | リクエストキュー + バッチスケジューラ |
 | 2 | 推論バッチ未対応 | `CachedGenerator` は 1 系列 | continuous batching と KV cache プール |
-| 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU、他は CPU フォールバック | norm / softmax など残りの演算も GPU 化し、Level Zero も選択可能にする |
+| 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
 | 5 | 転送量 | 圧縮・量子化フラグは定義のみ | 活性化量子化・潜在圧縮 |
 | 6 | 配置が静的同期的 | メモリ・GPU 名・遅延のみ。VRAM を見ない | 帯域・負荷・VRAM・レプリカ数を入力に追加 |
@@ -529,7 +529,9 @@ VRAM は Vulkan の `detect_devices` / `VulkanBackend::vram_bytes`、Level Zero 
   `nexyra serve --quantized i8|i4 --backend cpu|vulkan` で選ぶ。量子化生成は
   `QuantizedCache` と `forward_step_with` による増分推論（K/V は `f32` で保持）。
   `f32` の生成・配信も `--backend vulkan` を選べる（add / matmul は GPU、
-  norm や softmax は CPU フォールバック）。
+  norm や softmax は CPU フォールバック）。Vulkan には softmax / RMSNorm の
+  カーネルもあるが、ホスト⇔デバイスの転送が毎回入るため小さな行列では CPU より
+  遅く、`Backend` の既定経路では使わない（明示 API のみ）。
 - KV cache は系列ごとに予算を持ち、上限を超えたら batch を縮小するか cache を退避する。
 - モデルが 1 デバイスに収まらない場合は、層またはモジュール単位で分割し、
   Pipeline / Module 並列で動かす。
@@ -625,8 +627,9 @@ drain のタイムアウトは実行層の責務です。
 7. **API の並行性とバッチ推論**: モデルを `Mutex` で直列化し、`CachedGenerator` は
    1 系列ずつ動く。`forward_step_batch`、KV cache プール、リクエストキューが必要。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
-   から `--backend vulkan` で選べる。add / matmul は GPU、未対応演算は CPU
-   フォールバック。残るのは norm / softmax などの GPU 化と Level Zero の選択。
+   から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
+   GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は
+   まだ CPU を使う。次はデバイス常駐テンソルとカーネル融合で転送を減らす。
 9. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
    `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
    `docs/crates.md` はこの見直しで更新済み。

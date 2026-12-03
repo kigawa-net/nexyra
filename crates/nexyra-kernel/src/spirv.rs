@@ -18,7 +18,14 @@ pub const VERSION_1_3: u32 = 0x0001_0300;
 /// SPIR-V バージョン 1.0。
 pub const VERSION_1_0: u32 = 0x0001_0000;
 
+/// GLSL.std.450 の `Sqrt`。
+pub const GLSL_SQRT: u32 = 31;
+/// GLSL.std.450 の `Exp`。
+pub const GLSL_EXP: u32 = 27;
+
 mod op {
+    pub const EXT_INST_IMPORT: u32 = 11;
+    pub const EXT_INST: u32 = 12;
     pub const MEMORY_MODEL: u32 = 14;
     pub const ENTRY_POINT: u32 = 15;
     pub const EXECUTION_MODE: u32 = 16;
@@ -44,10 +51,12 @@ mod op {
     pub const PTR_ACCESS_CHAIN: u32 = 67;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
+    pub const CONVERT_U_TO_F: u32 = 112;
     pub const UCONVERT: u32 = 113;
     pub const BITCAST: u32 = 124;
     pub const IADD: u32 = 128;
     pub const FADD: u32 = 129;
+    pub const FSUB: u32 = 130;
     pub const IMUL: u32 = 132;
     pub const UDIV: u32 = 134;
     pub const FMUL: u32 = 133;
@@ -150,6 +159,7 @@ pub struct SpirvBuilder {
     version: u32,
     next_id: u32,
     capabilities: Vec<u32>,
+    ext_inst_imports: Vec<u32>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
     execution_modes: Vec<u32>,
@@ -231,6 +241,7 @@ impl SpirvBuilder {
             version,
             next_id: 1,
             capabilities,
+            ext_inst_imports: Vec::new(),
             memory_model,
             entry_points: Vec::new(),
             execution_modes: Vec::new(),
@@ -380,6 +391,25 @@ impl SpirvBuilder {
     pub fn const_f32(&mut self, value: f32) -> Id {
         let ty = self.type_f32();
         self.dedup_typed(op::CONSTANT, ty, &[value.to_bits()])
+    }
+
+    /// `OpExtInstImport`。`GLSL.std.450` などの拡張命令セットを読み込む。
+    ///
+    /// 戻り値は `OpExtInst` の set オペランドに渡す。
+    pub fn ext_inst_import(&mut self, name: &str) -> Id {
+        let id = self.fresh_id();
+        let mut ops = vec![id.0];
+        ops.extend(encode_string(name));
+        push_inst(&mut self.ext_inst_imports, op::EXT_INST_IMPORT, &ops);
+        id
+    }
+
+    /// `OpExtInst`。`set` は [`ext_inst_import`](Self::ext_inst_import) の戻り値、
+    /// `instruction` は拡張命令の番号（例: [`GLSL_SQRT`]）。
+    pub fn ext_inst(&mut self, ty: Id, set: Id, instruction: u32, args: &[Id]) -> Id {
+        let mut ops = vec![set.0, instruction];
+        ops.extend(args.iter().map(|a| a.0));
+        self.body_result(op::EXT_INST, ty, &ops)
     }
 
     /// モジュールスコープの変数。`pointer_type` は `class` のポインタ型であること。
@@ -724,6 +754,16 @@ impl SpirvBuilder {
         self.body_result(op::FDIV, ty, &[a.0, b.0])
     }
 
+    /// `OpFSub`。
+    pub fn fsub(&mut self, ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::FSUB, ty, &[a.0, b.0])
+    }
+
+    /// `OpConvertUToF`（符号なし整数から浮動小数）。
+    pub fn convert_u_to_f(&mut self, ty: Id, value: Id) -> Id {
+        self.body_result(op::CONVERT_U_TO_F, ty, &[value.0])
+    }
+
     /// `OpULessThan`（結果は bool）。
     pub fn ult(&mut self, bool_ty: Id, a: Id, b: Id) -> Id {
         self.body_result(op::ULESS_THAN, bool_ty, &[a.0, b.0])
@@ -742,6 +782,11 @@ impl SpirvBuilder {
     /// `OpSelect`（スカラ）。
     pub fn select(&mut self, ty: Id, cond: Id, if_true: Id, if_false: Id) -> Id {
         self.body_result(op::SELECT, ty, &[cond.0, if_true.0, if_false.0])
+    }
+
+    /// `OpSelect`。結果 ID は [`reserve_value_id`](Self::reserve_value_id) で確保したもの。
+    pub fn select_into(&mut self, result: Id, ty: Id, cond: Id, if_true: Id, if_false: Id) {
+        self.body_result_into(result, op::SELECT, ty, &[cond.0, if_true.0, if_false.0]);
     }
 
     /// `OpSelectionMerge`（フラグ None）。直後に `branch_conditional` を置くこと。
@@ -795,6 +840,7 @@ impl SpirvBuilder {
         let mut out = vec![MAGIC, self.version, 0, self.next_id, 0];
         for section in [
             &self.capabilities,
+            &self.ext_inst_imports,
             &self.memory_model,
             &self.entry_points,
             &self.execution_modes,
