@@ -268,6 +268,8 @@ pub struct VulkanBackend {
     fused_pipeline: Handle,
     matmul_i8_pipeline_layout: Handle,
     matmul_i8_pipeline: Handle,
+    matmul_i4_pipeline_layout: Handle,
+    matmul_i4_pipeline: Handle,
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     /// キューが timestamp query に対応しているか。
@@ -404,6 +406,8 @@ impl VulkanBackend {
             fused_pipeline: 0,
             matmul_i8_pipeline_layout: 0,
             matmul_i8_pipeline: 0,
+            matmul_i4_pipeline_layout: 0,
+            matmul_i4_pipeline: 0,
             mem_props,
             info,
             timestamps: family_props.timestamp_valid_bits > 0
@@ -577,6 +581,10 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &i8_code, 12)?;
         self.matmul_i8_pipeline_layout = layout;
         self.matmul_i8_pipeline = pipeline;
+        let i4_code = nexyra_kernel::kernels::matmul_i4_i32();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &i4_code, 12)?;
+        self.matmul_i4_pipeline_layout = layout;
+        self.matmul_i4_pipeline = pipeline;
         self.init_reusables()
     }
 
@@ -1395,6 +1403,76 @@ impl VulkanBackend {
         )?;
         Ok(call.read_i32(2, mn))
     }
+
+    /// INT4 重み × INT8 活性の行列積 `out[t, r] = sum_c x[t, c] * w[r, c]`（i32 累積）。
+    ///
+    /// `x` は `[m, k]` の INT8、`w` は `[n, k]` の INT4 値（-8..=7）。重みは内部で
+    /// 8 個ずつ u32 にパックして転送する。スケールは掛けない。
+    pub fn matmul_i4(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
+        if x.len() != mk || w.len() != kn {
+            return Err(Error::Shape {
+                message: format!(
+                    "matmul_i4: expected x.len()={mk}, w.len()={kn}, got {} and {}",
+                    x.len(),
+                    w.len()
+                ),
+            });
+        }
+        if mn == 0 {
+            return Ok(Vec::new());
+        }
+        if k == 0 {
+            return Ok(vec![0i32; mn]);
+        }
+        let packed_x = pack_i8(x);
+        let packed_w = pack_i4(w)?;
+        let m32 = u32::try_from(m).map_err(|_| Error::Overflow)?;
+        let k32 = u32::try_from(k).map_err(|_| Error::Overflow)?;
+        let n32 = u32::try_from(n).map_err(|_| Error::Overflow)?;
+        let x_bytes = packed_x.len().checked_mul(4).ok_or(Error::Overflow)?;
+        let w_bytes = packed_w.len().checked_mul(4).ok_or(Error::Overflow)?;
+        let out_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
+        let groups = u32::try_from(mn.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X as usize))
+            .map_err(|_| Error::Overflow)?;
+        if groups > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "matmul_i4: matrix too large for one dispatch",
+            ));
+        }
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&m32.to_ne_bytes());
+        push[4..8].copy_from_slice(&n32.to_ne_bytes());
+        push[8..12].copy_from_slice(&k32.to_ne_bytes());
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[x_bytes, w_bytes, out_bytes])?;
+        call.write_u32(0, &packed_x);
+        call.write_u32(1, &packed_w);
+        let set = call.st.descriptor_set;
+        call.record_and_submit(
+            set,
+            (self.matmul_i4_pipeline, self.matmul_i4_pipeline_layout),
+            &push,
+            [groups, 1, 1],
+        )?;
+        Ok(call.read_i32(2, mn))
+    }
+}
+
+fn pack_i4(data: &[i8]) -> Result<Vec<u32>> {
+    let mut words = vec![0u32; data.len().div_ceil(8)];
+    for (index, &value) in data.iter().enumerate() {
+        if !(-8..=7).contains(&value) {
+            return Err(Error::invalid_argument(format!(
+                "matmul_i4: weight {value} at index {index} is out of range -8..=7"
+            )));
+        }
+        words[index / 8] |= u32::from(value as u8 & 0x0f) << ((index % 8) * 4);
+    }
+    Ok(words)
 }
 
 fn pack_i8(data: &[i8]) -> Vec<u32> {
@@ -1451,6 +1529,7 @@ impl Drop for VulkanBackend {
                 self.matmul_bk32_pipeline,
                 self.fused_pipeline,
                 self.matmul_i8_pipeline,
+                self.matmul_i4_pipeline,
             ] {
                 if pipeline != 0 {
                     (f.destroy_pipeline)(d, pipeline, ptr::null());
@@ -1465,6 +1544,7 @@ impl Drop for VulkanBackend {
                 self.matmul_bk32_pipeline_layout,
                 self.fused_pipeline_layout,
                 self.matmul_i8_pipeline_layout,
+                self.matmul_i4_pipeline_layout,
             ] {
                 if layout != 0 {
                     (f.destroy_pipeline_layout)(d, layout, ptr::null());
@@ -2342,6 +2422,13 @@ mod tests {
             .collect()
     }
 
+    fn i4_data(len: usize, seed: usize) -> Vec<i8> {
+        (0..len)
+            .map(|i| ((i * 7 + seed * 3) % 16) as i32 - 8)
+            .map(|v| v as i8)
+            .collect()
+    }
+
     fn cpu_matmul_i8(x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Vec<i32> {
         let mut out = vec![0i32; m * n];
         for t in 0..m {
@@ -2443,6 +2530,37 @@ mod tests {
 
             let err = be.matmul_i8(&[1i8; 3], &[1i8; 4], 2, 2, 2);
             assert!(matches!(err, Err(Error::Shape { .. })));
+        });
+    }
+
+    #[test]
+    fn matmul_i4_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for (m, k, n) in [
+                (1, 1, 1),
+                (2, 3, 2),
+                (2, 5, 3),
+                (7, 9, 5),
+                (16, 16, 16),
+                (17, 19, 23),
+                (33, 35, 37),
+                (3, 4, 0),
+                (0, 3, 2),
+                (2, 0, 3),
+            ] {
+                let x = i8_data(m * k, 1);
+                let w = i4_data(n * k, 2);
+                let got = be.matmul_i4(&x, &w, m, k, n).unwrap();
+                assert_eq!(got, cpu_matmul_i8(&x, &w, m, k, n), "{m}x{k}x{n}");
+            }
+
+            assert!(matches!(
+                be.matmul_i4(&[1i8; 4], &[8i8; 4], 2, 2, 2),
+                Err(Error::InvalidArgument { .. })
+            ));
         });
     }
 
