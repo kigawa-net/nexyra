@@ -54,6 +54,7 @@ type HipModuleLaunchKernel = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> i32;
 type HipDeviceSynchronize = unsafe extern "C" fn() -> i32;
+type HipMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
 
 struct Fns {
     init: HipInit,
@@ -67,6 +68,7 @@ struct Fns {
     module_get_function: HipModuleGetFunction,
     module_launch_kernel: HipModuleLaunchKernel,
     device_synchronize: HipDeviceSynchronize,
+    mem_get_info: HipMemGetInfo,
 }
 
 /// `libamdhip64.so` を開いた HIP ランタイム。
@@ -120,6 +122,7 @@ impl Hip {
             unsafe { transmute_copy(&load(cstr!("hipModuleLaunchKernel"))?) };
         let device_synchronize: HipDeviceSynchronize =
             unsafe { transmute_copy(&load(cstr!("hipDeviceSynchronize"))?) };
+        let mem_get_info: HipMemGetInfo = unsafe { transmute_copy(&load(cstr!("hipMemGetInfo"))?) };
         // SAFETY: 解決済みの関数ポインタ。フラグ 0 は既定。
         let r = unsafe { init(0) };
         if r != HIP_SUCCESS {
@@ -141,6 +144,7 @@ impl Hip {
                 module_get_function,
                 module_launch_kernel,
                 device_synchronize,
+                mem_get_info,
             },
         })
     }
@@ -154,6 +158,23 @@ impl Hip {
             return Err(Error::Unsupported("hipGetDeviceCount failed"));
         }
         Ok(count as usize)
+    }
+
+    /// 現在のデバイスの空きメモリと総メモリ（バイト）。
+    pub fn memory_info(&self) -> Result<(u64, u64)> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // SAFETY: free と total は有効な出力先。
+        let r = unsafe { (self.fns.mem_get_info)(&mut free, &mut total) };
+        if r != HIP_SUCCESS {
+            return Err(Error::Unsupported("hipMemGetInfo failed"));
+        }
+        Ok((free as u64, total as u64))
+    }
+
+    /// 現在のデバイスの総メモリ（バイト）。
+    pub fn total_memory_bytes(&self) -> Result<u64> {
+        Ok(self.memory_info()?.1)
     }
 
     /// デバイスメモリを確保する。
@@ -389,6 +410,14 @@ mod tests {
                         hip.copy_to_host(&mut back, ptr).unwrap();
                         hip.free(ptr).unwrap();
                         assert_eq!(back, data);
+                    }
+                    match hip.memory_info() {
+                        Ok((free, total)) => {
+                            assert!(total > 0);
+                            assert!(free <= total);
+                            assert_eq!(hip.total_memory_bytes().unwrap(), total);
+                        }
+                        Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{e:?}"),
                     }
                 }
             }

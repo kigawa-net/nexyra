@@ -16,20 +16,33 @@ use crate::compute;
 pub struct LevelZeroBackend {
     available: bool,
     cpu: CpuBackend,
+    vram_bytes: Option<u64>,
 }
 
 impl LevelZeroBackend {
     /// ローダを開いてデバイス数を確認し、バックエンドを生成する。
     ///
     /// ドライバが無い場合もエラーにはせず、CPU フォールバックとして動く。
+    /// 取得できた場合はデバイスローカルメモリの合計も保持する。
     pub fn new() -> Self {
-        let available = crate::ffi::LevelZero::open()
-            .and_then(|lz| lz.device_count())
-            .map(|n| n > 0)
-            .unwrap_or(false);
+        let (available, vram_bytes) = match crate::ffi::LevelZero::open() {
+            Ok(lz) => {
+                let count = lz.device_count().unwrap_or(0);
+                let vram = if count > 0 {
+                    lz.memory_info()
+                        .ok()
+                        .and_then(|devices| devices.into_iter().map(|d| d.memory_bytes).max())
+                } else {
+                    None
+                };
+                (count > 0, vram)
+            }
+            Err(_) => (false, None),
+        };
         Self {
             available,
             cpu: CpuBackend::new(),
+            vram_bytes,
         }
     }
 
@@ -60,6 +73,10 @@ impl Backend for LevelZeroBackend {
         } else {
             "cpu-fallback"
         }
+    }
+
+    fn vram_bytes(&self) -> Option<u64> {
+        self.vram_bytes
     }
 
     fn synchronize(&self) -> Result<()> {
