@@ -122,6 +122,134 @@ impl LmCache {
             }
         }
     }
+
+    /// 先頭 `len` トークンだけを残す（prefix 共有用）。
+    ///
+    /// 各ヘッドの K/V を `len` トークン分に切り詰める。`len` が現在の長さ以上なら
+    /// 何もしない。
+    pub fn truncate(&mut self, len: usize) {
+        let new = len.min(self.len);
+        for layer in &mut self.layers {
+            for head in &mut layer.heads {
+                if let Some(head_dim) = head.k.len().checked_div(head.len) {
+                    let keep = new.min(head.len);
+                    head.k.truncate(keep * head_dim);
+                    head.v.truncate(keep * head_dim);
+                    head.len = keep;
+                }
+            }
+            layer.len = new;
+        }
+        self.len = new;
+    }
+}
+
+/// 完了したプロンプトの KV cache を、トークン列をキーに保持する prefix キャッシュ。
+///
+/// 新しいプロンプトが保存済みのトークン列で始まるとき、その cache を再利用して
+/// 残りのトークンだけを prefill する。容量はエントリ数で制限し、あふれた分は
+/// 古い順に追い出す。長い prefix ほどメモリを食うので、既定では `BatchRunner`
+/// 側で必要なときだけ有効にする。
+#[derive(Debug, Default)]
+pub struct PrefixCache {
+    entries: Vec<PrefixEntry>,
+    max_entries: usize,
+    hits: u64,
+    misses: u64,
+}
+
+#[derive(Debug)]
+struct PrefixEntry {
+    key: Vec<u32>,
+    cache: LmCache,
+}
+
+impl PrefixCache {
+    /// 最大 `max_entries` 件を保持する。0 なら常にミスし、何も保存しない。
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// 保持しているエントリ数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// エントリが無いか。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 保持できるエントリ数の上限。
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// prefix を再利用できた回数。
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// prefix が見つからなかった回数。
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// `prompt` の prefix に一致する最長の cache を取り出す。
+    ///
+    /// 取り出した cache はエントリから削除される。返る cache の長さは一致した
+    /// トークン数（`prompt` より短い）。見つからなければ `None`。
+    pub fn take_longest(&mut self, prompt: &[u32]) -> Option<LmCache> {
+        let mut best: Option<usize> = None;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if prompt.starts_with(&entry.key)
+                && best.map_or(true, |b| entry.key.len() > self.entries[b].key.len())
+            {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else {
+            self.misses += 1;
+            return None;
+        };
+        let entry = self.entries.remove(i);
+        let mut cache = entry.cache;
+        cache.truncate(entry.key.len());
+        self.hits += 1;
+        Some(cache)
+    }
+
+    /// `key` の cache を保存し、追い出された cache を返す。
+    ///
+    /// 保存しなかった場合（上限 0・空キー）や同じキーの置き換えでは、不要になった
+    /// cache を `Some` で返すので、呼び出し側は [`KvCachePool`] などへ戻す。
+    pub fn insert(&mut self, key: Vec<u32>, mut cache: LmCache) -> Option<LmCache> {
+        if self.max_entries == 0 || key.is_empty() {
+            return Some(cache);
+        }
+        cache.truncate(key.len());
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            let old = self.entries.remove(pos);
+            self.entries.push(PrefixEntry { key, cache });
+            return Some(old.cache);
+        }
+        self.entries.push(PrefixEntry { key, cache });
+        if self.entries.len() > self.max_entries {
+            Some(self.entries.remove(0).cache)
+        } else {
+            None
+        }
+    }
+
+    /// すべてのエントリを捨てる。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// バッチ推論用の KV cache（系列ごとに [`LayerCache`] を持つ）。

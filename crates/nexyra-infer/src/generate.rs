@@ -3,7 +3,7 @@
 use nexyra_autograd::Graph;
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
-use nexyra_lm::{KvCachePool, LmBatchCache, LmCache, TransformerLm};
+use nexyra_lm::{KvCachePool, LmBatchCache, LmCache, PrefixCache, TransformerLm};
 
 use crate::Sampler;
 
@@ -407,6 +407,8 @@ pub enum BatchEvent {
 #[derive(Debug, Clone)]
 struct Active {
     id: u64,
+    /// 元のプロンプト（prefix キャッシュへの保存に使う）。
+    prompt: Vec<u32>,
     tokens: Vec<u32>,
     sampler: Sampler,
     logits: Vec<f32>,
@@ -430,11 +432,25 @@ pub struct BatchRunner {
     active: Vec<Active>,
     cache: LmBatchCache,
     pool: KvCachePool,
+    prefix: PrefixCache,
 }
 
 impl BatchRunner {
     /// 空の実行器を作る。`max_batch` は同時に走らせる系列数の上限。
+    ///
+    /// prefix キャッシュは無効。共有 prefix を再利用するには
+    /// [`BatchRunner::with_prefix_cache`] を使う。
     pub fn new(graph: &Graph, lm: &TransformerLm, max_batch: usize) -> Result<Self> {
+        Self::with_prefix_cache(graph, lm, max_batch, 0)
+    }
+
+    /// prefix キャッシュを `max_prefix_entries` 件保持する実行器を作る。
+    pub fn with_prefix_cache(
+        graph: &Graph,
+        lm: &TransformerLm,
+        max_batch: usize,
+        max_prefix_entries: usize,
+    ) -> Result<Self> {
         if max_batch == 0 {
             return Err(Error::invalid_argument(
                 "BatchRunner: max_batch must be > 0",
@@ -450,6 +466,7 @@ impl BatchRunner {
             active: Vec::new(),
             cache: lm.new_batch_cache(0),
             pool: KvCachePool::new(max_batch),
+            prefix: PrefixCache::new(max_prefix_entries),
         })
     }
 
@@ -483,6 +500,11 @@ impl BatchRunner {
         &self.pool
     }
 
+    /// プロンプトの prefix を再利用するキャッシュ。
+    pub fn prefix_cache(&self) -> &PrefixCache {
+        &self.prefix
+    }
+
     /// 指定した ID の待機中・実行中のリクエストを取り消し、取り消した数を返す。
     ///
     /// 実行中の系列は cache からも取り除いてプールへ戻す。残りの系列の logits は
@@ -504,15 +526,33 @@ impl BatchRunner {
             }
         }
         if keep.len() != self.active.len() {
-            let removed = self.cache.keep_and_collect_removed(&keep);
-            for cache in removed {
-                self.pool.give(cache.layers);
-            }
+            self.store_and_drop_removed(&keep);
             let old = std::mem::take(&mut self.active);
             let mut slots: Vec<Option<Active>> = old.into_iter().map(Some).collect();
             self.active = keep.iter().filter_map(|&pos| slots[pos].take()).collect();
         }
         cancelled
+    }
+
+    /// 残す系列だけを cache に詰め、取り除いた系列の cache を prefix キャッシュへ
+    /// 保存する（保存しなかった分はプールへ戻す）。
+    fn store_and_drop_removed(&mut self, keep: &[usize]) {
+        let removed = self.cache.keep_and_collect_removed(keep);
+        if removed.is_empty() {
+            return;
+        }
+        let prompts: Vec<Vec<u32>> = self
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| !keep.contains(pos))
+            .map(|(_, sequence)| sequence.prompt.clone())
+            .collect();
+        for (cache, prompt) in removed.into_iter().zip(prompts) {
+            if let Some(unused) = self.prefix.insert(prompt, cache) {
+                self.pool.give(unused.layers);
+            }
+        }
     }
 
     /// リクエストを待ち行列に積む。入力の妥当性はここで検査する。
@@ -555,21 +595,35 @@ impl BatchRunner {
             let Some(mut request) = self.pending.pop_front() else {
                 break;
             };
-            graph.truncate(self.fixed_len);
-            let mut cache = LmCache {
-                layers: self.pool.take(lm),
-                len: 0,
+            let prompt = std::mem::take(&mut request.prompt);
+            let (mut cache, start) = match self.prefix.take_longest(&prompt) {
+                Some(mut cached) => {
+                    let matched = cached.len();
+                    // logits を得るために最後の 1 トークンは必ず prefill する。
+                    let start = matched.min(prompt.len() - 1);
+                    cached.truncate(start);
+                    (cached, start)
+                }
+                None => (
+                    LmCache {
+                        layers: self.pool.take(lm),
+                        len: 0,
+                    },
+                    0,
+                ),
             };
-            let node = lm.forward_step(graph, be, &request.prompt, &mut cache)?;
+            graph.truncate(self.fixed_len);
+            let node = lm.forward_step(graph, be, &prompt[start..], &mut cache)?;
             let all = graph.value(node)?.to_vec();
-            let start = (request.prompt.len() - 1) * vocab;
-            let logits = all[start..start + vocab].to_vec();
-            request.sampler.observe(&request.prompt);
-            let prompt_len = request.prompt.len();
-            let tokens = std::mem::take(&mut request.prompt);
+            let last = (prompt.len() - start - 1) * vocab;
+            let logits = all[last..last + vocab].to_vec();
+            request.sampler.observe(&prompt);
+            let prompt_len = prompt.len();
+            let tokens = prompt.clone();
             self.cache.push(cache.layers, prompt_len)?;
             self.active.push(Active {
                 id: request.id,
+                prompt,
                 tokens,
                 sampler: request.sampler,
                 logits,
@@ -620,10 +674,7 @@ impl BatchRunner {
         }
 
         if keep.len() != self.active.len() {
-            let removed = self.cache.keep_and_collect_removed(&keep);
-            for cache in removed {
-                self.pool.give(cache.layers);
-            }
+            self.store_and_drop_removed(&keep);
             let old = std::mem::take(&mut self.active);
             let mut slots: Vec<Option<Active>> = old.into_iter().map(Some).collect();
             self.active = keep.iter().filter_map(|&pos| slots[pos].take()).collect();
@@ -1104,6 +1155,38 @@ mod tests {
         assert_eq!(second[&2], individual(&[3, 4], 1, 64));
         assert_eq!(g.len(), runner.fixed_len());
         assert_eq!(first.len(), 1);
+    }
+
+    #[test]
+    fn batch_runner_reuses_prompt_prefix() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_prefix_cache(&g, &lm, 1, 4).unwrap();
+        runner.submit(request(1, &[1, 2, 3], 2)).unwrap();
+        let first = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(first[&1], individual(&[1, 2, 3], 2, 64));
+        assert_eq!(runner.prefix_cache().len(), 1);
+        assert_eq!(runner.prefix_cache().hits(), 0);
+
+        // 同じ prefix を持つ長いプロンプトは、残りだけ prefill して生成する。
+        runner.submit(request(2, &[1, 2, 3, 4], 2)).unwrap();
+        let second = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(runner.prefix_cache().hits(), 1);
+        assert_eq!(second[&2], individual(&[1, 2, 3, 4], 2, 64));
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_reuses_a_full_prompt() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_prefix_cache(&g, &lm, 1, 2).unwrap();
+        runner.submit(request(1, &[1, 2, 3], 3)).unwrap();
+        let first = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        runner.submit(request(2, &[1, 2, 3], 3)).unwrap();
+        let second = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(runner.prefix_cache().hits(), 1);
+        assert_eq!(first[&1], second[&2]);
+        assert_eq!(second[&2], individual(&[1, 2, 3], 3, 64));
+        assert_eq!(g.len(), runner.fixed_len());
     }
 
     #[test]

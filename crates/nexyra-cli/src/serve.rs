@@ -50,6 +50,9 @@ const MAX_BATCH: usize = 8;
 /// 生成ワーカーが受け付ける待機リクエスト数の上限（バックプレッシャ）。
 const MAX_QUEUED_JOBS: usize = 64;
 
+/// 完了したプロンプトの KV cache を保持する件数（prefix 共有）。
+const MAX_PREFIX_ENTRIES: usize = 8;
+
 /// サーバー側の既定値。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServeDefaults {
@@ -243,10 +246,16 @@ impl Worker {
         };
         let fixed_len = runner.fixed_len();
         let max_batch = runner.max_batch();
+        let max_prefix = runner.prefix_cache().max_entries();
         self.state.graph.truncate(fixed_len);
         self.runner = Some(
-            BatchRunner::new(&self.state.graph, &self.state.lm, max_batch)
-                .expect("max_batch is positive"),
+            BatchRunner::with_prefix_cache(
+                &self.state.graph,
+                &self.state.lm,
+                max_batch,
+                max_prefix,
+            )
+            .expect("max_batch is positive"),
         );
     }
 
@@ -472,7 +481,12 @@ fn start(
     let runner = if quantized.is_some() {
         None
     } else {
-        Some(BatchRunner::new(&graph, &lm, MAX_BATCH)?)
+        Some(BatchRunner::with_prefix_cache(
+            &graph,
+            &lm,
+            MAX_BATCH,
+            MAX_PREFIX_ENTRIES,
+        )?)
     };
     let worker = Worker {
         state: State {
