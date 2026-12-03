@@ -10,6 +10,33 @@ Nexyra は「モジュール単位の分散」を最優先に据えた、分散�
 | ◐ | 一部実装。部品はあるが、モデル・CLI・API への接続や一部機能が未完了 |
 | ○ | 計画のみ。設計上の位置づけだけを決めている |
 
+## 設計優先度: 分散とスループット
+
+Nexyra の主目的は、複数ノードの計算資源を束ねて 1 つのモデルの**集約スループット**を
+上げることです。単一リクエストの遅延（TTFT）は制約として扱い、最適化の目的にはしません。
+この優先度は [0005](decisions/0005-throughput-first.md) に記録しています。
+
+| 優先度 | 方針 | 帰結 |
+| --- | --- | --- |
+| 1 | 集約スループット > 単一リクエスト遅延 | バッチング・パイプライン・レプリカを優先し、TTFT は上限だけ決める |
+| 2 | 計算資源を遊ばせない | 推論は continuous batching、学習はマイクロバッチでアクセラレータを埋める |
+| 3 | 通信を計算で隠す | AllReduce を逆伝播と重ね、チェックポイントは非同期に保存する |
+| 4 | 通信量を減らす | 転送時の量子化・圧縮を精度予算つきで使う |
+| 5 | スループットは複製、容量は分割 | レプリカで並列度を上げ、メモリに収まらないモデルだけ分割する |
+| 6 | WAN は粗粒度、LAN は細粒度 | WAN で Tensor Parallel を避け、Module / Pipeline を優先する |
+
+スループットは次のモデルで捉えます。
+
+```text
+tokens/sec ≈ 1 ステップのトークン数 / (計算時間 + 露出した通信時間)
+```
+
+`露出した通信時間` を 0 に近づけるのが分散設計の仕事です。バッチを大きくしても計算時間が
+増えすぎる場合や、KV cache がメモリに収まらない場合は、レプリカや Pipeline で分割します。
+
+現状のボトルネックは、上から順に「API の直列化 → 推論バッチ未対応 → GPU バックエンド未接続
+→ 通信のオーバーラップなし → WAN 帯域」です。個別の設計は 7 章にまとめます。
+
 ## 1. レイヤー構成
 
 依存は「抽象度の層」と「分散基盤」の 2 軸で整理します。分散系のクレートを単一の
@@ -225,7 +252,8 @@ text
 `CachedGenerator` が層ごとの KV cache（`LmCache`）を使い、プロンプト以降を 1 トークンずつ
 進めます。`nexyra-api` の `/v1/completions` と `/v1/chat/completions` は、CLI の
 `ModelCompleter` 経由でこの経路を呼びます。モデルは 1 つで、生成は `Mutex` により
-直列化されます。
+直列化されます。これは単一リクエストの正しさを優先した経路で、スループット重視の
+バッチ経路は 7.2 で設計します。
 
 ### 3.2 動的ニューラル経路（◐ 部品のみ）
 
@@ -364,7 +392,96 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互換のポリシーは
 [protocol.md](protocol.md) の「未確定事項」で管理します。
 
-## 7. 設計上の負債と次の判断
+## 7. 分散とスループットの設計
+
+### 7.1 ボトルネックの順序
+
+現状の実装をスループット順に見たボトルネックです。上から直すほど効果が大きいと
+見積もっています。
+
+| 順 | ボトルネック | 現状 | 対策 |
+| --- | --- | --- | --- |
+| 1 | API の直列化 | `Mutex` で 1 リクエストずつ生成 | リクエストキュー + バッチスケジューラ |
+| 2 | 推論バッチ未対応 | `CachedGenerator` は 1 系列 | continuous batching と KV cache プール |
+| 3 | GPU 未接続 | CLI / API は `CpuBackend` 固定。Vulkan は `Backend` 未実装 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする |
+| 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
+| 5 | 転送量 | 圧縮・量子化フラグは定義のみ | 活性化量子化・潜在圧縮 |
+| 6 | 配置が静的同期的 | メモリ・GPU・遅延のみを使う | 帯域・負荷・レプリカ数を入力に追加 |
+
+### 7.2 推論スループット（○ 計画）
+
+目標とする構成:
+
+```text
+client
+  -> API（受付・認証・バックプレッシャ）
+  -> request queue
+  -> continuous batch scheduler（系列の追加・完了をステップ境界で反映）
+       -> KV cache pool（系列ごとのブロック確保・解放、prefix 共有）
+  -> model executor（バッチ化した forward_step）
+       -> local backend（CPU / GPU）
+       -> remote stage（Pipeline / Expert。必要な場合のみ）
+  -> per-request stream（SSE）
+```
+
+必要な部品:
+
+- `forward_step_batch`: 系列ごとの KV cache を持ち、可変長バッチを 1 ステップ進める。
+- `BatchScheduler`: 最大バッチトークン・最大系列数・待ち時間上限で受付を制御する。
+- `KvCachePool`: ブロック単位の確保・解放。完了系列の cache を再利用する。
+- API の非同期化: `Completer` をキュー経由にし、生成ワーカーと HTTP スレッドを分離する。
+- 計測: tokens/sec、TTFT p50/p95、バッチ稼働率、KV cache 使用率。
+
+現状は 1 系列ずつ `CachedGenerator` を回し、API は `Mutex` で直列化しています。
+まずここを外すのが最も効果が大きい変更です。
+
+### 7.3 学習スループット（◐ 一部）
+
+- **データ並列**: 勾配をバケットに分け、逆伝播の完了した層から AllReduce を開始して
+  計算と重ねる。現状はステップ末尾に同期的に平均している。
+- **勾配圧縮**: FP16 / INT8 で転送量を減らす。精度への影響を検証してから既定にする。
+- **Pipeline 並列**: マイクロバッチを流し、1F1B で計算と転送を重ねる。WAN 向けの本命。
+- **Expert 並列**: `exchange_tokens` の dispatch / combine を計算と重ね、capacity factor で
+  負荷を平準化する。
+- **チェックポイント**: `save_async` は実装済み。次は保存中の学習継続時間を計測する。
+
+### 7.4 通信と配置
+
+- 集合通信は非同期 API を用意し、呼び出し側が計算と重ねられるようにする。
+- `ReliableFrameLink` の送受信スレッドを複数ストリームで使い、チャンク転送をパイプライン化する。
+- `FLAG_COMPRESSED` / `FLAG_QUANTIZED` を実装し、精度予算（例: 検証 loss の悪化許容）を
+  ADR で決める。
+- `scheduler` の入力に帯域・現在負荷・レプリカ数を追加する。遅延だけでなく
+  「転送量あたりのスループット」で配置を決める。
+- レプリカはスループット、分割は容量のための手段として使い分ける。
+
+### 7.5 実装順（スループット優先）
+
+| 順 | 作業 | 効果 | 主な変更先 |
+| --- | --- | --- | --- |
+| 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli` |
+| 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer` |
+| 3 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする | 大 | `nexyra-backend-vulkan`, `nexyra-cli` |
+| 4 | 勾配バケットと AllReduce のオーバーラップ | 大 | `nexyra-train`, `nexyra-collective` |
+| 5 | 帯域・負荷を考慮した配置とレプリカ | 中 | `nexyra-scheduler`, `nexyra-runtime` |
+| 6 | Pipeline 並列（WAN 向け） | 中 | `nexyra-train`, `nexyra-infer`, `nexyra-protocol` |
+| 7 | 転送時圧縮・量子化 | 中 | `nexyra-protocol`, `nexyra-tensor` |
+| 8 | 自動復旧・エラスティック増減 | 小（初期） | `nexyra-runtime` |
+
+### 7.6 初期目標
+
+ハードウェアとモデル規模に依存するため、`benchmarks/` の実測で更新する暫定値です。
+
+| 指標 | 初期目標 |
+| --- | --- |
+| 単機推論 | batch 8 の tokens/sec が batch 1 の 3 倍以上 |
+| 分散学習 | 4 ランクでスケーリング効率 70% 以上 |
+| 通信待機 | 学習ステップ時間に占める露出通信時間 20% 未満 |
+| TTFT | 対話用途で p95 1 秒以内（モデル規模別に再設定） |
+
+数値は達成すべき契約ではなく、設計判断を比較するための基準として扱います。
+
+## 8. 設計上の負債と次の判断
 
 1. **`nexyra-router` → `nexyra-protocol`**: `TcpTokenLink` をモデル層から追い出す。
    `TokenLink` トレイトは `nexyra-router` に残し、TCP 実装を `nexyra-collective` か
@@ -377,13 +494,15 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
    予約として明記する。
 6. **自動障害復旧**: 現状は手動の再計画と再起動。タイマー・監視・自動再開を
    `nexyra-runtime` に寄せるか、上位の運用層に置くかを決める。
-7. **API の並行性**: モデルを `Mutex` で直列化している。バッチ推論や複数モデルを
-   扱うには、生成器の分離とスケジューリングが必要。
-8. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
+7. **API の並行性とバッチ推論**: モデルを `Mutex` で直列化し、`CachedGenerator` は
+   1 系列ずつ動く。`forward_step_batch`、KV cache プール、リクエストキューが必要。
+8. **GPU バックエンドの接続**: Vulkan は `Backend` トレイトを実装しておらず、CLI / API は
+   `CpuBackend` 固定。スループットの前提として最優先で接続する。
+9. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
    `nexyra-scheduler` の「遅延は未考慮」、`nexyra-api` のエンドポイント一覧など、
    実装より先行・不足した記述が残っている。`docs/crates.md` はこの見直しで更新済み。
 
-## 8. 決定事項
+## 9. 決定事項
 
 設計判断は [decisions/](decisions/) に ADR として記録します。
 
@@ -391,3 +510,4 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 - [0002 分散を前提に置く](decisions/0002-distributed-first.md)
 - [0003 ワークスペース構成](decisions/0003-workspace-layout.md)
 - [0004 分散基盤を横断レイヤーとして扱う](decisions/0004-distributed-substrate.md)
+- [0005 分散とスループットを第一優先にする](decisions/0005-throughput-first.md)
