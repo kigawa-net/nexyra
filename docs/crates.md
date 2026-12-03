@@ -51,7 +51,7 @@
 | `nexyra-storage` | ローカル・分散ストレージ抽象 | core | 5 |
 | `nexyra-checkpoint` | チェックポイント保存・復旧 | core, tensor, storage | 5 |
 | `nexyra-scheduler` | モジュール配置（メモリ・GPU アフィニティ・遅延・GPU/CPU デバイス・複数 GPU） | core, graph | 5 |
-| `nexyra-runtime` | メンバーシップ・再配置・GPU 台帳と増減・並行実行 | core, graph, scheduler, mesh, protocol, collective, checkpoint | 5 |
+| `nexyra-runtime` | メンバーシップ・再配置・GPU 台帳と増減・差分適用・並行実行 | core, graph, scheduler, mesh, protocol, collective, checkpoint | 5 |
 
 ## バックエンド
 
