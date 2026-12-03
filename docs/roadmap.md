@@ -92,6 +92,8 @@
 - CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
 - `nexyra generate --quantized i8|i4 --backend cpu|vulkan`（量子化重み + KV cache で
   自己回帰生成。Vulkan が無い環境では `vulkan` 指定がエラーになる）
+- `nexyra serve --quantized i8|i4 --backend cpu|vulkan`（OpenAI 互換 API でも
+  同じ量子化経路。`start_server_with` + `InferenceOptions` でライブラリからも指定可能）
 - `nexyra train` の `--schedule`（constant/cosine）・`--warmup`・`--min-lr`・
   `--max-grad-norm`・`--resume`
 - 推論用の量子化線形層（`QuantizedLinear`。INT8 / INT4 重み × 行ごとの INT8 活性）

@@ -33,6 +33,7 @@
 | GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |
 | GPU 量子化 | 量子化 KV cache | `QuantizedCache` でプロンプト + 1 トークンずつ伸ばし、全系列 forward と比較 | 最終行の logits が 1e-5 以内で一致（i8 / i4） |
 | CLI 量子化 | `generate --quantized i8|i4` | `train` した小モデルから CPU で生成、フラグ経由でも実行 | i8 / i4 とも決定的で `max_seq_len` で打ち切られる |
+| API 量子化 | `serve --quantized i8|i4` | `start_server_with` で i8 / i4 のサーバーを起動し、通常・ストリーミング・max_tokens 0 を確認 | HTTP 200、greedy は決定的、SSE が `[DONE]` で終わる |
 | 耐障害性 | 復旧時間 | ノード停止から再開まで | 目標時間内に再開する |
 | 拡張性 | モジュール追加時の性能変化 | 追加前後の比較 | 既存品質を劣化させない |
 | 数値精度 | 演算誤差・勾配誤差 | 参照実装・数値微分との比較 | FP32 で 1e-5 目安 |

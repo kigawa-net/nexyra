@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nexyra_api::json::Json;
-use nexyra_cli::{run_train, start_server, ServeDefaults, TrainArgs};
+use nexyra_cli::{
+    run_train, start_server, start_server_with, InferenceBackend, InferenceOptions, QuantizedMode,
+    ServeDefaults, TrainArgs,
+};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -181,6 +184,47 @@ fn dechunk(mut s: &str) -> String {
         s = &rest[n + 2..];
     }
     out
+}
+
+#[test]
+fn serve_quantized_http() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 4,
+        temperature: 0.0,
+        seed: 1,
+    };
+    for mode in [QuantizedMode::I8, QuantizedMode::I4] {
+        let options = InferenceOptions {
+            quantized: Some(mode),
+            backend: InferenceBackend::Cpu,
+        };
+        let server = start_server_with(&model, "127.0.0.1:0", &defaults, &options).unwrap();
+        let addr = server.addr();
+
+        let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+        assert_eq!(st, 200, "{body}");
+        let first = text_of(&body);
+
+        // greedy は決定的で、通常推論と同じ API 契約を満たす。
+        let (_, again) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+        assert_eq!(text_of(&again), first);
+
+        // ストリーミングでも量子化経路が動く。
+        let (status, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":3,"stream":true}"#);
+        assert_eq!(status, 200);
+        let text = dechunk(&body);
+        assert!(text.contains("data: {"), "{text}");
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+
+        // max_tokens 0 は生成せず空。
+        let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":0}"#);
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(text_of(&body), "");
+
+        server.shutdown();
+    }
 }
 
 #[test]
