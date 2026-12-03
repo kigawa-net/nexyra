@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nexyra_backend_vulkan::VulkanBackend;
 use nexyra_cli::{
     parse_args, run, run_generate, run_train, Command, GenerateArgs, InferenceBackend,
     QuantizedMode, TrainArgs, CHECKPOINT_FILE, CONFIG_FILE, TOKENIZER_FILE,
@@ -126,6 +127,47 @@ fn train_then_generate_quantized() {
             "i4",
             "--backend",
             "cpu",
+        ]),
+        &mut o,
+        &mut e,
+    );
+    assert_eq!(code, 0);
+    assert!(e.is_empty());
+}
+
+#[test]
+fn generate_f32_with_vulkan_backend() {
+    if !VulkanBackend::is_available() {
+        return;
+    }
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let tok = BpeTokenizer::load(model.join(TOKENIZER_FILE)).unwrap();
+    let prompt = tok.encode("ne").unwrap();
+
+    let mut g = GenerateArgs::new(&model, "ne");
+    g.max_new = 4;
+    g.backend = InferenceBackend::Vulkan;
+    let out = run_generate(&g).unwrap();
+    assert_eq!(out.prompt_len, prompt.len());
+    assert_eq!(out.tokens.len(), prompt.len() + 4);
+    assert_eq!(out.text, tok.decode(&out.tokens).unwrap());
+    assert_eq!(run_generate(&g).unwrap(), out);
+
+    // 量子化なしでも CLI の --backend が使える。
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let code = run(
+        &s(&[
+            "generate",
+            "--model",
+            model.to_str().unwrap(),
+            "--prompt",
+            "ne",
+            "--max-new",
+            "2",
+            "--backend",
+            "vulkan",
         ]),
         &mut o,
         &mut e,

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
 use nexyra_backend_vulkan::VulkanBackend;
-use nexyra_compute::QuantizedMatmul;
+use nexyra_compute::{Backend, Device, QuantizedMatmul};
 use nexyra_core::Error;
 use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
@@ -354,6 +354,218 @@ pub(crate) fn load_model(dir: &Path) -> Result<LoadedModel, Error> {
     })
 }
 
+/// `InferenceBackend` から作る実行先。
+///
+/// `f32` の [`Backend`] と量子化の [`QuantizedMatmul`] の両方を同じ実体で満たす。
+/// Vulkan は未対応演算を CPU にフォールバックする。
+pub(crate) enum SelectedBackend {
+    Cpu(CpuBackend),
+    Vulkan(Box<VulkanBackend>),
+}
+
+impl SelectedBackend {
+    pub(crate) fn new(kind: InferenceBackend) -> Result<Self, Error> {
+        Ok(match kind {
+            InferenceBackend::Cpu => Self::Cpu(CpuBackend::new()),
+            InferenceBackend::Vulkan => Self::Vulkan(Box::new(VulkanBackend::new()?)),
+        })
+    }
+}
+
+impl Backend for SelectedBackend {
+    fn device(&self) -> Device {
+        match self {
+            Self::Cpu(be) => be.device(),
+            Self::Vulkan(be) => be.device(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Cpu(be) => be.name(),
+            Self::Vulkan(be) => be.name(),
+        }
+    }
+
+    fn vram_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Cpu(be) => be.vram_bytes(),
+            Self::Vulkan(be) => <VulkanBackend as Backend>::vram_bytes(be.as_ref()),
+        }
+    }
+
+    fn synchronize(&self) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.synchronize(),
+            Self::Vulkan(be) => be.synchronize(),
+        }
+    }
+
+    fn add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.add(a, b, out),
+            Self::Vulkan(be) => <VulkanBackend as Backend>::add(be.as_ref(), a, b, out),
+        }
+    }
+
+    fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.sub(a, b, out),
+            Self::Vulkan(be) => be.sub(a, b, out),
+        }
+    }
+
+    fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.mul(a, b, out),
+            Self::Vulkan(be) => be.mul(a, b, out),
+        }
+    }
+
+    fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.div(a, b, out),
+            Self::Vulkan(be) => be.div(a, b, out),
+        }
+    }
+
+    fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.matmul(a, b, out, m, k, n),
+            Self::Vulkan(be) => <VulkanBackend as Backend>::matmul(be.as_ref(), a, b, out, m, k, n),
+        }
+    }
+
+    fn transpose(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.transpose(a, out, rows, cols),
+            Self::Vulkan(be) => be.transpose(a, out, rows, cols),
+        }
+    }
+
+    fn sum(&self, a: &[f32]) -> Result<f32, Error> {
+        match self {
+            Self::Cpu(be) => be.sum(a),
+            Self::Vulkan(be) => be.sum(a),
+        }
+    }
+
+    fn mean(&self, a: &[f32]) -> Result<f32, Error> {
+        match self {
+            Self::Cpu(be) => be.mean(a),
+            Self::Vulkan(be) => be.mean(a),
+        }
+    }
+
+    fn max(&self, a: &[f32]) -> Result<f32, Error> {
+        match self {
+            Self::Cpu(be) => be.max(a),
+            Self::Vulkan(be) => be.max(a),
+        }
+    }
+
+    fn relu(&self, a: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.relu(a, out),
+            Self::Vulkan(be) => be.relu(a, out),
+        }
+    }
+
+    fn silu(&self, a: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.silu(a, out),
+            Self::Vulkan(be) => be.silu(a, out),
+        }
+    }
+
+    fn gelu(&self, a: &[f32], out: &mut [f32]) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.gelu(a, out),
+            Self::Vulkan(be) => be.gelu(a, out),
+        }
+    }
+
+    fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.softmax(a, out, rows, cols),
+            Self::Vulkan(be) => be.softmax(a, out, rows, cols),
+        }
+    }
+
+    fn rms_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.rms_norm(x, weight, out, rows, cols, eps),
+            Self::Vulkan(be) => be.rms_norm(x, weight, out, rows, cols, eps),
+        }
+    }
+
+    fn layer_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Cpu(be) => be.layer_norm(x, weight, bias, out, rows, cols, eps),
+            Self::Vulkan(be) => be.layer_norm(x, weight, bias, out, rows, cols, eps),
+        }
+    }
+}
+
+impl QuantizedMatmul for SelectedBackend {
+    fn matmul_i8(
+        &self,
+        x: &[i8],
+        w: &[i8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>, Error> {
+        match self {
+            Self::Cpu(be) => be.matmul_i8(x, w, m, k, n),
+            Self::Vulkan(be) => {
+                <VulkanBackend as QuantizedMatmul>::matmul_i8(be.as_ref(), x, w, m, k, n)
+            }
+        }
+    }
+
+    fn matmul_i4_packed(
+        &self,
+        x: &[i8],
+        w: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>, Error> {
+        match self {
+            Self::Cpu(be) => be.matmul_i4_packed(x, w, m, k, n),
+            Self::Vulkan(be) => {
+                <VulkanBackend as QuantizedMatmul>::matmul_i4_packed(be.as_ref(), x, w, m, k, n)
+            }
+        }
+    }
+}
+
 /// `args.model` のモデルを読み込み、プロンプトの続きを生成する。
 ///
 /// `temperature == 0` のときは greedy。
@@ -378,6 +590,7 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
         repetition_penalty: 1.0,
     })?;
     let prompt = tokenizer.encode(&args.prompt)?;
+    let backend = SelectedBackend::new(args.backend)?;
     let tokens = match args.quantized {
         Some(mode) => generate_quantized(
             &graph,
@@ -386,19 +599,16 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
             &mut sampler,
             args.max_new,
             mode,
-            args.backend,
+            &backend,
         )?,
-        None => {
-            let mut generator = CachedGenerator::new(&graph, &lm);
-            generator.generate(
-                &mut graph,
-                &CpuBackend::new(),
-                &lm,
-                &prompt,
-                &mut sampler,
-                &GenerateConfig::new(args.max_new),
-            )?
-        }
+        None => generate_f32(
+            &mut graph,
+            &lm,
+            &prompt,
+            &mut sampler,
+            args.max_new,
+            &backend,
+        )?,
     };
     let text = tokenizer.decode(&tokens)?;
     Ok(GenerateOutput {
@@ -406,6 +616,26 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
         prompt_len: prompt.len(),
         text,
     })
+}
+
+/// 通常の `f32` 推論で自己回帰生成する。
+fn generate_f32<B: Backend>(
+    graph: &mut Graph,
+    lm: &TransformerLm,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    max_new: usize,
+    be: &B,
+) -> Result<Vec<u32>, Error> {
+    let mut generator = CachedGenerator::new(graph, lm);
+    generator.generate(
+        graph,
+        be,
+        lm,
+        prompt,
+        sampler,
+        &GenerateConfig::new(max_new),
+    )
 }
 
 /// 量子化した重みで自己回帰生成する。
@@ -419,17 +649,13 @@ fn generate_quantized(
     sampler: &mut Sampler,
     max_new: usize,
     mode: QuantizedMode,
-    backend: InferenceBackend,
+    backend: &dyn QuantizedMatmul,
 ) -> Result<Vec<u32>, Error> {
     let model = match mode {
         QuantizedMode::I8 => lm.quantize(graph)?,
         QuantizedMode::I4 => lm.quantize_i4(graph)?,
     };
-    let exec: Box<dyn QuantizedMatmul> = match backend {
-        InferenceBackend::Cpu => Box::new(CpuBackend::new()),
-        InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
-    };
-    generate_quantized_tokens(&model, exec.as_ref(), prompt, sampler, max_new, |_| Ok(()))
+    generate_quantized_tokens(&model, backend, prompt, sampler, max_new, |_| Ok(()))
 }
 
 /// 量子化モデルで自己回帰生成し、生成のたびに `on_token` を呼ぶ。

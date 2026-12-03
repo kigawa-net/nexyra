@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nexyra_api::json::Json;
+use nexyra_backend_vulkan::VulkanBackend;
 use nexyra_cli::{
     run_train, start_server, start_server_with, InferenceBackend, InferenceOptions, QuantizedMode,
     ServeDefaults, TrainArgs,
@@ -225,6 +226,38 @@ fn serve_quantized_http() {
 
         server.shutdown();
     }
+}
+
+#[test]
+fn serve_f32_with_vulkan_backend() {
+    if !VulkanBackend::is_available() {
+        return;
+    }
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 4,
+        temperature: 0.0,
+        seed: 1,
+    };
+    let options = InferenceOptions {
+        quantized: None,
+        backend: InferenceBackend::Vulkan,
+    };
+    let server = start_server_with(&model, "127.0.0.1:0", &defaults, &options).unwrap();
+    let addr = server.addr();
+
+    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+    assert_eq!(st, 200, "{body}");
+    let first = text_of(&body);
+    let (_, again) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+    assert_eq!(text_of(&again), first);
+
+    let (status, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":3,"stream":true}"#);
+    assert_eq!(status, 200);
+    assert!(dechunk(&body).ends_with("data: [DONE]\n\n"));
+
+    server.shutdown();
 }
 
 #[test]

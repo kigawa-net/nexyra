@@ -24,9 +24,6 @@ use std::sync::{Mutex, MutexGuard};
 
 use nexyra_api::{Completer, CompletionRequest, CompletionResponse, RunningServer, Server};
 use nexyra_autograd::Graph;
-use nexyra_backend_cpu::CpuBackend;
-use nexyra_backend_vulkan::VulkanBackend;
-use nexyra_compute::QuantizedMatmul;
 use nexyra_core::Error;
 use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{QuantizedTransformerLm, TransformerLm};
@@ -34,7 +31,7 @@ use nexyra_tokenizer::BpeTokenizer;
 
 use crate::args::{InferenceBackend, QuantizedMode, ServeArgs};
 use crate::error::CliError;
-use crate::{generate_quantized_tokens, load_model, LoadedModel};
+use crate::{generate_quantized_tokens, load_model, LoadedModel, SelectedBackend};
 
 /// 小さなデモモデルが同じ語句を繰り返すのを抑えるペナルティ。
 const REPETITION_PENALTY: f32 = 1.3;
@@ -88,17 +85,13 @@ impl From<&ServeArgs> for InferenceOptions {
     }
 }
 
-struct QuantizedState {
-    lm: QuantizedTransformerLm,
-    exec: Box<dyn QuantizedMatmul>,
-}
-
 struct State {
     graph: Graph,
     lm: TransformerLm,
     tokenizer: BpeTokenizer,
     fixed_len: usize,
-    quantized: Option<QuantizedState>,
+    backend: SelectedBackend,
+    quantized: Option<QuantizedTransformerLm>,
 }
 
 struct ModelCompleter {
@@ -153,21 +146,14 @@ impl Completer for ModelCompleter {
             prompt.drain(..prompt.len() - max_seq);
         }
         let tokens = if let Some(q) = &st.quantized {
-            generate_quantized_tokens(
-                &q.lm,
-                q.exec.as_ref(),
-                &prompt,
-                &mut sampler,
-                max_new,
-                |_| Ok(()),
-            )?
+            generate_quantized_tokens(q, &st.backend, &prompt, &mut sampler, max_new, |_| Ok(()))?
         } else {
             // 前回の中断などで残った中間ノードを捨ててから生成器を作る。
             st.graph.truncate(st.fixed_len);
             let mut generator = CachedGenerator::new(&st.graph, &st.lm);
             let result = generator.generate(
                 &mut st.graph,
-                &CpuBackend::new(),
+                &st.backend,
                 &st.lm,
                 &prompt,
                 &mut sampler,
@@ -212,6 +198,7 @@ impl Completer for ModelCompleter {
             lm,
             tokenizer,
             fixed_len,
+            backend,
             quantized,
         } = &mut *guard;
         let mut prompt = tokenizer.encode(&req.prompt)?;
@@ -221,25 +208,18 @@ impl Completer for ModelCompleter {
         }
         let mut pending: Vec<u8> = Vec::new();
         if let Some(q) = quantized {
-            generate_quantized_tokens(
-                &q.lm,
-                q.exec.as_ref(),
-                &prompt,
-                &mut sampler,
-                max_new,
-                |token| {
-                    if let Some(bytes) = tokenizer.token_bytes(token) {
-                        pending.extend_from_slice(bytes);
-                    }
-                    flush_utf8(&mut pending, &mut *sink)
-                },
-            )?;
+            generate_quantized_tokens(q, backend, &prompt, &mut sampler, max_new, |token| {
+                if let Some(bytes) = tokenizer.token_bytes(token) {
+                    pending.extend_from_slice(bytes);
+                }
+                flush_utf8(&mut pending, &mut *sink)
+            })?;
         } else {
             graph.truncate(*fixed_len);
             let mut generator = CachedGenerator::new(graph, lm);
             let result = generator.generate_stream(
                 graph,
-                &CpuBackend::new(),
+                backend,
                 lm,
                 &prompt,
                 &mut sampler,
@@ -326,19 +306,13 @@ fn start(
         num_parameters,
     } = load_model(model_dir)?;
     let quantized = match options.quantized {
-        Some(mode) => {
-            let model = match mode {
-                QuantizedMode::I8 => lm.quantize(&graph)?,
-                QuantizedMode::I4 => lm.quantize_i4(&graph)?,
-            };
-            let exec: Box<dyn QuantizedMatmul> = match options.backend {
-                InferenceBackend::Cpu => Box::new(CpuBackend::new()),
-                InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
-            };
-            Some(QuantizedState { lm: model, exec })
-        }
+        Some(mode) => Some(match mode {
+            QuantizedMode::I8 => lm.quantize(&graph)?,
+            QuantizedMode::I4 => lm.quantize_i4(&graph)?,
+        }),
         None => None,
     };
+    let backend = SelectedBackend::new(options.backend)?;
     let info = ModelInfo {
         vocab_size: tokenizer.vocab_size(),
         num_parameters,
@@ -349,6 +323,7 @@ fn start(
             lm,
             tokenizer,
             fixed_len,
+            backend,
             quantized,
         }),
         defaults: defaults.clone(),
