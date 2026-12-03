@@ -22,6 +22,6 @@ models/
 ## 配信中のデモモデル
 
 **Nexyra Kotova**（`nexyra-kotova`）は、kigawa-net の公開 README / docs で学習した
-約 1.56M パラメータのデモモデルです。重みとトークナイザは `deploy/model/` に置き、
+約 6.27M パラメータのデモモデルです。重みとトークナイザは `deploy/model/` に置き、
 Kubernetes では initContainer が GitHub から取得します。API のモデル ID も
 `nexyra-kotova` です。

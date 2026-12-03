@@ -4,8 +4,9 @@
 
 `Dockerfile` は `nexyra serve` と小さなデモモデル **Nexyra Kotova**（`nexyra-kotova`）を
 含むイメージを作ります。モデルは `deploy/model/` に同梱した、kigawa-net の公開
-リポジトリの README / docs（約 2.2M 文字）で学習した約 1.56M パラメータの
-Transformer です。デモ用で、実用品質ではありません。
+リポジトリの README / docs（約 2.2M 文字）で学習した約 6.27M パラメータの
+Transformer です。2,500 ステップ（cosine + warmup、grad clip）で学習し、
+検証損失は 4.26 でした。デモ用で、実用品質ではありません。
 コーパスは `python3 deploy/collect_kigawa_corpus.py` で再生成できます
 （ローカルの公開リポジトリのチェックアウトを読みます）。
 
