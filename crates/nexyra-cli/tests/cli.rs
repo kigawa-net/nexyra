@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nexyra_cli::{
-    parse_args, run, run_generate, run_train, Command, GenerateArgs, TrainArgs, CHECKPOINT_FILE,
-    CONFIG_FILE, TOKENIZER_FILE,
+    parse_args, run, run_generate, run_train, Command, GenerateArgs, InferenceBackend,
+    QuantizedMode, TrainArgs, CHECKPOINT_FILE, CONFIG_FILE, TOKENIZER_FILE,
 };
 use nexyra_tokenizer::BpeTokenizer;
 
@@ -80,6 +80,58 @@ fn train_then_generate() {
 
     // greedy は決定的。
     assert_eq!(run_generate(&g).unwrap(), out);
+}
+
+#[test]
+fn train_then_generate_quantized() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let tok = BpeTokenizer::load(model.join(TOKENIZER_FILE)).unwrap();
+    let prompt = tok.encode("ne").unwrap();
+
+    for mode in [QuantizedMode::I8, QuantizedMode::I4] {
+        let mut g = GenerateArgs::new(&model, "ne");
+        g.max_new = 4;
+        g.quantized = Some(mode);
+        g.backend = InferenceBackend::Cpu;
+        let out = run_generate(&g).unwrap();
+        assert_eq!(out.prompt_len, prompt.len());
+        assert_eq!(&out.tokens[..prompt.len()], &prompt[..]);
+        assert_eq!(out.tokens.len(), prompt.len() + 4);
+        assert_eq!(out.text, tok.decode(&out.tokens).unwrap());
+        // 量子化 greedy も決定的。
+        assert_eq!(run_generate(&g).unwrap(), out);
+
+        // max_seq_len（= 8）で打ち切られる。
+        let mut long = GenerateArgs::new(&model, "nexyra ");
+        long.max_new = 32;
+        long.quantized = Some(mode);
+        assert_eq!(run_generate(&long).unwrap().tokens.len(), 8);
+    }
+
+    // CLI の引数からも量子化を選べる。
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let m = model.to_str().unwrap();
+    let code = run(
+        &s(&[
+            "generate",
+            "--model",
+            m,
+            "--prompt",
+            "ne",
+            "--max-new",
+            "2",
+            "--quantized",
+            "i4",
+            "--backend",
+            "cpu",
+        ]),
+        &mut o,
+        &mut e,
+    );
+    assert_eq!(code, 0);
+    assert!(e.is_empty());
 }
 
 #[test]

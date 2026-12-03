@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
+use nexyra_backend_vulkan::VulkanBackend;
+use nexyra_compute::QuantizedMatmul;
 use nexyra_core::Error;
 use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
 use nexyra_lm::{LmConfig, TransformerLm};
@@ -37,7 +39,10 @@ use nexyra_storage::LocalStore;
 use nexyra_tokenizer::BpeTokenizer;
 use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer, ValidationConfig};
 
-pub use args::{parse_args, Command, GenerateArgs, ScheduleKind, ServeArgs, TrainArgs, USAGE};
+pub use args::{
+    parse_args, Command, GenerateArgs, InferenceBackend, QuantizedMode, ScheduleKind, ServeArgs,
+    TrainArgs, USAGE,
+};
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
 pub use serve::{run_serve, start_server, ServeDefaults};
 /// クレート名。
@@ -373,21 +378,92 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
         repetition_penalty: 1.0,
     })?;
     let prompt = tokenizer.encode(&args.prompt)?;
-    let mut generator = CachedGenerator::new(&graph, &lm);
-    let tokens = generator.generate(
-        &mut graph,
-        &CpuBackend::new(),
-        &lm,
-        &prompt,
-        &mut sampler,
-        &GenerateConfig::new(args.max_new),
-    )?;
+    let tokens = match args.quantized {
+        Some(mode) => generate_quantized(
+            &graph,
+            &lm,
+            &prompt,
+            &mut sampler,
+            args.max_new,
+            mode,
+            args.backend,
+        )?,
+        None => {
+            let mut generator = CachedGenerator::new(&graph, &lm);
+            generator.generate(
+                &mut graph,
+                &CpuBackend::new(),
+                &lm,
+                &prompt,
+                &mut sampler,
+                &GenerateConfig::new(args.max_new),
+            )?
+        }
+    };
     let text = tokenizer.decode(&tokens)?;
     Ok(GenerateOutput {
         tokens,
         prompt_len: prompt.len(),
         text,
     })
+}
+
+/// 量子化した重みで自己回帰生成する。
+///
+/// KV cache を持たないため、各ステップで系列全体を計算し直す。`max_seq_len` に
+/// 達したら打ち切る。系列長・語彙の検査は通常の生成と同じ。
+fn generate_quantized(
+    graph: &Graph,
+    lm: &TransformerLm,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    max_new: usize,
+    mode: QuantizedMode,
+    backend: InferenceBackend,
+) -> Result<Vec<u32>, Error> {
+    let model = match mode {
+        QuantizedMode::I8 => lm.quantize(graph)?,
+        QuantizedMode::I4 => lm.quantize_i4(graph)?,
+    };
+    if max_new == 0 {
+        return Err(Error::invalid_argument(
+            "generate: max_new must be non-zero",
+        ));
+    }
+    let cfg = model.config();
+    if prompt.is_empty() || prompt.len() > cfg.max_seq_len {
+        return Err(Error::invalid_argument(format!(
+            "generate: prompt length {} must be in 1..={}",
+            prompt.len(),
+            cfg.max_seq_len
+        )));
+    }
+    if let Some(&t) = prompt.iter().find(|&&t| t as usize >= cfg.vocab_size) {
+        return Err(Error::invalid_argument(format!(
+            "generate: prompt token {t} >= vocab_size {}",
+            cfg.vocab_size
+        )));
+    }
+    let exec: Box<dyn QuantizedMatmul> = match backend {
+        InferenceBackend::Cpu => Box::new(CpuBackend::new()),
+        InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
+    };
+    let vocab = cfg.vocab_size;
+    let mut tokens = prompt.to_vec();
+    sampler.observe(&tokens);
+    for _ in 0..max_new {
+        if tokens.len() >= cfg.max_seq_len {
+            break;
+        }
+        let logits = model.forward_with(&tokens, exec.as_ref())?;
+        let start = (tokens.len() - 1) * vocab;
+        let last = logits
+            .get(start..start + vocab)
+            .ok_or_else(|| Error::invalid_argument("logits shape does not match [seq, vocab]"))?;
+        let next = sampler.sample(last)?;
+        tokens.push(next);
+    }
+    Ok(tokens)
 }
 
 /// Vulkan / Level Zero / HIP から GPU と VRAM を検出する。
