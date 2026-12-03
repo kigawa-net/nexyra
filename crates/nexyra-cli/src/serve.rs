@@ -18,6 +18,10 @@
 //! HTTP スレッドはリクエストをキューへ積んで応答を待つ。`f32` 推論では
 //! [`BatchRunner`] が複数系列をまとめて 1 トークンずつ進める。量子化推論は
 //! バッチ非対応なので、ワーカー内で 1 リクエストずつ実行する。
+//!
+//! キュー長には上限（[`MAX_QUEUED_JOBS`]）があり、あふれた分は HTTP スレッドを
+//! ブロックさせてバックプレッシャにする。呼び出し側が購読をやめた系列は、
+//! 次のステップで [`BatchRunner::cancel`] により取り消す。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -42,6 +46,9 @@ const REPETITION_PENALTY: f32 = 1.3;
 
 /// 同時にバッチ実行する系列数の上限。
 const MAX_BATCH: usize = 8;
+
+/// 生成ワーカーが受け付ける待機リクエスト数の上限（バックプレッシャ）。
+const MAX_QUEUED_JOBS: usize = 64;
 
 /// サーバー側の既定値。
 #[derive(Debug, Clone, PartialEq)]
@@ -198,11 +205,15 @@ impl Worker {
     }
 
     fn dispatch(&mut self, events: Vec<BatchEvent>) {
+        let mut cancelled = Vec::new();
         for event in events {
             match event {
                 BatchEvent::Token { id, token } => {
                     if let Some(reply) = self.jobs.get(&id) {
-                        let _ = reply.send(Reply::Token(token));
+                        if reply.send(Reply::Token(token)).is_err() {
+                            // 呼び出し側が購読をやめた（切断・sink エラー）。
+                            cancelled.push(id);
+                        }
                     }
                 }
                 BatchEvent::Finished { id, .. } => {
@@ -210,6 +221,14 @@ impl Worker {
                         let _ = reply.send(Reply::Done(Ok(())));
                     }
                 }
+            }
+        }
+        if !cancelled.is_empty() {
+            for id in &cancelled {
+                self.jobs.remove(id);
+            }
+            if let Some(runner) = self.runner.as_mut() {
+                runner.cancel(&cancelled);
             }
         }
     }
@@ -262,7 +281,7 @@ impl Worker {
 }
 
 struct ModelCompleter {
-    jobs: Mutex<mpsc::Sender<Job>>,
+    jobs: Mutex<mpsc::SyncSender<Job>>,
     tokenizer: Arc<BpeTokenizer>,
     max_seq_len: usize,
     defaults: ServeDefaults,
@@ -466,7 +485,7 @@ fn start(
         jobs: HashMap::new(),
         next_id: 0,
     };
-    let (jobs_tx, jobs_rx) = mpsc::channel();
+    let (jobs_tx, jobs_rx) = mpsc::sync_channel(MAX_QUEUED_JOBS);
     std::thread::Builder::new()
         .name("nexyra-serve-worker".into())
         .spawn(move || worker.run(jobs_rx))

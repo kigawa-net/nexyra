@@ -405,7 +405,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋リクエストキューは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。待ち時間上限・優先度・キャンセルは未対応 | キュー長と待ち時間に基づく受付制御、キャンセル |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きリクエストキュー（64 件）は実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。購読解除した系列は `cancel` で除去。待ち時間上限・優先度・明示的なキャンセル API は未対応 | キュー長と待ち時間に基づく受付制御、優先度 |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）は実装済み。ブロック単位のページングと API 接続は未了 | ブロック単位の KV cache プールと continuous batching の接続 |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -433,16 +433,19 @@ client
 - `forward_step_batch`: 系列ごとの KV cache を持ち、可変長バッチを 1 ステップ進める（実装済み）。
 - `BatchRunner`: 待ち行列からステップ境界で `max_batch` まで受け付け、完了系列を
   cache から除去して空き枠に次のリクエストを入れる簡易 continuous batching（実装済み）。
-- `BatchScheduler`: 最大バッチトークン・待ち時間上限など、より細かい受付制御（未実装）。
+  `cancel` で待機中・実行中の系列を取り消し、cache をプールへ戻せる（実装済み）。
+- `BatchScheduler`: 待ち行列の上限（64 件）によるバックプレッシャは実装済み。
+  最大バッチトークン・待ち時間上限・優先度は未実装。
 - `KvCachePool`: 完了系列の層キャッシュを系列単位で空にして再利用する（実装済み）。
   ブロック単位の確保・解放と prefix 共有は未実装。
 - API の非同期化: `Completer` をキュー経由にし、生成ワーカーと HTTP スレッドを分離する（実装済み）。
+  購読をやめた系列（切断・sink エラー）は次のステップで取り消す。
 - 計測: tokens/sec、TTFT p50/p95、バッチ稼働率、KV cache 使用率。
 
-現状は `forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`・`KvCachePool`
-（系列単位の再利用）・API の生成ワーカーまで実装済み。`f32` 推論は複数リクエストを
-バッチし、量子化推論はワーカー内で直列に処理する。残りはバックプレッシャ付き
-スケジューラと、ブロック単位の KV cache ページング（prefix 共有）である。
+現状は `forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`（キャンセル付き）・
+`KvCachePool`（系列単位の再利用）・API の生成ワーカー（上限付きキュー）まで実装済み。
+`f32` 推論は複数リクエストをバッチし、量子化推論はワーカー内で直列に処理する。残りは
+優先度・待ち時間上限を持つスケジューラと、ブロック単位の KV cache ページング（prefix 共有）である。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -633,7 +636,8 @@ drain のタイムアウトは実行層の責務です。
    `nexyra-runtime` に寄せるか、上位の運用層に置くかを決める。
 7. **API の並行性とバッチ推論**: API は生成ワーカーに接続し、`f32` 推論は
    `BatchRunner` で複数系列をまとめて進める。量子化推論はワーカー内で直列。
-   次はバックプレッシャ付きスケジューラ、リクエストのキャンセル、
+   キューは上限付きで、購読をやめた系列は `BatchRunner::cancel` で除去する。
+   次は優先度・待ち時間上限を持つスケジューラ、明示的なキャンセル API、
    ブロック単位の KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
