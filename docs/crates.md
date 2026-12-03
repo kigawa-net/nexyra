@@ -61,7 +61,7 @@ GPU バックエンドは `unsafe` を許可し、OS・GPU ドライバ API の�
 | クレート | 対象 | 依存 | 状態 | 実装フェーズ |
 | --- | --- | --- | --- | --- |
 | `nexyra-backend-cpu` | 汎用 CPU（スカラー / AVX2 / INT8） | core, memory, compute, kernel, tensor | 実装済み | 1 |
-| `nexyra-backend-vulkan` | Intel / AMD / NVIDIA | core, compute, kernel | add・matmul・融合カーネル・VRAM 検出 | 4 |
+| `nexyra-backend-vulkan` | Intel / AMD / NVIDIA | core, compute, kernel | add・matmul・融合カーネル・VRAM 検出・INT8 行列積 | 4 |
 | `nexyra-backend-cuda` | NVIDIA（Driver API） | core, compute, kernel | FFI の骨格のみ | 4 |
 | `nexyra-backend-levelzero` | Intel | core, compute, kernel, backend-cpu | add・matmul（CPU フォールバック付き）・VRAM 検出 | 7 |
 | `nexyra-backend-hip` | AMD | core, compute, kernel | デバイス列挙・転送・HSACO 起動・VRAM 検出 | 7 |

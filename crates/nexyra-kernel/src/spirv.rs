@@ -45,15 +45,22 @@ mod op {
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
     pub const UCONVERT: u32 = 113;
-    pub const SELECT: u32 = 169;
-    pub const ULESS_THAN: u32 = 176;
-    pub const FORD_GREATER_THAN: u32 = 186;
+    pub const BITCAST: u32 = 124;
     pub const IADD: u32 = 128;
     pub const FADD: u32 = 129;
     pub const IMUL: u32 = 132;
+    pub const UDIV: u32 = 134;
     pub const FMUL: u32 = 133;
     pub const FDIV: u32 = 136;
+    pub const UMOD: u32 = 137;
     pub const LOGICAL_AND: u32 = 167;
+    pub const SELECT: u32 = 169;
+    pub const ULESS_THAN: u32 = 176;
+    pub const FORD_GREATER_THAN: u32 = 186;
+    pub const SHIFT_RIGHT_LOGICAL: u32 = 194;
+    pub const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
+    pub const SHIFT_LEFT_LOGICAL: u32 = 196;
+    pub const BITWISE_AND: u32 = 199;
     pub const CONTROL_BARRIER: u32 = 224;
     pub const PHI: u32 = 245;
     pub const LOOP_MERGE: u32 = 246;
@@ -300,6 +307,11 @@ impl SpirvBuilder {
         self.dedup_global(op::TYPE_INT, &[32, 0])
     }
 
+    /// 符号付き 32 ビット整数型。
+    pub fn type_i32(&mut self) -> Id {
+        self.dedup_global(op::TYPE_INT, &[32, 1])
+    }
+
     /// 符号なし 64 ビット整数型。
     pub fn type_u64(&mut self) -> Id {
         self.dedup_global(op::TYPE_INT, &[64, 0])
@@ -356,6 +368,12 @@ impl SpirvBuilder {
     pub fn const_u32(&mut self, value: u32) -> Id {
         let ty = self.type_u32();
         self.dedup_typed(op::CONSTANT, ty, &[value])
+    }
+
+    /// `i32` 定数（ビットパターンで重複排除する）。
+    pub fn const_i32(&mut self, value: i32) -> Id {
+        let ty = self.type_i32();
+        self.dedup_typed(op::CONSTANT, ty, &[value as u32])
     }
 
     /// `f32` 定数（ビットパターンで重複排除する）。
@@ -622,6 +640,41 @@ impl SpirvBuilder {
     /// `OpIMul`（整数）。
     pub fn imul(&mut self, ty: Id, a: Id, b: Id) -> Id {
         self.body_result(op::IMUL, ty, &[a.0, b.0])
+    }
+
+    /// `OpUDiv`（符号なし整数の除算）。
+    pub fn udiv(&mut self, ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::UDIV, ty, &[a.0, b.0])
+    }
+
+    /// `OpUMod`（符号なし整数の剰余）。
+    pub fn umod(&mut self, ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::UMOD, ty, &[a.0, b.0])
+    }
+
+    /// `OpBitcast`。幅が同じ型同士のビット再解釈。
+    pub fn bitcast(&mut self, ty: Id, value: Id) -> Id {
+        self.body_result(op::BITCAST, ty, &[value.0])
+    }
+
+    /// `OpBitwiseAnd`。
+    pub fn bitwise_and(&mut self, ty: Id, a: Id, b: Id) -> Id {
+        self.body_result(op::BITWISE_AND, ty, &[a.0, b.0])
+    }
+
+    /// `OpShiftRightLogical`。`shift` は u32。
+    pub fn shift_right_logical(&mut self, ty: Id, value: Id, shift: Id) -> Id {
+        self.body_result(op::SHIFT_RIGHT_LOGICAL, ty, &[value.0, shift.0])
+    }
+
+    /// `OpShiftRightArithmetic`。`shift` は u32。
+    pub fn shift_right_arithmetic(&mut self, ty: Id, value: Id, shift: Id) -> Id {
+        self.body_result(op::SHIFT_RIGHT_ARITHMETIC, ty, &[value.0, shift.0])
+    }
+
+    /// `OpShiftLeftLogical`。`shift` は u32。
+    pub fn shift_left_logical(&mut self, ty: Id, value: Id, shift: Id) -> Id {
+        self.body_result(op::SHIFT_LEFT_LOGICAL, ty, &[value.0, shift.0])
     }
 
     /// `OpFAdd`。結果 ID は [`reserve_value_id`](Self::reserve_value_id) で確保したもの。

@@ -266,6 +266,8 @@ pub struct VulkanBackend {
     fused_set_layout: Handle,
     fused_pipeline_layout: Handle,
     fused_pipeline: Handle,
+    matmul_i8_pipeline_layout: Handle,
+    matmul_i8_pipeline: Handle,
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     /// キューが timestamp query に対応しているか。
@@ -400,6 +402,8 @@ impl VulkanBackend {
             fused_set_layout: 0,
             fused_pipeline_layout: 0,
             fused_pipeline: 0,
+            matmul_i8_pipeline_layout: 0,
+            matmul_i8_pipeline: 0,
             mem_props,
             info,
             timestamps: family_props.timestamp_valid_bits > 0
@@ -569,6 +573,10 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.fused_set_layout, &fused_code, 12)?;
         self.fused_pipeline_layout = layout;
         self.fused_pipeline = pipeline;
+        let i8_code = nexyra_kernel::kernels::matmul_i8_i32();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &i8_code, 12)?;
+        self.matmul_i8_pipeline_layout = layout;
+        self.matmul_i8_pipeline = pipeline;
         self.init_reusables()
     }
 
@@ -1330,6 +1338,71 @@ impl VulkanBackend {
         )?;
         Ok(call.read(3, mn))
     }
+
+    /// INT8 行列積 `out[t, r] = sum_c x[t, c] * w[r, c]`（i32 累積）。
+    ///
+    /// `x` は `[m, k]`、`w` は `[n, k]` の行優先。i8 は内部で 4 バイトずつ u32 に
+    /// パックして転送する。スケールは掛けない（呼び出し側で `scale` を適用する）。
+    pub fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
+        if x.len() != mk || w.len() != kn {
+            return Err(Error::Shape {
+                message: format!(
+                    "matmul_i8: expected x.len()={mk}, w.len()={kn}, got {} and {}",
+                    x.len(),
+                    w.len()
+                ),
+            });
+        }
+        if mn == 0 {
+            return Ok(Vec::new());
+        }
+        if k == 0 {
+            return Ok(vec![0i32; mn]);
+        }
+        let m32 = u32::try_from(m).map_err(|_| Error::Overflow)?;
+        let k32 = u32::try_from(k).map_err(|_| Error::Overflow)?;
+        let n32 = u32::try_from(n).map_err(|_| Error::Overflow)?;
+        let packed_x = pack_i8(x);
+        let packed_w = pack_i8(w);
+        let x_bytes = packed_x.len().checked_mul(4).ok_or(Error::Overflow)?;
+        let w_bytes = packed_w.len().checked_mul(4).ok_or(Error::Overflow)?;
+        let out_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
+        let groups = u32::try_from(mn.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X as usize))
+            .map_err(|_| Error::Overflow)?;
+        if groups > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "matmul_i8: matrix too large for one dispatch",
+            ));
+        }
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&m32.to_ne_bytes());
+        push[4..8].copy_from_slice(&n32.to_ne_bytes());
+        push[8..12].copy_from_slice(&k32.to_ne_bytes());
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[x_bytes, w_bytes, out_bytes])?;
+        call.write_u32(0, &packed_x);
+        call.write_u32(1, &packed_w);
+        let set = call.st.descriptor_set;
+        call.record_and_submit(
+            set,
+            (self.matmul_i8_pipeline, self.matmul_i8_pipeline_layout),
+            &push,
+            [groups, 1, 1],
+        )?;
+        Ok(call.read_i32(2, mn))
+    }
+}
+
+fn pack_i8(data: &[i8]) -> Vec<u32> {
+    let mut words = vec![0u32; data.len().div_ceil(4)];
+    for (index, &value) in data.iter().enumerate() {
+        words[index / 4] |= u32::from(value as u8) << ((index % 4) * 8);
+    }
+    words
 }
 
 impl Drop for VulkanBackend {
@@ -1377,6 +1450,7 @@ impl Drop for VulkanBackend {
                 self.matmul_bk8_pipeline,
                 self.matmul_bk32_pipeline,
                 self.fused_pipeline,
+                self.matmul_i8_pipeline,
             ] {
                 if pipeline != 0 {
                     (f.destroy_pipeline)(d, pipeline, ptr::null());
@@ -1390,6 +1464,7 @@ impl Drop for VulkanBackend {
                 self.matmul_bk8_pipeline_layout,
                 self.matmul_bk32_pipeline_layout,
                 self.fused_pipeline_layout,
+                self.matmul_i8_pipeline_layout,
             ] {
                 if layout != 0 {
                     (f.destroy_pipeline_layout)(d, layout, ptr::null());
@@ -1541,6 +1616,18 @@ impl<'a> Call<'a> {
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), b.mapped.cast::<f32>(), data.len()) };
     }
 
+    /// バッファ `slot` に `u32` 列を書き込む。
+    fn write_u32(&self, slot: usize, data: &[u32]) {
+        let b = &self.bufs[slot];
+        let bytes = data.len() * 4;
+        debug_assert!(bytes <= b.capacity);
+        // SAFETY: mapped は capacity バイト有効なマップ済み領域で、bytes <= capacity。
+        // data とは別の割り当てなので重ならない。
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), b.mapped, bytes);
+        }
+    }
+
     /// バッファ `slot` から `n` 要素を読み出す。
     fn read(&self, slot: usize, n: usize) -> Vec<f32> {
         let b = &self.bufs[slot];
@@ -1549,6 +1636,17 @@ impl<'a> Call<'a> {
         // SAFETY: mapped は capacity >= n * 4 バイト有効。out は別の割り当て。
         // 呼び出しはフェンス待ちの後なので GPU の書き込みはホストから可視。
         unsafe { ptr::copy_nonoverlapping(b.mapped.cast::<f32>(), out.as_mut_ptr(), n) };
+        out
+    }
+
+    /// バッファ `slot` から `n` 個の `i32` を読み出す。
+    fn read_i32(&self, slot: usize, n: usize) -> Vec<i32> {
+        let b = &self.bufs[slot];
+        debug_assert!(n * 4 <= b.capacity);
+        let mut out = vec![0i32; n];
+        // SAFETY: mapped は capacity >= n * 4 バイト有効。out は別の割り当て。
+        // 呼び出しはフェンス待ちの後なので GPU の書き込みはホストから可視。
+        unsafe { ptr::copy_nonoverlapping(b.mapped.cast::<i32>(), out.as_mut_ptr(), n) };
         out
     }
 
@@ -2238,6 +2336,26 @@ mod tests {
         c
     }
 
+    fn i8_data(len: usize, seed: usize) -> Vec<i8> {
+        (0..len)
+            .map(|i| (((i * 37 + seed * 11) % 255) as i32 - 127) as i8)
+            .collect()
+    }
+
+    fn cpu_matmul_i8(x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Vec<i32> {
+        let mut out = vec![0i32; m * n];
+        for t in 0..m {
+            for r in 0..n {
+                let mut sum = 0i32;
+                for c in 0..k {
+                    sum += i32::from(x[t * k + c]) * i32::from(w[r * k + c]);
+                }
+                out[t * n + r] = sum;
+            }
+        }
+        out
+    }
+
     fn mat(len: usize, seed: u32) -> Vec<f32> {
         // 決定的な擬似乱数で [-1, 1) を作る。
         let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
@@ -2294,6 +2412,37 @@ mod tests {
                 let err = assert_close(&got, &cpu_matmul(&a, &b, m, k, n), "matmul");
                 println!("matmul {m}x{k}x{n}: max abs err {err:e}");
             }
+        });
+    }
+
+    #[test]
+    fn matmul_i8_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            for (m, k, n) in [
+                (1, 1, 1),
+                (2, 3, 2),
+                (2, 5, 3),
+                (7, 9, 5),
+                (16, 16, 16),
+                (17, 19, 23),
+                (33, 35, 37),
+                (64, 65, 63),
+                (1, 40, 1),
+                (3, 4, 0),
+                (0, 3, 2),
+                (2, 0, 3),
+            ] {
+                let x = i8_data(m * k, 1);
+                let w = i8_data(n * k, 2);
+                let got = be.matmul_i8(&x, &w, m, k, n).unwrap();
+                assert_eq!(got, cpu_matmul_i8(&x, &w, m, k, n), "{m}x{k}x{n}");
+            }
+
+            let err = be.matmul_i8(&[1i8; 3], &[1i8; 4], 2, 2, 2);
+            assert!(matches!(err, Err(Error::Shape { .. })));
         });
     }
 

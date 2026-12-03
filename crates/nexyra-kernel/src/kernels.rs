@@ -427,6 +427,181 @@ fn build_matmul() -> Vec<u32> {
     b.finish()
 }
 
+/// INT8 行列積（i8 × i8 → i32）の SPIR-V。
+///
+/// `x` は `[m, k]`、`w` は `[n, k]`、`out` は `[m, n]` の行優先。i8 は 4 バイトずつ
+/// u32 に詰めて渡す（呼び出し側でパック）。1 スレッドが 1 出力を担当する素朴な実装で、
+/// タイル化はしていない。プッシュ定数は `{ u32 m; u32 n; u32 k; }`。
+pub fn matmul_i8_i32() -> Vec<u32> {
+    build_matmul_i8()
+}
+
+fn build_matmul_i8() -> Vec<u32> {
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let i32t = b.type_i32();
+    let fn_void = b.type_function(void, &[]);
+
+    // storage buffer: struct { uint data[]; } と struct { int data[]; }。
+    let rt_u32 = b.type_runtime_array(u32t);
+    b.decorate_array_stride(rt_u32, 4);
+    let sb_u32_struct = b.type_struct(&[rt_u32]);
+    b.decorate_block(sb_u32_struct);
+    b.decorate_member_offset(sb_u32_struct, 0, 0);
+    let sb_u32_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_u32_struct);
+    let sb_u32_elem_ptr = b.type_pointer(StorageClass::StorageBuffer, u32t);
+
+    let rt_i32 = b.type_runtime_array(i32t);
+    b.decorate_array_stride(rt_i32, 4);
+    let sb_i32_struct = b.type_struct(&[rt_i32]);
+    b.decorate_block(sb_i32_struct);
+    b.decorate_member_offset(sb_i32_struct, 0, 0);
+    let sb_i32_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_i32_struct);
+    let sb_i32_elem_ptr = b.type_pointer(StorageClass::StorageBuffer, i32t);
+
+    // push constant: { uint m; uint n; uint k; }。
+    let pc_struct = b.type_struct(&[u32t, u32t, u32t]);
+    b.decorate_block(pc_struct);
+    for i in 0..3 {
+        b.decorate_member_offset(pc_struct, i, i * 4);
+    }
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c24 = b.const_u32(24);
+    let mask = b.const_u32(0xff);
+    let zero = b.const_i32(0);
+
+    let gid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer_u32 = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_u32_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_x = buffer_u32(&mut b, 0);
+    let buf_w = buffer_u32(&mut b, 1);
+    let buf_out = {
+        let v = b.variable(sb_i32_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, 2);
+        v
+    };
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let header = b.new_label();
+    let loop_body = b.new_label();
+    let cont = b.new_label();
+    let after = b.new_label();
+    let store_l = b.new_label();
+    let merge_l = b.new_label();
+    let c_next = b.reserve_value_id();
+    let sum_next = b.reserve_value_id();
+
+    b.place_label(entry);
+    let gx_p = b.access_chain(gid_u32_ptr, gid_var, &[c0]);
+    let idx = b.load(u32t, gx_p);
+    let m_p = b.access_chain(pc_u32_ptr, pc_var, &[c0]);
+    let m = b.load(u32t, m_p);
+    let n_p = {
+        let c1 = b.const_u32(1);
+        b.access_chain(pc_u32_ptr, pc_var, &[c1])
+    };
+    let n = b.load(u32t, n_p);
+    let k_p = {
+        let c2v = b.const_u32(2);
+        b.access_chain(pc_u32_ptr, pc_var, &[c2v])
+    };
+    let k = b.load(u32t, k_p);
+    let total = b.imul(u32t, m, n);
+    let in_range = b.ult(boolean, idx, total);
+    let safe_idx = b.select(u32t, in_range, idx, c0);
+    let row = b.udiv(u32t, safe_idx, n);
+    let col = b.umod(u32t, safe_idx, n);
+    let x_base = b.imul(u32t, row, k);
+    let w_base = b.imul(u32t, col, k);
+    b.branch(header);
+
+    b.place_label(header);
+    let c = b.phi(u32t, &[(c0, entry), (c_next, cont)]);
+    let sum = b.phi(i32t, &[(zero, entry), (sum_next, cont)]);
+    let more = b.ult(boolean, c, k);
+    b.loop_merge(after, cont);
+    b.branch_conditional(more, loop_body, after);
+
+    b.place_label(loop_body);
+    // x の 1 バイトを取り出す。
+    let x_line = b.iadd(u32t, x_base, c);
+    let x_word = b.shift_right_logical(u32t, x_line, c2);
+    let x_lane = b.bitwise_and(u32t, x_line, c3);
+    let x_shift = b.shift_left_logical(u32t, x_lane, c3);
+    let xp = b.access_chain(sb_u32_elem_ptr, buf_x, &[c0, x_word]);
+    let xw = b.load(u32t, xp);
+    let xb = {
+        let shifted = b.shift_right_logical(u32t, xw, x_shift);
+        b.bitwise_and(u32t, shifted, mask)
+    };
+    let xi = b.bitcast(i32t, xb);
+    let xi_shifted = b.shift_left_logical(i32t, xi, c24);
+    let xi = b.shift_right_arithmetic(i32t, xi_shifted, c24);
+
+    // w の 1 バイトを取り出す。
+    let w_line = b.iadd(u32t, w_base, c);
+    let w_word = b.shift_right_logical(u32t, w_line, c2);
+    let w_lane = b.bitwise_and(u32t, w_line, c3);
+    let w_shift = b.shift_left_logical(u32t, w_lane, c3);
+    let wp = b.access_chain(sb_u32_elem_ptr, buf_w, &[c0, w_word]);
+    let ww = b.load(u32t, wp);
+    let wb = {
+        let shifted = b.shift_right_logical(u32t, ww, w_shift);
+        b.bitwise_and(u32t, shifted, mask)
+    };
+    let wi = b.bitcast(i32t, wb);
+    let wi_shifted = b.shift_left_logical(i32t, wi, c24);
+    let wi = b.shift_right_arithmetic(i32t, wi_shifted, c24);
+
+    let prod = b.imul(i32t, xi, wi);
+    b.iadd_into(sum_next, i32t, sum, prod);
+    b.branch(cont);
+
+    b.place_label(cont);
+    {
+        let c1 = b.const_u32(1);
+        b.iadd_into(c_next, u32t, c, c1);
+    }
+    b.branch(header);
+
+    b.place_label(after);
+    b.selection_merge(merge_l);
+    b.branch_conditional(in_range, store_l, merge_l);
+
+    b.place_label(store_l);
+    let out_p = b.access_chain(sb_i32_elem_ptr, buf_out, &[c0, safe_idx]);
+    b.store(out_p, sum);
+    b.branch(merge_l);
+
+    b.place_label(merge_l);
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[gid_var]);
+    b.execution_mode_local_size(main, LOCAL_SIZE_X, 1, 1);
+    b.finish()
+}
+
 /// 32x32 タイル版 matmul のワークグループサイズ（X/Y とも。各スレッドが 2x2 出力）。
 pub const MATMUL32_LOCAL: u32 = 16;
 /// 32x32 タイル版 matmul のワークグループあたりの出力タイル辺長。
@@ -498,6 +673,7 @@ fn build_matmul32_impl(fused: bool, target: Target, bk: u32) -> Vec<u32> {
     let c0 = b.const_u32(0);
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
+    let c8 = b.const_u32(8);
     let c_l = b.const_u32(L);
     let c_bk = b.const_u32(bk);
     let c_tile = b.const_u32(TILE);
@@ -637,7 +813,6 @@ fn build_matmul32_impl(fused: bool, target: Target, bk: u32) -> Vec<u32> {
     };
     match bk {
         8 => {
-            let c8 = b.const_u32(8);
             let c_neg8 = b.const_u32(0u32.wrapping_sub(8));
             // A: 1 要素/スレッド。lx<8 は行 ly、lx>=8 は行 ly+16。
             let small = b.ult(boolean, lx, c8);
@@ -1509,5 +1684,19 @@ mod tests {
         assert_eq!(matmul_f32_kernel(), matmul_f32_kernel());
         assert_ne!(elementwise_add_kernel(), elementwise_add());
         assert_ne!(matmul_f32_kernel(), matmul_f32_tile32());
+    }
+
+    #[test]
+    fn matmul_i8_is_well_formed_and_deterministic() {
+        let w = matmul_i8_i32();
+        assert_eq!(w[0], MAGIC);
+        assert_eq!(w[1], VERSION_1_3);
+        assert_eq!(w, matmul_i8_i32());
+        let instructions = parse(&w);
+        assert!(!instructions.is_empty());
+        // 出力は i32（符号付き 32 ビット整数型）を使う。
+        assert!(instructions
+            .iter()
+            .any(|(op, o)| *op == 21 && o.get(1) == Some(&32) && o.get(2) == Some(&1)));
     }
 }
