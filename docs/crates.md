@@ -39,7 +39,7 @@
 | --- | --- | --- | --- |
 | `nexyra-train` | 学習ループ・検証・分散学習・チェックポイント連携 | core, tensor, graph, neural, optimizer, checkpoint, collective, lm, tokenizer, autograd, compute, storage | 3 / 5 |
 | `nexyra-infer` | 自己回帰生成・KV cache 生成・バッチ生成（`CachedBatchGenerator`）・簡易 continuous batching（`BatchRunner`、キャンセル・prefix 再利用・優先度とエージング・分割 prefill）・サンプリング | core, tensor, graph, neural, router, lm, memory, tokenizer, compute, autograd | 3 |
-| `nexyra-api` | OpenAI 互換 API（HTTP/1.1・JSON・SSE を自前実装、`priority` 拡張） | core, infer, lm, tokenizer | 8（前倒し実装済み） |
+| `nexyra-api` | OpenAI 互換 API（HTTP/1.1・JSON・SSE を自前実装、`priority` 拡張、`/metrics`） | core, infer, lm, tokenizer | 8（前倒し実装済み） |
 
 ## 分散
 
@@ -70,7 +70,7 @@ GPU バックエンドは `unsafe` を許可し、OS・GPU ドライバ API の�
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-cli` | CLI エントリポイント・モデル保存/読み込み・合成ルート・GPU 検出・API 配信の生成ワーカー（`BatchRunner` 接続） | core, api, train, infer, runtime, autograd, backend-cpu, backend-vulkan, backend-levelzero, backend-hip, compute, lm, storage, tokenizer | 3 |
+| `nexyra-cli` | CLI エントリポイント・モデル保存/読み込み・合成ルート・GPU 検出・API 配信の生成ワーカー（`BatchRunner` 接続）とメトリクス | core, api, train, infer, runtime, autograd, backend-cpu, backend-vulkan, backend-levelzero, backend-hip, compute, lm, storage, tokenizer | 3 |
 
 ## 追加時のルール
 

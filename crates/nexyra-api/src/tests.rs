@@ -30,6 +30,21 @@ impl Completer for Panicking {
     }
 }
 
+struct WithMetrics;
+
+impl Completer for WithMetrics {
+    fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+        Ok(CompletionResponse {
+            text: String::new(),
+            model: "x".into(),
+        })
+    }
+
+    fn metrics(&self) -> Option<String> {
+        Some("# TYPE nexyra_test_total counter\nnexyra_test_total 3\n".into())
+    }
+}
+
 /// 受け取った引数をそのまま JSON で返す Completer。
 struct Inspect;
 
@@ -155,6 +170,30 @@ fn get_health_and_query_string() {
     let r = get(s.addr(), "/health?x=1");
     assert_eq!(r.status, 200);
     assert_eq!(r.body, r#"{"status":"ok"}"#);
+}
+
+#[test]
+fn metrics_endpoint_is_opt_in() {
+    let s = start(Fixed("a".into()));
+    let r = get(s.addr(), "/metrics");
+    assert_eq!(r.status, 404);
+    is_error_json(&r);
+
+    let s = start(WithMetrics);
+    let r = get(s.addr(), "/metrics");
+    assert_eq!(r.status, 200);
+    assert!(
+        r.head
+            .to_ascii_lowercase()
+            .contains("content-type: text/plain"),
+        "{}",
+        r.head
+    );
+    assert!(r.body.contains("nexyra_test_total 3"), "{}", r.body);
+
+    // GET 以外は 405。
+    let r = post(s.addr(), "/metrics", "{}");
+    assert_eq!(r.status, 405);
 }
 
 #[test]

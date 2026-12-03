@@ -44,6 +44,7 @@
 | 分割 prefill | `BatchRunner::with_limits` | 5 トークンのプロンプトを 1 ステップ 2 トークンで prefill する | 途中では active に入らず、完了後の生成が個別生成と一致する |
 | prefill とデコードの併走 | `BatchRunner::with_limits` | 短い系列の生成中に長いプロンプトを分割 prefill する | 同じステップで短い系列のトークンが出て、最終結果も一致する |
 | prefill キャンセル | `BatchRunner::cancel` | prefill 途中の系列を取り消す | prefill から消えて cache がプールへ戻り、idle になる |
+| メトリクス | `GET /metrics` | 1 リクエスト生成後に Prometheus テキストを取得する | リクエスト数・成功応答・生成トークン数・TTFT 件数が期待値で、未実装の Completer では 404 |
 | KV cache 再利用 | `KvCachePool` | 3 トークンを prefill した cache を返却し、再取得して K/V が空・容量が残ることを確認 | 再取得がヒットし、確保済み容量を引き継ぎ、上限 0 では保持しない |
 | GPU カーネル | softmax / RMSNorm | `softmax_f32` / `rms_norm_f32` を CPU と比較し、`compare_bench` で時間を計測 | 値が 1e-4 以内で一致。2048² で GPU は 11.6 / 12.5 ms、CPU は 11.1 / 5.3 ms（明示 API のみ） |
 | GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |

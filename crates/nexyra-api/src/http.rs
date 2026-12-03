@@ -208,12 +208,19 @@ pub fn write_response_conn(
     keep_alive: bool,
 ) {
     let connection = if keep_alive { "keep-alive" } else { "close" };
+    let content_type = extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or("application/json; charset=utf-8", |(_, v)| *v);
     let mut out = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
         reason(status),
         body.len()
     );
     for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
         out.push_str(k);
         out.push_str(": ");
         out.push_str(v);

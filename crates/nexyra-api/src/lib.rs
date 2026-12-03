@@ -114,6 +114,15 @@ pub trait Completer: Send + Sync {
         }
         Ok(())
     }
+
+    /// Prometheus テキスト形式のメトリクスを返す。
+    ///
+    /// 既定は `None` で、`GET /metrics` は 404 になる。実装が `Some` を返すと
+    /// `text/plain` でそのまま配信する。認証が有効なサーバーでは `/metrics` も
+    /// Bearer 認証の対象になる。
+    fn metrics(&self) -> Option<String> {
+        None
+    }
 }
 
 /// HTTP サーバー。[`Server::bind`] で起動する。
@@ -349,7 +358,7 @@ fn bad(status: u16, message: &str) -> Reply {
 
 fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
     let allow = match req.path.as_str() {
-        "/v1/models" | "/health" => "GET",
+        "/v1/models" | "/health" | "/metrics" => "GET",
         "/v1/completions" => "POST",
         "/v1/chat/completions" => "POST",
         _ => return bad(404, "not found"),
@@ -369,6 +378,14 @@ fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
             ),
         ),
         "/health" => (200, Vec::new(), "{\"status\":\"ok\"}".to_string()),
+        "/metrics" => match completer.metrics() {
+            Some(body) => (
+                200,
+                vec![("Content-Type", "text/plain; version=0.0.4; charset=utf-8")],
+                body,
+            ),
+            None => bad(404, "metrics are not available"),
+        },
         _ => completions(req, completer),
     }
 }
