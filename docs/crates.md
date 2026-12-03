@@ -30,7 +30,7 @@
 | --- | --- | --- | --- |
 | `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention・TransformerBlock・量子化線形層（`forward_with`） | core, tensor, graph, memory, compute, autograd | 3 |
 | `nexyra-router` | Router・MoE・計算深度・Expert 配置とトークン転送・整合性損失 | core, neural, graph, compute, tensor, protocol | 6 |
-| `nexyra-lm` | backbone と LM head、KV cache、batch forward、バッチ KV cache（`forward_step_batch`）、完了系列の再利用（`KvCachePool`）、量子化 Transformer（`forward_with` / `forward_step_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
+| `nexyra-lm` | backbone と LM head、KV cache、batch forward、バッチ KV cache（`forward_step_batch`）、完了系列の再利用（`KvCachePool`）、プロンプト prefix の再利用（`PrefixCache`）、量子化 Transformer（`forward_with` / `forward_step_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
 | `nexyra-optimizer` | SGD・AdamW・勾配クリップ・学習率スケジュール | core, tensor, autograd | 2 |
 
 ## 学習と推論
@@ -38,7 +38,7 @@
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
 | `nexyra-train` | 学習ループ・検証・分散学習・チェックポイント連携 | core, tensor, graph, neural, optimizer, checkpoint, collective, lm, tokenizer, autograd, compute, storage | 3 / 5 |
-| `nexyra-infer` | 自己回帰生成・KV cache 生成・バッチ生成（`CachedBatchGenerator`）・簡易 continuous batching（`BatchRunner`、キャンセル対応）と KV cache 再利用・サンプリング | core, tensor, graph, neural, router, lm, memory, tokenizer, compute, autograd | 3 |
+| `nexyra-infer` | 自己回帰生成・KV cache 生成・バッチ生成（`CachedBatchGenerator`）・簡易 continuous batching（`BatchRunner`、キャンセルと prefix 再利用）・サンプリング | core, tensor, graph, neural, router, lm, memory, tokenizer, compute, autograd | 3 |
 | `nexyra-api` | OpenAI 互換 API（HTTP/1.1・JSON・SSE を自前実装） | core, infer, lm, tokenizer | 8（前倒し実装済み） |
 
 ## 分散

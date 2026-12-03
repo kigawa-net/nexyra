@@ -335,6 +335,78 @@ fn kv_cache_pool_reuses_empty_caches() {
 }
 
 #[test]
+fn lm_cache_truncate_keeps_prefix() {
+    let (mut g, lm) = setup(false);
+    let be = CpuBackend::new();
+    let fixed = g.len();
+    let mut full_cache = lm.new_cache();
+    let full_node = lm
+        .forward_step(&mut g, &be, &[1, 2, 3, 4, 5], &mut full_cache)
+        .unwrap();
+    let full = g.value(full_node).unwrap().to_vec();
+    g.truncate(fixed);
+
+    let mut cache = lm.new_cache();
+    lm.forward_step(&mut g, &be, &[1, 2, 3, 4], &mut cache)
+        .unwrap();
+    cache.truncate(2);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.layers.iter().all(|layer| layer.len == 2));
+    g.truncate(fixed);
+    let node = lm
+        .forward_step(&mut g, &be, &[3, 4, 5], &mut cache)
+        .unwrap();
+    let got = g.value(node).unwrap().to_vec();
+    let vocab = lm.config().vocab_size;
+    let rows = got.len() / vocab;
+    assert_eq!(&got[(rows - 1) * vocab..], &full[4 * vocab..]);
+
+    // 長さ以上に切り詰めても変わらない。
+    cache.truncate(100);
+    assert_eq!(cache.len(), 5);
+}
+
+fn cache_for(g: &mut Graph, lm: &TransformerLm, tokens: &[u32]) -> LmCache {
+    let be = CpuBackend::new();
+    let fixed = g.len();
+    let mut cache = lm.new_cache();
+    lm.forward_step(g, &be, tokens, &mut cache).unwrap();
+    g.truncate(fixed);
+    cache
+}
+
+#[test]
+fn prefix_cache_takes_longest_and_evicts() {
+    let (mut g, lm) = setup(false);
+    let mut pc = PrefixCache::new(2);
+    let c = cache_for(&mut g, &lm, &[1, 2, 3]);
+    assert!(pc.insert(vec![1, 2, 3], c).is_none());
+    assert_eq!(pc.len(), 1);
+
+    let taken = pc.take_longest(&[1, 2, 3, 4]).expect("prefix hit");
+    assert_eq!(taken.len(), 3);
+    assert_eq!(pc.hits(), 1);
+    assert_eq!(pc.len(), 0);
+    assert!(pc.take_longest(&[9]).is_none());
+    assert_eq!(pc.misses(), 1);
+
+    let a = cache_for(&mut g, &lm, &[1, 2]);
+    let b = cache_for(&mut g, &lm, &[3, 4]);
+    let c = cache_for(&mut g, &lm, &[5, 6]);
+    assert!(pc.insert(vec![1, 2], a).is_none());
+    assert!(pc.insert(vec![3, 4], b).is_none());
+    let evicted = pc.insert(vec![5, 6], c).expect("oldest evicted");
+    assert_eq!(evicted.len(), 2);
+    assert_eq!(pc.len(), 2);
+
+    // 同じキーの置き換えも古い cache を返す。
+    let d = cache_for(&mut g, &lm, &[1, 2]);
+    let replaced = pc.insert(vec![1, 2], d).expect("replaced");
+    assert_eq!(replaced.len(), 2);
+    assert_eq!(pc.len(), 2);
+}
+
+#[test]
 fn forward_step_matches_full_forward() {
     let be = CpuBackend::new();
     for tie in [false, true] {
