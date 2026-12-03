@@ -54,22 +54,31 @@ struct QuantizedFeedForward {
 impl TransformerLm {
     /// 重みを `graph` から読み、INT8 の推論モデルを作る。
     pub fn quantize(&self, graph: &Graph) -> Result<QuantizedTransformerLm> {
+        self.quantize_with(graph, false)
+    }
+
+    /// 重みを `graph` から読み、INT4 の推論モデルを作る。
+    pub fn quantize_i4(&self, graph: &Graph) -> Result<QuantizedTransformerLm> {
+        self.quantize_with(graph, true)
+    }
+
+    fn quantize_with(&self, graph: &Graph, int4: bool) -> Result<QuantizedTransformerLm> {
         let embedding = graph.value(self.embedding.table())?.to_vec();
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
             blocks.push(QuantizedBlock {
                 norm1: norm_weight(graph, block.norm1())?,
-                attn: quantize_attention(graph, block.attn())?,
+                attn: quantize_attention(graph, block.attn(), int4)?,
                 norm2: norm_weight(graph, block.norm2())?,
                 ff: QuantizedFeedForward {
-                    up: quantize_linear(graph, block.ff().up())?,
-                    down: quantize_linear(graph, block.ff().down())?,
+                    up: quantize_linear(graph, block.ff().up(), int4)?,
+                    down: quantize_linear(graph, block.ff().down(), int4)?,
                 },
             });
         }
         let final_norm = graph.value(self.final_norm)?.to_vec();
         let head = match &self.head {
-            Some(l) => Some(quantize_linear(graph, l)?),
+            Some(l) => Some(quantize_linear(graph, l, int4)?),
             None => None,
         };
         Ok(QuantizedTransformerLm {
@@ -86,28 +95,28 @@ fn norm_weight(graph: &Graph, norm: &RmsNorm) -> Result<Vec<f32>> {
     Ok(graph.value(norm.weight())?.to_vec())
 }
 
-fn quantize_linear(graph: &Graph, linear: &Linear) -> Result<QuantizedLinear> {
+fn quantize_linear(graph: &Graph, linear: &Linear, int4: bool) -> Result<QuantizedLinear> {
     let weight = graph.value(linear.weight())?.to_vec();
     let bias = match linear.bias() {
         Some(node) => Some(graph.value(node)?.to_vec()),
         None => None,
     };
-    QuantizedLinear::from_slice(
-        &weight,
-        linear.in_features(),
-        linear.out_features(),
-        bias.as_deref(),
-    )
+    let (in_features, out_features) = (linear.in_features(), linear.out_features());
+    if int4 {
+        QuantizedLinear::from_slice_i4(&weight, in_features, out_features, bias.as_deref())
+    } else {
+        QuantizedLinear::from_slice(&weight, in_features, out_features, bias.as_deref())
+    }
 }
 
-fn quantize_attention(graph: &Graph, attn: &Attention) -> Result<QuantizedAttention> {
+fn quantize_attention(graph: &Graph, attn: &Attention, int4: bool) -> Result<QuantizedAttention> {
     let mut heads = Vec::with_capacity(attn.heads().len());
     for head in attn.heads() {
         heads.push(QuantizedHead {
-            q: quantize_linear(graph, head.q())?,
-            k: quantize_linear(graph, head.k())?,
-            v: quantize_linear(graph, head.v())?,
-            o: quantize_linear(graph, head.o())?,
+            q: quantize_linear(graph, head.q(), int4)?,
+            k: quantize_linear(graph, head.k(), int4)?,
+            v: quantize_linear(graph, head.v(), int4)?,
+            o: quantize_linear(graph, head.o(), int4)?,
         });
     }
     Ok(QuantizedAttention {

@@ -66,6 +66,10 @@ GENERATE OPTIONS:
     --top-k <N>         top-k filter              [default: off]
     --top-p <F>         nucleus threshold (0,1]   [default: 1.0]
     --seed <N>          sampling seed             [default: 0]
+    --quantized <S>     quantize weights for inference: i8|i4 [default: off]
+    --backend <S>       execution backend for --quantized: cpu|vulkan
+                                                   [default: cpu]
+                        --backend without --quantized is a usage error.
 
 SERVE OPTIONS:
     --model <dir>       model directory written by `train` (required)
@@ -167,6 +171,69 @@ impl TrainArgs {
     }
 }
 
+/// 量子化推論の精度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantizedMode {
+    /// INT8。
+    I8,
+    /// INT4。
+    I4,
+}
+
+impl QuantizedMode {
+    /// コマンドライン上の名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I4 => "i4",
+        }
+    }
+}
+
+impl FromStr for QuantizedMode {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "i8" => Ok(Self::I8),
+            "i4" => Ok(Self::I4),
+            _ => Err(()),
+        }
+    }
+}
+
+/// 量子化推論を実行するバックエンド。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InferenceBackend {
+    /// CPU（既定）。
+    #[default]
+    Cpu,
+    /// Vulkan。
+    Vulkan,
+}
+
+impl InferenceBackend {
+    /// コマンドライン上の名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Vulkan => "vulkan",
+        }
+    }
+}
+
+impl FromStr for InferenceBackend {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "cpu" => Ok(Self::Cpu),
+            "vulkan" => Ok(Self::Vulkan),
+            _ => Err(()),
+        }
+    }
+}
+
 /// `generate` の引数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateArgs {
@@ -184,6 +251,10 @@ pub struct GenerateArgs {
     pub top_p: f32,
     /// サンプリングのシード。
     pub seed: u64,
+    /// 量子化推論の精度。`None` で通常の `f32` 推論。
+    pub quantized: Option<QuantizedMode>,
+    /// 量子化推論の実行先。`quantized` が `None` のときは無視される。
+    pub backend: InferenceBackend,
 }
 
 impl GenerateArgs {
@@ -197,6 +268,8 @@ impl GenerateArgs {
             top_k: None,
             top_p: 1.0,
             seed: 0,
+            quantized: None,
+            backend: InferenceBackend::Cpu,
         }
     }
 }
@@ -408,7 +481,7 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
 }
 
 fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 9] = [
         "model",
         "prompt",
         "max-new",
@@ -416,6 +489,8 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
         "top-k",
         "top-p",
         "seed",
+        "quantized",
+        "backend",
     ];
     let mut o = Opts::parse(args, &KEYS, &[])?;
     let d = GenerateArgs::new("", "");
@@ -425,6 +500,12 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
         true => Some(o.positive("top-k", 1)?),
         false => None,
     };
+    let quantized = match o.map.contains_key("quantized") {
+        true => Some(o.value("quantized", QuantizedMode::I8)?),
+        false => None,
+    };
+    let backend_given = o.map.contains_key("backend");
+    let backend = o.value("backend", d.backend)?;
     let a = GenerateArgs {
         model: model.into(),
         prompt,
@@ -433,7 +514,12 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
         top_k,
         top_p: o.value("top-p", d.top_p)?,
         seed: o.value("seed", d.seed)?,
+        quantized,
+        backend,
     };
+    if backend_given && quantized.is_none() {
+        return Err(usage("--backend requires --quantized"));
+    }
     if !a.temperature.is_finite() || a.temperature < 0.0 {
         return Err(usage("--temperature must be finite and >= 0"));
     }
@@ -701,6 +787,47 @@ mod tests {
     }
 
     #[test]
+    fn generate_quantized_options() {
+        let Command::Generate(a) =
+            parse_args(&v(&["generate", "--model", "m", "--prompt", "p"])).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((a.quantized, a.backend), (None, InferenceBackend::Cpu));
+
+        let Command::Generate(a) = parse_args(&v(&[
+            "generate",
+            "--model",
+            "m",
+            "--prompt",
+            "p",
+            "--quantized",
+            "i8",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.quantized, Some(QuantizedMode::I8));
+        assert_eq!(a.backend, InferenceBackend::Cpu);
+
+        let Command::Generate(a) = parse_args(&v(&[
+            "generate",
+            "--model",
+            "m",
+            "--prompt",
+            "p",
+            "--quantized=i4",
+            "--backend",
+            "vulkan",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.quantized, Some(QuantizedMode::I4));
+        assert_eq!(a.backend, InferenceBackend::Vulkan);
+    }
+
+    #[test]
     fn generate_errors() {
         let base = ["generate", "--model", "m", "--prompt", "p"];
         let with = |extra: &[&str]| v(&[&base[..], extra].concat());
@@ -714,6 +841,16 @@ mod tests {
         assert!(is_usage(parse_args(&with(&["--top-p", "0"]))));
         assert!(is_usage(parse_args(&with(&["--top-p", "1.5"]))));
         assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
+        assert!(is_usage(parse_args(&with(&["--quantized", "i16"]))));
+        assert!(is_usage(parse_args(&with(&["--quantized", "I8"]))));
+        // --backend は --quantized と一緒にだけ使える。
+        assert!(is_usage(parse_args(&with(&["--backend", "vulkan"]))));
+        assert!(is_usage(parse_args(&with(&[
+            "--quantized",
+            "i8",
+            "--backend",
+            "cuda"
+        ]))));
     }
 
     #[test]
