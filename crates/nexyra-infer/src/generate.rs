@@ -483,6 +483,38 @@ impl BatchRunner {
         &self.pool
     }
 
+    /// 指定した ID の待機中・実行中のリクエストを取り消し、取り消した数を返す。
+    ///
+    /// 実行中の系列は cache からも取り除いてプールへ戻す。残りの系列の logits は
+    /// そのまま使い、この時点では forward を進めない。存在しない ID は無視する。
+    pub fn cancel(&mut self, ids: &[u64]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let before = self.pending.len();
+        self.pending.retain(|request| !ids.contains(&request.id));
+        let mut cancelled = before - self.pending.len();
+
+        let mut keep = Vec::new();
+        for (pos, sequence) in self.active.iter().enumerate() {
+            if ids.contains(&sequence.id) {
+                cancelled += 1;
+            } else {
+                keep.push(pos);
+            }
+        }
+        if keep.len() != self.active.len() {
+            let removed = self.cache.keep_and_collect_removed(&keep);
+            for cache in removed {
+                self.pool.give(cache.layers);
+            }
+            let old = std::mem::take(&mut self.active);
+            let mut slots: Vec<Option<Active>> = old.into_iter().map(Some).collect();
+            self.active = keep.iter().filter_map(|&pos| slots[pos].take()).collect();
+        }
+        cancelled
+    }
+
     /// リクエストを待ち行列に積む。入力の妥当性はここで検査する。
     pub fn submit(&mut self, request: BatchRequest) -> Result<()> {
         if request.prompt.is_empty() || request.prompt.len() > self.max_seq_len {
@@ -1072,6 +1104,52 @@ mod tests {
         assert_eq!(second[&2], individual(&[3, 4], 1, 64));
         assert_eq!(g.len(), runner.fixed_len());
         assert_eq!(first.len(), 1);
+    }
+
+    #[test]
+    fn batch_runner_cancels_active_and_pending() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 2).unwrap();
+        runner.submit(request(1, &[1, 2], 5)).unwrap();
+        runner.submit(request(2, &[3, 4], 5)).unwrap();
+        runner.submit(request(3, &[5, 6], 5)).unwrap();
+        runner.step(&mut g, &be, &lm).unwrap();
+        assert_eq!(runner.active_len(), 2);
+        assert_eq!(runner.pending_len(), 1);
+
+        // 実行中の 1 を取り消すと、cache は 2 だけに詰められてプールへ戻る。
+        assert_eq!(runner.cancel(&[1]), 1);
+        assert_eq!(runner.active_len(), 1);
+        assert_eq!(runner.pending_len(), 1);
+        assert_eq!(runner.cache_pool().free_len(), 1);
+        assert_eq!(runner.cancel(&[3]), 1);
+        assert_eq!(runner.pending_len(), 0);
+        assert_eq!(runner.cancel(&[99]), 0);
+
+        // 残った 2 はそのまま最後まで生成できる。
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[&2], individual(&[3, 4], 5, 64));
+        assert_eq!(g.len(), runner.fixed_len());
+        assert!(runner.is_idle());
+    }
+
+    #[test]
+    fn batch_runner_cancel_all_frees_the_batch() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 2).unwrap();
+        runner.submit(request(1, &[1], 5)).unwrap();
+        runner.submit(request(2, &[2], 5)).unwrap();
+        runner.step(&mut g, &be, &lm).unwrap();
+        assert_eq!(runner.cancel(&[1, 2]), 2);
+        assert!(runner.is_idle());
+        assert_eq!(runner.cache_pool().free_len(), 2);
+
+        // 空になった後も新しいリクエストを受け付けられる。
+        runner.submit(request(4, &[3], 4)).unwrap();
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&4], individual(&[3], 4, 64));
+        assert_eq!(g.len(), runner.fixed_len());
     }
 
     #[test]

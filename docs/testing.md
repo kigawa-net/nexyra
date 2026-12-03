@@ -36,6 +36,7 @@
 | バッチ生成 | `CachedBatchGenerator` | 長さの違う 3 プロンプトを greedy で生成し、個別の `CachedGenerator` と比較 | トークン列が一致し、`max_seq_len` で打ち切り、再実行も決定的 |
 | バッチ実行 | `BatchRunner` | `max_batch` を超えるリクエストを積み、途中追加・eos・不正入力を確認 | 個別生成とトークン列が一致し、実行中の系列数が `max_batch` を超えない |
 | API バッチ | `serve` の生成ワーカー | 6 接続から同時に同じプロンプトを送り、貪欲生成の結果を比較 | 全リクエストが 200 で、結果が単発実行と一致する |
+| キャンセル | `BatchRunner::cancel` | 実行中と待機中の系列を取り消し、残りを最後まで生成する | 取り消した数が正しく、cache が詰められてプールへ戻り、残りの結果が個別生成と一致する |
 | KV cache 再利用 | `KvCachePool` | 3 トークンを prefill した cache を返却し、再取得して K/V が空・容量が残ることを確認 | 再取得がヒットし、確保済み容量を引き継ぎ、上限 0 では保持しない |
 | GPU カーネル | softmax / RMSNorm | `softmax_f32` / `rms_norm_f32` を CPU と比較し、`compare_bench` で時間を計測 | 値が 1e-4 以内で一致。2048² で GPU は 11.6 / 12.5 ms、CPU は 11.1 / 5.3 ms（明示 API のみ） |
 | GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |
