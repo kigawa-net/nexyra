@@ -46,11 +46,22 @@ pub struct NodeCapacity {
     pub gpu: Option<String>,
 }
 
+/// ノードに付いている GPU 1 枚。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDevice {
+    /// ノード内で一意な GPU ID（0 は無効）。増減しても他の GPU の ID は変わらない。
+    pub id: u64,
+    /// GPU 名（1..=64 バイト）。
+    pub name: String,
+    /// 利用可能な VRAM（バイト）。0 は不正。
+    pub memory_bytes: u64,
+}
+
 /// モジュールを載せるデバイスの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeviceKind {
-    /// GPU（VRAM を使う）。
-    Gpu,
+    /// GPU（VRAM を使う）。値は安定した GPU ID。
+    Gpu(u64),
     /// CPU（ホストメモリを使う）。
     Cpu,
 }
@@ -60,12 +71,10 @@ pub enum DeviceKind {
 pub struct DeviceCapacity {
     /// ノード ID。
     pub node: NodeId,
-    /// GPU の空き VRAM（バイト）。GPU が無い場合は 0。
-    pub gpu_memory_bytes: u64,
+    /// ノードに付いている GPU。0 枚でもよい。
+    pub gpus: Vec<GpuDevice>,
     /// CPU の空きホストメモリ（バイト）。
     pub cpu_memory_bytes: u64,
-    /// GPU 名（無ければ `None`）。
-    pub gpu: Option<String>,
 }
 
 /// モジュールの配置先デバイス。
@@ -206,7 +215,7 @@ pub fn plan_with_latency(
 /// - GPU に収まるなら GPU、収まらなければ同じノードの CPU へ置く。
 /// - GPU は「収まる中で最も小さい空き」を選び、大きい GPU を温存する。
 /// - 同じモジュールのレプリカは別ノードに置く（[`plan`] と同じ）。
-/// - `affinity` は優先度で、必須ではない。
+/// - `affinity` は優先度で、必須ではない。GPU 名と一致する GPU を優先する。
 /// - どのデバイスにも収まらない場合は `Error::Unsupported`。
 ///
 /// `memory_bytes` は GPU では VRAM、CPU ではホストメモリとして扱う。
@@ -215,12 +224,23 @@ pub fn plan_devices(modules: &[ModuleDemand], nodes: &[DeviceCapacity]) -> Resul
     validate_modules(modules)?;
     validate_device_nodes(nodes)?;
 
-    let mut remaining: BTreeMap<NodeId, (u64, u64, Option<String>)> = nodes
+    let mut remaining: BTreeMap<NodeId, NodeState> = nodes
         .iter()
         .map(|n| {
             (
                 n.node,
-                (n.gpu_memory_bytes, n.cpu_memory_bytes, n.gpu.clone()),
+                NodeState {
+                    gpus: n
+                        .gpus
+                        .iter()
+                        .map(|gpu| GpuState {
+                            id: gpu.id,
+                            name: gpu.name.clone(),
+                            free: gpu.memory_bytes,
+                        })
+                        .collect(),
+                    cpu_free: n.cpu_memory_bytes,
+                },
             )
         })
         .collect();
@@ -241,21 +261,33 @@ pub fn plan_devices(modules: &[ModuleDemand], nodes: &[DeviceCapacity]) -> Resul
         }
         let mut placed: Vec<DeviceAssignment> = Vec::with_capacity(usize::from(module.replicas));
         for _ in 0..module.replicas {
-            let mut candidates: Vec<DeviceAssignment> = Vec::new();
-            for (node, (gpu_free, cpu_free, gpu_name)) in &remaining {
+            let mut candidates: Vec<Candidate> = Vec::new();
+            for (node, state) in &remaining {
                 if placed.iter().any(|p| p.node == *node) {
                     continue;
                 }
-                if gpu_name.is_some() && *gpu_free >= module.memory_bytes {
-                    candidates.push(DeviceAssignment {
-                        node: *node,
-                        device: DeviceKind::Gpu,
-                    });
+                for (index, gpu) in state.gpus.iter().enumerate() {
+                    if gpu.free >= module.memory_bytes {
+                        candidates.push(Candidate {
+                            assignment: DeviceAssignment {
+                                node: *node,
+                                device: DeviceKind::Gpu(gpu.id),
+                            },
+                            affinity_match: module.affinity.as_deref() == Some(gpu.name.as_str()),
+                            free: gpu.free,
+                            gpu_index: Some(index),
+                        });
+                    }
                 }
-                if *cpu_free >= module.memory_bytes {
-                    candidates.push(DeviceAssignment {
-                        node: *node,
-                        device: DeviceKind::Cpu,
+                if state.cpu_free >= module.memory_bytes {
+                    candidates.push(Candidate {
+                        assignment: DeviceAssignment {
+                            node: *node,
+                            device: DeviceKind::Cpu,
+                        },
+                        affinity_match: false,
+                        free: state.cpu_free,
+                        gpu_index: None,
                     });
                 }
             }
@@ -264,39 +296,59 @@ pub fn plan_devices(modules: &[ModuleDemand], nodes: &[DeviceCapacity]) -> Resul
                     "scheduler: insufficient device memory for module",
                 ));
             }
-            let affinity = module.affinity.as_deref();
             candidates.sort_by(|a, b| {
-                let a_match = affinity.is_some() && remaining[&a.node].2.as_deref() == affinity;
-                let b_match = affinity.is_some() && remaining[&b.node].2.as_deref() == affinity;
-                let a_gpu = a.device == DeviceKind::Gpu;
-                let b_gpu = b.device == DeviceKind::Gpu;
-                let a_free = match a.device {
-                    DeviceKind::Gpu => remaining[&a.node].0,
-                    DeviceKind::Cpu => remaining[&a.node].1,
-                };
-                let b_free = match b.device {
-                    DeviceKind::Gpu => remaining[&b.node].0,
-                    DeviceKind::Cpu => remaining[&b.node].1,
-                };
-                b_match
-                    .cmp(&a_match)
-                    .then_with(|| b_gpu.cmp(&a_gpu))
-                    .then_with(|| a_free.cmp(&b_free))
-                    .then_with(|| a.node.cmp(&b.node))
-                    .then_with(|| a.device.cmp(&b.device))
+                b.affinity_match
+                    .cmp(&a.affinity_match)
+                    .then_with(|| {
+                        b.assignment
+                            .device
+                            .is_gpu()
+                            .cmp(&a.assignment.device.is_gpu())
+                    })
+                    .then_with(|| a.free.cmp(&b.free))
+                    .then_with(|| a.assignment.node.cmp(&b.assignment.node))
+                    .then_with(|| a.assignment.device.cmp(&b.assignment.device))
             });
-            let chosen = candidates[0];
-            if let Some(entry) = remaining.get_mut(&chosen.node) {
-                match chosen.device {
-                    DeviceKind::Gpu => entry.0 -= module.memory_bytes,
-                    DeviceKind::Cpu => entry.1 -= module.memory_bytes,
+            let chosen = candidates[0].clone();
+            if let Some(state) = remaining.get_mut(&chosen.assignment.node) {
+                match chosen.gpu_index {
+                    Some(index) => state.gpus[index].free -= module.memory_bytes,
+                    None => state.cpu_free -= module.memory_bytes,
                 }
             }
-            placed.push(chosen);
+            placed.push(chosen.assignment);
         }
         assignments.insert(module.name.clone(), placed);
     }
     Ok(DevicePlacement { assignments })
+}
+
+#[derive(Debug)]
+struct NodeState {
+    gpus: Vec<GpuState>,
+    cpu_free: u64,
+}
+
+#[derive(Debug)]
+struct GpuState {
+    id: u64,
+    name: String,
+    free: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    assignment: DeviceAssignment,
+    affinity_match: bool,
+    free: u64,
+    gpu_index: Option<usize>,
+}
+
+impl DeviceKind {
+    /// GPU か。
+    pub fn is_gpu(self) -> bool {
+        matches!(self, DeviceKind::Gpu(_))
+    }
 }
 
 fn validate_modules(modules: &[ModuleDemand]) -> Result<()> {
@@ -327,16 +379,22 @@ fn validate_device_nodes(nodes: &[DeviceCapacity]) -> Result<()> {
         if !seen.insert(node.node) {
             return Err(invalid(format!("duplicate node {}", node.node)));
         }
-        match &node.gpu {
-            Some(gpu) => {
-                if gpu.is_empty() || gpu.len() > 64 {
-                    return Err(invalid("gpu name must be 1..=64 bytes"));
-                }
+        if node.gpus.len() > usize::from(u16::MAX) {
+            return Err(invalid("too many gpus on node"));
+        }
+        let mut gpu_ids = BTreeSet::new();
+        for gpu in &node.gpus {
+            if gpu.id == 0 {
+                return Err(invalid("gpu id 0 is reserved"));
             }
-            None => {
-                if node.gpu_memory_bytes > 0 {
-                    return Err(invalid("gpu memory requires a gpu name"));
-                }
+            if !gpu_ids.insert(gpu.id) {
+                return Err(invalid(format!("duplicate gpu id {}", gpu.id)));
+            }
+            if gpu.name.is_empty() || gpu.name.len() > 64 {
+                return Err(invalid("gpu name must be 1..=64 bytes"));
+            }
+            if gpu.memory_bytes == 0 {
+                return Err(invalid("gpu memory must be greater than 0"));
             }
         }
     }
@@ -559,17 +617,19 @@ mod device_tests {
         }
     }
 
-    fn device_node(
-        node: NodeId,
-        gpu_memory: u64,
-        cpu_memory: u64,
-        gpu: Option<&str>,
-    ) -> DeviceCapacity {
+    fn device_node(node: NodeId, gpus: &[(&str, u64)], cpu_memory: u64) -> DeviceCapacity {
         DeviceCapacity {
             node,
-            gpu_memory_bytes: gpu_memory,
+            gpus: gpus
+                .iter()
+                .enumerate()
+                .map(|(index, (name, memory))| GpuDevice {
+                    id: index as u64 + 1,
+                    name: (*name).into(),
+                    memory_bytes: *memory,
+                })
+                .collect(),
             cpu_memory_bytes: cpu_memory,
-            gpu: gpu.map(str::to_string),
         }
     }
 
@@ -579,10 +639,13 @@ mod device_tests {
 
     #[test]
     fn small_gpu_takes_fitting_module_and_overflows_to_cpu() {
-        let nodes = [device_node(1, 4, 16, Some("small"))];
+        let nodes = [device_node(1, &[("small", 4)], 16)];
         let modules = [module("a", 3, 1), module("b", 2, 1)];
         let p = plan_devices(&modules, &nodes).unwrap();
-        assert_eq!(p.devices("a"), Some(&[assignment(1, DeviceKind::Gpu)][..]));
+        assert_eq!(
+            p.devices("a"),
+            Some(&[assignment(1, DeviceKind::Gpu(1))][..])
+        );
         assert_eq!(p.devices("b"), Some(&[assignment(1, DeviceKind::Cpu)][..]));
         // 2 回呼んでも同じ。
         assert_eq!(plan_devices(&modules, &nodes).unwrap(), p);
@@ -591,36 +654,55 @@ mod device_tests {
     #[test]
     fn prefers_smallest_sufficient_gpu_to_preserve_large_gpu() {
         let nodes = [
-            device_node(1, 4, 16, Some("small")),
-            device_node(2, 24, 64, Some("large")),
+            device_node(1, &[("small", 4)], 16),
+            device_node(2, &[("large", 24)], 64),
         ];
         let p = plan_devices(&[module("m", 3, 1)], &nodes).unwrap();
-        assert_eq!(p.devices("m").unwrap(), &[assignment(1, DeviceKind::Gpu)]);
+        assert_eq!(
+            p.devices("m").unwrap(),
+            &[assignment(1, DeviceKind::Gpu(1))]
+        );
+    }
+
+    #[test]
+    fn multiple_gpus_on_one_node_are_used_independently() {
+        let nodes = [device_node(1, &[("small", 4), ("large", 24)], 0)];
+        let modules = [module("a", 3, 1), module("b", 3, 1)];
+        let p = plan_devices(&modules, &nodes).unwrap();
+        // a は小さい GPU、b は残りの大きい GPU を使う。
+        assert_eq!(
+            p.devices("a").unwrap(),
+            &[assignment(1, DeviceKind::Gpu(1))]
+        );
+        assert_eq!(
+            p.devices("b").unwrap(),
+            &[assignment(1, DeviceKind::Gpu(2))]
+        );
     }
 
     #[test]
     fn replicas_use_distinct_nodes() {
         let nodes = [
-            device_node(1, 4, 16, Some("a")),
-            device_node(2, 8, 32, Some("b")),
+            device_node(1, &[("a", 4)], 16),
+            device_node(2, &[("b", 8)], 32),
         ];
         let p = plan_devices(&[module("m", 3, 2)], &nodes).unwrap();
         let devices = p.devices("m").unwrap();
         assert_eq!(devices.len(), 2);
         assert_ne!(devices[0].node, devices[1].node);
-        assert!(devices.iter().all(|d| d.device == DeviceKind::Gpu));
+        assert!(devices.iter().all(|d| d.device.is_gpu()));
     }
 
     #[test]
     fn falls_back_to_cpu_when_gpu_is_too_small() {
-        let nodes = [device_node(1, 2, 8, Some("tiny"))];
+        let nodes = [device_node(1, &[("tiny", 2)], 8)];
         let p = plan_devices(&[module("m", 3, 1)], &nodes).unwrap();
         assert_eq!(p.devices("m").unwrap(), &[assignment(1, DeviceKind::Cpu)]);
     }
 
     #[test]
     fn insufficient_memory_is_error() {
-        let nodes = [device_node(1, 2, 1, Some("tiny"))];
+        let nodes = [device_node(1, &[("tiny", 2)], 1)];
         assert!(matches!(
             plan_devices(&[module("m", 3, 1)], &nodes),
             Err(Error::Unsupported(_))
@@ -630,30 +712,75 @@ mod device_tests {
     #[test]
     fn affinity_prefers_named_gpu() {
         let nodes = [
-            device_node(1, 4, 16, Some("large")),
-            device_node(2, 8, 32, Some("small")),
+            device_node(1, &[("large", 4)], 16),
+            device_node(2, &[("small", 8)], 32),
         ];
         let mut m = module("m", 2, 1);
         m.affinity = Some("small".into());
         let p = plan_devices(&[m], &nodes).unwrap();
-        assert_eq!(p.devices("m").unwrap(), &[assignment(2, DeviceKind::Gpu)]);
+        assert_eq!(
+            p.devices("m").unwrap(),
+            &[assignment(2, DeviceKind::Gpu(1))]
+        );
+    }
+
+    #[test]
+    fn affinity_can_pick_a_second_gpu_on_the_same_node() {
+        let nodes = [device_node(1, &[("large", 4), ("small", 8)], 0)];
+        let mut m = module("m", 2, 1);
+        m.affinity = Some("small".into());
+        let p = plan_devices(&[m], &nodes).unwrap();
+        assert_eq!(
+            p.devices("m").unwrap(),
+            &[assignment(1, DeviceKind::Gpu(2))]
+        );
     }
 
     #[test]
     fn device_validation() {
-        let nodes = [device_node(1, 4, 8, Some("gpu"))];
+        let nodes = [device_node(1, &[("gpu", 4)], 8)];
         assert!(plan_devices(&[module("", 1, 1)], &nodes).is_err());
         assert!(plan_devices(&[module("a", 1, 0)], &nodes).is_err());
         assert!(plan_devices(&[module("a", 1, 1), module("a", 1, 1)], &nodes).is_err());
         assert!(plan_devices(&[], &[]).unwrap().is_empty());
-        assert!(plan_devices(&[], &[device_node(0, 1, 1, None)]).is_err());
+        assert!(plan_devices(&[], &[device_node(0, &[("gpu", 1)], 1)]).is_err());
         assert!(plan_devices(
             &[],
-            &[device_node(1, 0, 1, None), device_node(1, 0, 1, None)]
+            &[
+                device_node(1, &[("gpu", 1)], 1),
+                device_node(1, &[("gpu", 1)], 1)
+            ]
         )
         .is_err());
-        assert!(plan_devices(&[], &[device_node(1, 1, 1, Some(""))]).is_err());
-        assert!(plan_devices(&[], &[device_node(1, 1, 1, None)]).is_err());
-        assert!(plan_devices(&[], &[device_node(1, 0, 1, None)]).is_ok());
+        assert!(plan_devices(&[], &[device_node(1, &[("", 1)], 1)]).is_err());
+        assert!(plan_devices(&[], &[device_node(1, &[("gpu", 0)], 1)]).is_err());
+        assert!(plan_devices(&[], &[device_node(1, &[], 1)]).is_ok());
+        let duplicate_id = DeviceCapacity {
+            node: 1,
+            gpus: vec![
+                GpuDevice {
+                    id: 1,
+                    name: "a".into(),
+                    memory_bytes: 1,
+                },
+                GpuDevice {
+                    id: 1,
+                    name: "b".into(),
+                    memory_bytes: 1,
+                },
+            ],
+            cpu_memory_bytes: 1,
+        };
+        assert!(plan_devices(&[], &[duplicate_id]).is_err());
+        let zero_id = DeviceCapacity {
+            node: 1,
+            gpus: vec![GpuDevice {
+                id: 0,
+                name: "a".into(),
+                memory_bytes: 1,
+            }],
+            cpu_memory_bytes: 1,
+        };
+        assert!(plan_devices(&[], &[zero_id]).is_err());
     }
 }
