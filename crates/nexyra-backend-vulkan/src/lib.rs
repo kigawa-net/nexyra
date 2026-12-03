@@ -272,6 +272,10 @@ pub struct VulkanBackend {
     matmul_i8_pipeline: Handle,
     matmul_i4_pipeline_layout: Handle,
     matmul_i4_pipeline: Handle,
+    softmax_pipeline_layout: Handle,
+    softmax_pipeline: Handle,
+    rms_norm_pipeline_layout: Handle,
+    rms_norm_pipeline: Handle,
     mem_props: ffi::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     /// キューが timestamp query に対応しているか。
@@ -410,6 +414,10 @@ impl VulkanBackend {
             matmul_i8_pipeline: 0,
             matmul_i4_pipeline_layout: 0,
             matmul_i4_pipeline: 0,
+            softmax_pipeline_layout: 0,
+            softmax_pipeline: 0,
+            rms_norm_pipeline_layout: 0,
+            rms_norm_pipeline: 0,
             mem_props,
             info,
             timestamps: family_props.timestamp_valid_bits > 0
@@ -587,6 +595,14 @@ impl VulkanBackend {
         let (layout, pipeline) = self.make_pipeline(self.set_layout, &i4_code, 12)?;
         self.matmul_i4_pipeline_layout = layout;
         self.matmul_i4_pipeline = pipeline;
+        let softmax_code = nexyra_kernel::kernels::softmax_f32();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &softmax_code, 8)?;
+        self.softmax_pipeline_layout = layout;
+        self.softmax_pipeline = pipeline;
+        let rms_code = nexyra_kernel::kernels::rms_norm_f32();
+        let (layout, pipeline) = self.make_pipeline(self.set_layout, &rms_code, 12)?;
+        self.rms_norm_pipeline_layout = layout;
+        self.rms_norm_pipeline = pipeline;
         self.init_reusables()
     }
 
@@ -1349,6 +1365,98 @@ impl VulkanBackend {
         Ok(call.read(3, mn))
     }
 
+    /// 行ごとの softmax `out[i, j] = exp(x[i,j] - max_i) / sum_j exp(...)`。
+    ///
+    /// `x` は `[rows, cols]`。1 呼び出しが 1 行を担当する。空なら空を返す。
+    pub fn softmax(&self, x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
+        let n = rows.checked_mul(cols).ok_or(Error::Overflow)?;
+        if x.len() != n {
+            return Err(Error::Shape {
+                message: format!("softmax: expected x.len()={n} (rows*cols), got {}", x.len()),
+            });
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let rows32 = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let cols32 = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let groups = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        if groups > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "softmax: too many rows for one dispatch",
+            ));
+        }
+        let bytes = n.checked_mul(4).ok_or(Error::Overflow)?;
+        let mut push = [0u8; 8];
+        push[0..4].copy_from_slice(&rows32.to_ne_bytes());
+        push[4..8].copy_from_slice(&cols32.to_ne_bytes());
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[bytes, bytes])?;
+        call.write(0, x);
+        let set = call.st.descriptor_set;
+        call.record_and_submit(
+            set,
+            (self.softmax_pipeline, self.softmax_pipeline_layout),
+            &push,
+            [groups, 1, 1],
+        )?;
+        Ok(call.read(1, n))
+    }
+
+    /// 行ごとの RMSNorm `out = x / sqrt(mean(x^2) + eps) * weight`。
+    ///
+    /// `x` は `[rows, cols]`、`weight` は `[cols]`。空なら空を返す。
+    pub fn rms_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>> {
+        let n = rows.checked_mul(cols).ok_or(Error::Overflow)?;
+        if x.len() != n || weight.len() != cols {
+            return Err(Error::Shape {
+                message: format!(
+                    "rms_norm: expected x.len()={n} and weight.len()={cols}, got {} and {}",
+                    x.len(),
+                    weight.len()
+                ),
+            });
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let rows32 = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        let cols32 = u32::try_from(cols).map_err(|_| Error::Overflow)?;
+        let groups = u32::try_from(rows).map_err(|_| Error::Overflow)?;
+        if groups > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "rms_norm: too many rows for one dispatch",
+            ));
+        }
+        let x_bytes = n.checked_mul(4).ok_or(Error::Overflow)?;
+        let w_bytes = cols.checked_mul(4).ok_or(Error::Overflow)?;
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&rows32.to_ne_bytes());
+        push[4..8].copy_from_slice(&cols32.to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[x_bytes, w_bytes, x_bytes])?;
+        call.write(0, x);
+        call.write(1, weight);
+        let set = call.st.descriptor_set;
+        call.record_and_submit(
+            set,
+            (self.rms_norm_pipeline, self.rms_norm_pipeline_layout),
+            &push,
+            [groups, 1, 1],
+        )?;
+        Ok(call.read(2, n))
+    }
+
     /// INT8 行列積 `out[t, r] = sum_c x[t, c] * w[r, c]`（i32 累積）。
     ///
     /// `x` は `[m, k]`、`w` は `[n, k]` の行優先。i8 は内部で 4 バイトずつ u32 に
@@ -1644,6 +1752,8 @@ impl Backend for VulkanBackend {
     }
 
     fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        // ホスト⇔デバイスの転送が毎回入るため、現状のカーネルは CPU より遅い。
+        // 明示 API（`VulkanBackend::softmax`）だけ提供し、Backend 経路は CPU を使う。
         CpuBackend::new().softmax(a, out, rows, cols)
     }
 
@@ -1737,6 +1847,8 @@ impl Drop for VulkanBackend {
                 self.fused_pipeline,
                 self.matmul_i8_pipeline,
                 self.matmul_i4_pipeline,
+                self.softmax_pipeline,
+                self.rms_norm_pipeline,
             ] {
                 if pipeline != 0 {
                     (f.destroy_pipeline)(d, pipeline, ptr::null());
@@ -1752,6 +1864,8 @@ impl Drop for VulkanBackend {
                 self.fused_pipeline_layout,
                 self.matmul_i8_pipeline_layout,
                 self.matmul_i4_pipeline_layout,
+                self.softmax_pipeline_layout,
+                self.rms_norm_pipeline_layout,
             ] {
                 if layout != 0 {
                     (f.destroy_pipeline_layout)(d, layout, ptr::null());
@@ -2603,6 +2717,50 @@ mod tests {
             let mut m = [0.0f32; 4];
             Backend::matmul(be, &x, &y, &mut m, 2, 2, 2).unwrap();
             assert_eq!(m, [19.0, 22.0, 43.0, 50.0]);
+        });
+    }
+
+    #[test]
+    fn softmax_and_rms_norm_match_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            let cpu = CpuBackend::new();
+            for (rows, cols) in [
+                (1usize, 1usize),
+                (3, 5),
+                (7, 64),
+                (2, 100),
+                (17, 33),
+                (257, 1024),
+            ] {
+                let n = rows * cols;
+                let x: Vec<f32> = (0..n)
+                    .map(|i| ((i * 37) % 101) as f32 / 10.0 - 5.0)
+                    .collect();
+                let mut want = vec![0.0f32; n];
+                cpu.softmax(&x, &mut want, rows, cols).unwrap();
+                let got = be.softmax(&x, rows, cols).unwrap();
+                let max_diff = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_diff < 1e-4, "softmax {rows}x{cols}: {max_diff}");
+
+                let weight: Vec<f32> = (0..cols).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+                let mut want = vec![0.0f32; n];
+                cpu.rms_norm(&x, &weight, &mut want, rows, cols, 1e-5)
+                    .unwrap();
+                let got = be.rms_norm(&x, &weight, rows, cols, 1e-5).unwrap();
+                let max_diff = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_diff < 1e-4, "rms_norm {rows}x{cols}: {max_diff}");
+            }
         });
     }
 

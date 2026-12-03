@@ -689,6 +689,409 @@ fn build_matmul_int_tiled(weight_bits: u32) -> Vec<u32> {
     b.finish()
 }
 
+/// 行ごとの softmax の SPIR-V。
+///
+/// `x` は `[rows, cols]`、`out` も同じ。1 呼び出しが 1 行を担当し、
+/// `LocalSize = 64, 1, 1`、ディスパッチは `ceil(rows/64)`。
+/// プッシュ定数は `{ u32 rows; u32 cols; }`（8 バイト）。
+pub fn softmax_f32() -> Vec<u32> {
+    const L: u32 = LOCAL_SIZE_X;
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let f32t = b.type_f32();
+    let fn_void = b.type_function(void, &[]);
+
+    let rt = b.type_runtime_array(f32t);
+    b.decorate_array_stride(rt, 4);
+    let sb_struct = b.type_struct(&[rt]);
+    b.decorate_block(sb_struct);
+    b.decorate_member_offset(sb_struct, 0, 0);
+    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
+    let sb_f32_ptr = b.type_pointer(StorageClass::StorageBuffer, f32t);
+
+    let pc_struct = b.type_struct(&[u32t, u32t]);
+    b.decorate_block(pc_struct);
+    for i in 0..2 {
+        b.decorate_member_offset(pc_struct, i, i * 4);
+    }
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c_l = b.const_u32(L);
+    let c_lp = b.const_u32(L);
+    let c_scope_wg = b.const_u32(2); // Scope::Workgroup
+    let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
+    let zero_f = b.const_f32(0.0);
+    let neg_inf = b.const_f32(f32::NEG_INFINITY);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+
+    let scratch_ty = b.type_array(f32t, c_lp);
+    let scratch_ptr = b.type_pointer(StorageClass::Workgroup, scratch_ty);
+    let scratch_f32_ptr = b.type_pointer(StorageClass::Workgroup, f32t);
+    let scratch = b.variable(scratch_ptr, StorageClass::Workgroup);
+
+    let wg_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(wg_var, BuiltIn::WorkgroupId);
+    let lid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(lid_var, BuiltIn::LocalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_x = buffer(&mut b, 0);
+    let buf_out = buffer(&mut b, 1);
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let max_header = b.new_label();
+    let max_body = b.new_label();
+    let max_cont = b.new_label();
+    let max_after = b.new_label();
+    let sum_header = b.new_label();
+    let sum_body = b.new_label();
+    let sum_cont = b.new_label();
+    let sum_after = b.new_label();
+    let write_header = b.new_label();
+    let write_body = b.new_label();
+    let write_cont = b.new_label();
+    let write_after = b.new_label();
+    let max_next = b.reserve_value_id();
+    let sum_next = b.reserve_value_id();
+    let c1_next = b.reserve_value_id();
+    let c2_next = b.reserve_value_id();
+    let c3_next = b.reserve_value_id();
+
+    b.place_label(entry);
+    let wgx_p = b.access_chain(gid_u32_ptr, wg_var, &[c0]);
+    let row = b.load(u32t, wgx_p);
+    let lx_p = b.access_chain(gid_u32_ptr, lid_var, &[c0]);
+    let lid = b.load(u32t, lx_p);
+    let cols_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
+    let cols = b.load(u32t, cols_p);
+    let row_base = b.imul(u32t, row, cols);
+
+    // 行内の最大値: 各スレッドが lid, lid+L, ... を担当する。
+    b.branch(max_header);
+    b.place_label(max_header);
+    let c = b.phi(u32t, &[(lid, entry), (c1_next, max_cont)]);
+    let m = b.phi(f32t, &[(neg_inf, entry), (max_next, max_cont)]);
+    let more = b.ult(boolean, c, cols);
+    b.loop_merge(max_after, max_cont);
+    b.branch_conditional(more, max_body, max_after);
+
+    b.place_label(max_body);
+    let idx = b.iadd(u32t, row_base, c);
+    let xp = b.access_chain(sb_f32_ptr, buf_x, &[c0, idx]);
+    let v = b.load(f32t, xp);
+    let gt = b.ford_greater_than(boolean, v, m);
+    b.select_into(max_next, f32t, gt, v, m);
+    b.branch(max_cont);
+
+    b.place_label(max_cont);
+    b.iadd_into(c1_next, u32t, c, c_l);
+    b.branch(max_header);
+
+    b.place_label(max_after);
+    let slot = b.access_chain(scratch_f32_ptr, scratch, &[lid]);
+    b.store(slot, m);
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+    let mut stride = L / 2;
+    while stride > 0 {
+        let c_stride = b.const_u32(stride);
+        let cond = b.ult(boolean, lid, c_stride);
+        let body_l = b.new_label();
+        let merge_l = b.new_label();
+        b.selection_merge(merge_l);
+        b.branch_conditional(cond, body_l, merge_l);
+        b.place_label(body_l);
+        let a_p = b.access_chain(scratch_f32_ptr, scratch, &[lid]);
+        let a = b.load(f32t, a_p);
+        let hi = b.iadd(u32t, lid, c_stride);
+        let b_p = b.access_chain(scratch_f32_ptr, scratch, &[hi]);
+        let bv = b.load(f32t, b_p);
+        let gt = b.ford_greater_than(boolean, a, bv);
+        let best = b.select(f32t, gt, a, bv);
+        b.store(a_p, best);
+        b.branch(merge_l);
+        b.place_label(merge_l);
+        b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+        stride /= 2;
+    }
+    let zero_p = b.access_chain(scratch_f32_ptr, scratch, &[c0]);
+    let row_max = b.load(f32t, zero_p);
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+
+    // 指数の和。
+    b.branch(sum_header);
+    b.place_label(sum_header);
+    let c2 = b.phi(u32t, &[(lid, max_after), (c2_next, sum_cont)]);
+    let sum = b.phi(f32t, &[(zero_f, max_after), (sum_next, sum_cont)]);
+    let more2 = b.ult(boolean, c2, cols);
+    b.loop_merge(sum_after, sum_cont);
+    b.branch_conditional(more2, sum_body, sum_after);
+
+    b.place_label(sum_body);
+    let idx2 = b.iadd(u32t, row_base, c2);
+    let xp2 = b.access_chain(sb_f32_ptr, buf_x, &[c0, idx2]);
+    let v2 = b.load(f32t, xp2);
+    let shifted = b.fsub(f32t, v2, row_max);
+    let e = b.ext_inst(f32t, glsl, crate::spirv::GLSL_EXP, &[shifted]);
+    b.fadd_into(sum_next, f32t, sum, e);
+    b.branch(sum_cont);
+
+    b.place_label(sum_cont);
+    b.iadd_into(c2_next, u32t, c2, c_l);
+    b.branch(sum_header);
+
+    b.place_label(sum_after);
+    let slot2 = b.access_chain(scratch_f32_ptr, scratch, &[lid]);
+    b.store(slot2, sum);
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+    let mut stride = L / 2;
+    while stride > 0 {
+        let c_stride = b.const_u32(stride);
+        let cond = b.ult(boolean, lid, c_stride);
+        let body_l = b.new_label();
+        let merge_l = b.new_label();
+        b.selection_merge(merge_l);
+        b.branch_conditional(cond, body_l, merge_l);
+        b.place_label(body_l);
+        let a_p = b.access_chain(scratch_f32_ptr, scratch, &[lid]);
+        let a = b.load(f32t, a_p);
+        let hi = b.iadd(u32t, lid, c_stride);
+        let b_p = b.access_chain(scratch_f32_ptr, scratch, &[hi]);
+        let bv = b.load(f32t, b_p);
+        let total = b.fadd(f32t, a, bv);
+        b.store(a_p, total);
+        b.branch(merge_l);
+        b.place_label(merge_l);
+        b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+        stride /= 2;
+    }
+    let zero_p2 = b.access_chain(scratch_f32_ptr, scratch, &[c0]);
+    let row_sum = b.load(f32t, zero_p2);
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+
+    // 正規化して書き出す。
+    b.branch(write_header);
+    b.place_label(write_header);
+    let c3 = b.phi(u32t, &[(lid, sum_after), (c3_next, write_cont)]);
+    let more3 = b.ult(boolean, c3, cols);
+    b.loop_merge(write_after, write_cont);
+    b.branch_conditional(more3, write_body, write_after);
+
+    b.place_label(write_body);
+    let idx3 = b.iadd(u32t, row_base, c3);
+    let xp3 = b.access_chain(sb_f32_ptr, buf_x, &[c0, idx3]);
+    let v3 = b.load(f32t, xp3);
+    let shifted3 = b.fsub(f32t, v3, row_max);
+    let e3 = b.ext_inst(f32t, glsl, crate::spirv::GLSL_EXP, &[shifted3]);
+    let norm = b.fdiv(f32t, e3, row_sum);
+    let op = b.access_chain(sb_f32_ptr, buf_out, &[c0, idx3]);
+    b.store(op, norm);
+    b.branch(write_cont);
+
+    b.place_label(write_cont);
+    b.iadd_into(c3_next, u32t, c3, c_l);
+    b.branch(write_header);
+
+    b.place_label(write_after);
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[wg_var, lid_var]);
+    b.execution_mode_local_size(main, L, 1, 1);
+    b.finish()
+}
+
+/// 行ごとの RMSNorm の SPIR-V。
+///
+/// `x` は `[rows, cols]`、`weight` は `[cols]`、`out` は `[rows, cols]`。
+/// `out = x / sqrt(mean(x^2) + eps) * weight`。
+/// 1 呼び出しが 1 行を担当し、`LocalSize = 64, 1, 1`、ディスパッチは `ceil(rows/64)`。
+/// プッシュ定数は `{ u32 rows; u32 cols; float eps; }`（12 バイト）。
+pub fn rms_norm_f32() -> Vec<u32> {
+    const L: u32 = LOCAL_SIZE_X;
+    let mut b = SpirvBuilder::new(VERSION_1_3);
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let u32t = b.type_u32();
+    let f32t = b.type_f32();
+    let fn_void = b.type_function(void, &[]);
+
+    let rt = b.type_runtime_array(f32t);
+    b.decorate_array_stride(rt, 4);
+    let sb_struct = b.type_struct(&[rt]);
+    b.decorate_block(sb_struct);
+    b.decorate_member_offset(sb_struct, 0, 0);
+    let sb_ptr = b.type_pointer(StorageClass::StorageBuffer, sb_struct);
+    let sb_f32_ptr = b.type_pointer(StorageClass::StorageBuffer, f32t);
+
+    let pc_struct = b.type_struct(&[u32t, u32t, f32t]);
+    b.decorate_block(pc_struct);
+    for i in 0..3 {
+        b.decorate_member_offset(pc_struct, i, i * 4);
+    }
+    let pc_ptr = b.type_pointer(StorageClass::PushConstant, pc_struct);
+    let pc_u32_ptr = b.type_pointer(StorageClass::PushConstant, u32t);
+    let pc_f32_ptr = b.type_pointer(StorageClass::PushConstant, f32t);
+
+    let uvec3 = b.type_vector(u32t, 3);
+    let gid_ptr = b.type_pointer(StorageClass::Input, uvec3);
+    let gid_u32_ptr = b.type_pointer(StorageClass::Input, u32t);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c_l = b.const_u32(L);
+    let c_scope_wg = b.const_u32(2); // Scope::Workgroup
+    let c_sem = b.const_u32(0x8 | 0x100); // AcquireRelease | WorkgroupMemory
+    let one_f = b.const_f32(1.0);
+    let zero_f = b.const_f32(0.0);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+
+    let scratch_ty = b.type_array(f32t, c_l);
+    let scratch_ptr = b.type_pointer(StorageClass::Workgroup, scratch_ty);
+    let scratch_f32_ptr = b.type_pointer(StorageClass::Workgroup, f32t);
+    let scratch = b.variable(scratch_ptr, StorageClass::Workgroup);
+
+    let wg_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(wg_var, BuiltIn::WorkgroupId);
+    let lid_var = b.variable(gid_ptr, StorageClass::Input);
+    b.decorate_builtin(lid_var, BuiltIn::LocalInvocationId);
+    let pc_var = b.variable(pc_ptr, StorageClass::PushConstant);
+    let buffer = |b: &mut SpirvBuilder, binding: u32| -> Id {
+        let v = b.variable(sb_ptr, StorageClass::StorageBuffer);
+        b.decorate_descriptor_set(v, 0);
+        b.decorate_binding(v, binding);
+        v
+    };
+    let buf_x = buffer(&mut b, 0);
+    let buf_w = buffer(&mut b, 1);
+    let buf_out = buffer(&mut b, 2);
+
+    let main = b.begin_function(void, fn_void);
+    let entry = b.new_label();
+    let sum_header = b.new_label();
+    let sum_body = b.new_label();
+    let sum_cont = b.new_label();
+    let sum_after = b.new_label();
+    let write_header = b.new_label();
+    let write_body = b.new_label();
+    let write_cont = b.new_label();
+    let write_after = b.new_label();
+    let sum_next = b.reserve_value_id();
+    let c1_next = b.reserve_value_id();
+    let c2_next = b.reserve_value_id();
+
+    b.place_label(entry);
+    let wgx_p = b.access_chain(gid_u32_ptr, wg_var, &[c0]);
+    let row = b.load(u32t, wgx_p);
+    let lx_p = b.access_chain(gid_u32_ptr, lid_var, &[c0]);
+    let lid = b.load(u32t, lx_p);
+    let cols_p = b.access_chain(pc_u32_ptr, pc_var, &[c1]);
+    let cols = b.load(u32t, cols_p);
+    let eps_p = b.access_chain(pc_f32_ptr, pc_var, &[c2]);
+    let eps = b.load(f32t, eps_p);
+    let row_base = b.imul(u32t, row, cols);
+
+    b.branch(sum_header);
+    b.place_label(sum_header);
+    let c = b.phi(u32t, &[(lid, entry), (c1_next, sum_cont)]);
+    let sum = b.phi(f32t, &[(zero_f, entry), (sum_next, sum_cont)]);
+    let more = b.ult(boolean, c, cols);
+    b.loop_merge(sum_after, sum_cont);
+    b.branch_conditional(more, sum_body, sum_after);
+
+    b.place_label(sum_body);
+    let idx = b.iadd(u32t, row_base, c);
+    let xp = b.access_chain(sb_f32_ptr, buf_x, &[c0, idx]);
+    let v = b.load(f32t, xp);
+    let sq = b.fmul(f32t, v, v);
+    b.fadd_into(sum_next, f32t, sum, sq);
+    b.branch(sum_cont);
+
+    b.place_label(sum_cont);
+    b.iadd_into(c1_next, u32t, c, c_l);
+    b.branch(sum_header);
+
+    b.place_label(sum_after);
+    let slot = b.access_chain(scratch_f32_ptr, scratch, &[lid]);
+    b.store(slot, sum);
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+    let mut stride = L / 2;
+    while stride > 0 {
+        let c_stride = b.const_u32(stride);
+        let cond = b.ult(boolean, lid, c_stride);
+        let body_l = b.new_label();
+        let merge_l = b.new_label();
+        b.selection_merge(merge_l);
+        b.branch_conditional(cond, body_l, merge_l);
+        b.place_label(body_l);
+        let a_p = b.access_chain(scratch_f32_ptr, scratch, &[lid]);
+        let a = b.load(f32t, a_p);
+        let hi = b.iadd(u32t, lid, c_stride);
+        let b_p = b.access_chain(scratch_f32_ptr, scratch, &[hi]);
+        let bv = b.load(f32t, b_p);
+        let total = b.fadd(f32t, a, bv);
+        b.store(a_p, total);
+        b.branch(merge_l);
+        b.place_label(merge_l);
+        b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+        stride /= 2;
+    }
+    let zero_p = b.access_chain(scratch_f32_ptr, scratch, &[c0]);
+    let row_sum = b.load(f32t, zero_p);
+    b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
+    let cols_f = b.convert_u_to_f(f32t, cols);
+    let mean = b.fdiv(f32t, row_sum, cols_f);
+    let denom = b.fadd(f32t, mean, eps);
+    let root = b.ext_inst(f32t, glsl, crate::spirv::GLSL_SQRT, &[denom]);
+    let inv = b.fdiv(f32t, one_f, root);
+
+    b.branch(write_header);
+    b.place_label(write_header);
+    let c2v = b.phi(u32t, &[(lid, sum_after), (c2_next, write_cont)]);
+    let more2 = b.ult(boolean, c2v, cols);
+    b.loop_merge(write_after, write_cont);
+    b.branch_conditional(more2, write_body, write_after);
+
+    b.place_label(write_body);
+    let idx2 = b.iadd(u32t, row_base, c2v);
+    let xp2 = b.access_chain(sb_f32_ptr, buf_x, &[c0, idx2]);
+    let v2 = b.load(f32t, xp2);
+    let wp = b.access_chain(sb_f32_ptr, buf_w, &[c0, c2v]);
+    let w = b.load(f32t, wp);
+    let scaled = b.fmul(f32t, v2, inv);
+    let out_v = b.fmul(f32t, scaled, w);
+    let op = b.access_chain(sb_f32_ptr, buf_out, &[c0, idx2]);
+    b.store(op, out_v);
+    b.branch(write_cont);
+
+    b.place_label(write_cont);
+    b.iadd_into(c2_next, u32t, c2v, c_l);
+    b.branch(write_header);
+
+    b.place_label(write_after);
+    b.ret();
+    b.end_function();
+
+    b.entry_point(main, "main", &[wg_var, lid_var]);
+    b.execution_mode_local_size(main, L, 1, 1);
+    b.finish()
+}
+
 fn build_matmul_int(weight_bits: u32) -> Vec<u32> {
     assert!(
         weight_bits == 4 || weight_bits == 8,
@@ -1952,6 +2355,24 @@ mod tests {
         assert_eq!(matmul_f32_kernel(), matmul_f32_kernel());
         assert_ne!(elementwise_add_kernel(), elementwise_add());
         assert_ne!(matmul_f32_kernel(), matmul_f32_tile32());
+    }
+
+    #[test]
+    fn softmax_and_rms_norm_are_well_formed() {
+        let s = softmax_f32();
+        assert_eq!(s[0], MAGIC);
+        assert_eq!(s[1], VERSION_1_3);
+        assert_eq!(s, softmax_f32());
+        let r = rms_norm_f32();
+        assert_eq!(r[0], MAGIC);
+        assert_eq!(r[1], VERSION_1_3);
+        assert_eq!(r, rms_norm_f32());
+        assert_ne!(s, r);
+        // GLSL.std.450 の Exp / Sqrt（OpExtInst）を含む。
+        for w in [&s, &r] {
+            let instructions = parse(w);
+            assert!(instructions.iter().any(|(op, _)| *op == 12));
+        }
     }
 
     #[test]

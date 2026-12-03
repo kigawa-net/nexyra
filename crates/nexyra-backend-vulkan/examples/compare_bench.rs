@@ -107,4 +107,57 @@ fn main() {
             );
         }
     }
+
+    println!("\n== softmax / rms_norm (rows x cols) ==");
+    for (rows, cols) in [
+        (32usize, 64usize),
+        (128, 256),
+        (512, 512),
+        (1024, 1024),
+        (2048, 2048),
+    ] {
+        let n = rows * cols;
+        let x = fill(n, 3);
+        let weight = fill(cols, 4)
+            .iter()
+            .map(|v| v.abs() + 0.5)
+            .collect::<Vec<_>>();
+        let mut out = vec![0.0f32; n];
+        cpu.softmax(&x, &mut out, rows, cols).unwrap();
+        let cpu_softmax = time(10, || cpu.softmax(&x, &mut out, rows, cols).unwrap());
+        cpu.rms_norm(&x, &weight, &mut out, rows, cols, 1e-5)
+            .unwrap();
+        let cpu_rms = time(10, || {
+            cpu.rms_norm(&x, &weight, &mut out, rows, cols, 1e-5)
+                .unwrap()
+        });
+        if let Some(gpu) = &gpu {
+            black_box(gpu.softmax(&x, rows, cols).unwrap());
+            let gpu_softmax = time(10, || {
+                black_box(gpu.softmax(black_box(&x), rows, cols).unwrap());
+            });
+            black_box(gpu.rms_norm(&x, &weight, rows, cols, 1e-5).unwrap());
+            let gpu_rms = time(10, || {
+                black_box(
+                    gpu.rms_norm(black_box(&x), black_box(&weight), rows, cols, 1e-5)
+                        .unwrap(),
+                );
+            });
+            println!(
+                "{rows:>4}x{cols:<4}: softmax cpu {:7.3} ms / gpu {:7.3} ms (x{:.2})  rms cpu {:7.3} ms / gpu {:7.3} ms (x{:.2})",
+                cpu_softmax * 1e3,
+                gpu_softmax * 1e3,
+                cpu_softmax / gpu_softmax,
+                cpu_rms * 1e3,
+                gpu_rms * 1e3,
+                cpu_rms / gpu_rms
+            );
+        } else {
+            println!(
+                "{rows:>4}x{cols:<4}: softmax cpu {:7.3} ms  rms cpu {:7.3} ms",
+                cpu_softmax * 1e3,
+                cpu_rms * 1e3
+            );
+        }
+    }
 }
