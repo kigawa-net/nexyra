@@ -45,6 +45,7 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 | Zero External Dependencies | 外部ライブラリへの依存を排除 |
 | Decentralized | 中央管理ノードを必須としない |
 | Hardware Agnostic | 異なるメーカーの GPU・CPU に対応 |
+| Small GPU First | 4〜8 GB の GPU・integrated GPU・CPU だけでも、分割と量子化で動かす |
 | Modular Architecture | 独立したニューラルモジュール |
 | Dynamic Computation | 動的な計算グラフ |
 | Fault Tolerance | ノード障害への耐性 |
