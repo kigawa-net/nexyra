@@ -91,7 +91,7 @@ L6 に置くと、`router`（モデル層）や `train`（実行層）から見�
 | 領域 | 状態 | 内容 |
 | --- | --- | --- |
 | 単機の学習・推論 | ✅ | Transformer LM、BPE、KV cache、CLI、OpenAI 互換 API |
-| GPU 演算 | ◐ | Vulkan の add / matmul / 融合カーネル、Level Zero と HIP の基盤。CUDA は FFI の骨格のみ。小さい GPU 向けのデバイス配置は `plan_devices` まで実装 |
+| GPU 演算 | ◐ | Vulkan の add / matmul / 融合カーネル、Level Zero と HIP の基盤。CUDA は FFI の骨格のみ。小さい GPU のデバイス配置と実行中の増減は `scheduler` / `runtime` まで実装 |
 | 分散データ並列 | ✅ | 2〜4 ランクの AllReduce、勾配平均、チェックポイント配布 |
 | 分散モジュール並列 | ◐ | 配置計算と Expert のトークン転送。モデル実行への接続は未完了 |
 | 動的計算グラフ | ◐ | Router / MoE / 計算深度の部品。推論・学習の既定経路には未接続 |
@@ -305,7 +305,7 @@ rank 0 のチェックポイントを `broadcast_checkpoint_bytes` で全ラン�
 | Pipeline | ○ | 未実装 |
 | Data | ✅ | `all_reduce_gradients`、`Trainer::run_distributed`、2〜4 ランクで検証 |
 | Tensor | ◐ | `tensor::split` / `concat`、`all_to_all_mesh`。モデルへの適用は未実装 |
-| Device | ◐ | `scheduler::plan_devices`（GPU に収まれば GPU、収まらなければ CPU）。`runtime` への接続は未実装 |
+| Device | ◐ | `scheduler::plan_devices`（GPU に収まれば GPU、収まらなければ CPU）と `runtime` のデバイス台帳・増減。実行層の drain は未実装 |
 
 WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単位の粗粒度分散を
 優先する方針です。現状はこの方針に沿って、データ並列とモジュール配置の部品が先に
@@ -316,8 +316,9 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 | 責務 | 状態 | 実装 |
 | --- | --- | --- |
 | ノードの参加・離脱・ハートビート | ✅ | `mesh::Membership`。時刻は呼び出し側がミリ秒で渡す |
-| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名）は手動設定。自動検出は未実装 |
+| 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名）は手動設定。GPU の VRAM と ID は `runtime` のデバイス台帳に手動登録。自動検出は未実装 |
 | モジュール配置とレプリケーション | ✅ | `scheduler::plan`。置けない場合は部分配置を返さずエラー |
+| GPU の増減 | ◐ | `runtime::attach_gpu` / `detach_gpu` / `replan_devices` が台帳を更新し、`DeviceChange` の差分を返す。実行層が差分を適用する drain は未実装 |
 | トポロジ把握と経路選択 | ◐ | `Topology` と `LatencyTable`。経路選択は未実装 |
 | 計算グラフのスケジューリング | ○ | モジュール配置のみ。グラフのノードをノードへ割り当てる仕組みは未実装 |
 | 障害検出と再スケジューリング | ◐ | `Membership::prune` + `Runtime::handle_expired`。タイマーとネットワーク監視は呼び出し側 |
@@ -463,7 +464,7 @@ client
 | 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli` |
 | 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer` |
 | 3 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする | 大 | `nexyra-backend-vulkan`, `nexyra-cli` |
-| 4 | VRAM 検出と `plan_devices` の `runtime` 接続 | 大 | `nexyra-mesh`, `nexyra-protocol`, `nexyra-scheduler`, `nexyra-runtime` |
+| 4 | VRAM 検出とデバイス情報の `mesh` / `protocol` 接続（`runtime` の増減は実装済み） | 大 | `nexyra-mesh`, `nexyra-protocol`, `nexyra-scheduler`, `nexyra-runtime` |
 | 5 | 勾配バケットと AllReduce のオーバーラップ | 大 | `nexyra-train`, `nexyra-collective` |
 | 6 | 帯域・負荷を考慮した配置とレプリカ | 中 | `nexyra-scheduler`, `nexyra-runtime` |
 | 7 | Pipeline 並列（WAN 向け） | 中 | `nexyra-train`, `nexyra-infer`, `nexyra-protocol` |
@@ -506,13 +507,15 @@ client
 
 - `Capabilities` に GPU の VRAM と種類（discrete / integrated）を追加する。
 - `scheduler` にデバイス単位の配置（`DeviceCapacity` / `DevicePlacement` / `plan_devices`）を追加する。
+- 1 ノードに複数の GPU を許可し、GPU は安定した ID で識別する。
 - モジュールが GPU に収まれば GPU、収まらなければ同じノードの CPU、それも無理なら他ノードへ置く。
 - GPU は「収まる中で最も小さい空き」を選び、大きい GPU を温存する。
 - 量子化・分割を先に検討し、それでも収まらない場合だけエラーにする。
 
 `plan_devices` は実装済みで、4 GB の GPU に 3 GB のモジュールを置き、残り 2 GB の
-モジュールを CPU へ逃がす組合せをテストしています。`Capabilities` の VRAM 追加と
-`runtime` への接続は未実装です。
+モジュールを CPU へ逃がす組合せと、1 ノード 2 枚の GPU を使い分ける組合せを
+テストしています。`runtime` のデバイス台帳と実行中の増減も実装済みです。
+`Capabilities` の VRAM 追加、`mesh` / `protocol` での伝達、VRAM の自動検出は未実装です。
 
 ### 8.3 推論
 
@@ -539,13 +542,47 @@ client
 - デバイス初期化に失敗したら CPU へフォールバックし、起動自体は失敗させない。
 - OOM 時は「batch 縮小 → KV cache 縮小 → CPU オフロード → 別ノード」の順で試す。
 
-### 8.6 受け入れ条件
+### 8.6 実行中の GPU 増減
+
+GPU は起動時に固定せず、実行中に増減できるものとして扱います。方針は
+[0007](decisions/0007-hot-gpu.md) に記録しています。
+
+- `runtime` がノードごとのデバイス台帳（GPU の ID・名前・VRAM、CPU メモリ）を持つ。
+- GPU の増減は `attach_gpu` / `detach_gpu` で台帳に反映し、その場で `plan_devices` を
+  やり直す。新しい配置が成立しない操作は、台帳も配置も変えずにエラーにする。
+- 再配置の結果は `DeviceUpdate` として、旧配置との差分（`DeviceChange::Added` /
+  `Removed`）を返す。実行層は追加分を起動し、削除分を drain してから止める。
+- 減設は「drain → `detach_gpu` → 再配置」の順。`detach_gpu` が成功してから物理的に外す。
+- 増設は「`attach_gpu` → 再配置 → 起動」の順。既存のレプリカは維持し、差分だけ動かす。
+- GPU の ID は増減しても変わらない。1 枚外しただけで後続の GPU の配置が
+  「移動」に見えることはない。
+- ノードの離脱・期限切れはデバイス台帳からも外し、`handle_device_leave` /
+  `handle_device_expired` で再配置する。
+
+```text
+attach_gpu(node, gpu)
+  -> 台帳に追加
+  -> plan_devices
+  -> 成功: 台帳と配置を更新、DeviceChange を返す
+  -> 失敗: 何も変えずエラー
+
+detach_gpu(node, gpu_id)
+  -> 対象を除いた台帳で plan_devices
+  -> 成功: 台帳と配置を更新、DeviceChange を返す（呼び出し側が drain 済みであること）
+  -> 失敗: 何も変えずエラー（代替容量を先に用意する）
+```
+
+### 8.7 受け入れ条件
 
 - 4 GB の GPU で、収まるモジュールを GPU、収まらないモジュールを CPU に置いて起動できる。
 - 小さい GPU と大きい GPU が混在するクラスタで、`plan_devices` が決定的に配置を返す。
 - VRAM 不足時に batch または KV cache を縮小して生成を継続できる。
 - OOM でプロセスが異常終了しない。
 - 同じモデルを CPU 単機で動かした場合より、小さい GPU を使った方が tokens/sec が高い。
+- 実行中に GPU を 1 枚追加すると、再起動なしで新しい配置に切り替わり、スループットが上がる。
+- 実行中に GPU を 1 枚取り外しても、drain したレプリカ以外は動き続け、リクエストを落とさない。
+- 代替容量が無い状態で GPU を取り外そうとすると、`detach_gpu` がエラーを返し、
+  既存の配置と台帳が変わらない。
 
 ## 9. 設計上の負債と次の判断
 
@@ -567,9 +604,12 @@ client
 9. **クレート冒頭コメントの追随**: `nexyra-infer` の「投機的デコード」、
    `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
    `docs/crates.md` はこの見直しで更新済み。
-10. **小さい GPU の接続**: `plan_devices` は実装済みだが、`Capabilities` に VRAM がなく、
-    `runtime` もデバイス単位の配置を使っていない。`mesh` / `protocol` / `runtime` への
-    接続と、GPU 側の INT8 / INT4 カーネルが必要。
+10. **小さい GPU の接続**: `plan_devices` と `runtime` のデバイス台帳・増減は実装済みだが、
+    `Capabilities` に VRAM がなく、`mesh` / `protocol` でデバイス情報を伝達していない。
+    VRAM の自動検出と、GPU 側の INT8 / INT4 カーネルが必要。
+11. **GPU 増減の実行層**: `runtime` は `DeviceChange` まで返すが、実行層が drain して
+    差分を適用する仕組みは未接続。in-flight リクエストの完了待ち、drain のタイムアウト、
+    追加 GPU のウォームアップを決める必要がある。
 
 ## 10. 決定事項
 
@@ -581,3 +621,4 @@ client
 - [0004 分散基盤を横断レイヤーとして扱う](decisions/0004-distributed-substrate.md)
 - [0005 分散とスループットを第一優先にする](decisions/0005-throughput-first.md)
 - [0006 小さい GPU を一級市民にする](decisions/0006-small-gpu.md)
+- [0007 実行中に GPU を増減する](decisions/0007-hot-gpu.md)

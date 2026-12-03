@@ -205,6 +205,8 @@
   近いノードへ置く。WAN の地理分散の土台）
 - ランタイムの再計画（ノード離脱・期限切れで配置を計算し直し、失敗時は旧配置を保持。
   `nexyra-runtime`）
+- デバイス台帳と GPU の増減（`attach_gpu` / `detach_gpu` / `replan_devices`。1 ノード複数 GPU、
+  安定した GPU ID、旧配置との `DeviceChange` 差分。`nexyra-runtime`）
 - 並行実行（`runtime::run_parallel`。固定ワーカーで独立ジョブを実行し提出順に結果を返す）
 - リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
   `nexyra-collective`）と、TCP 上の `FrameLink`（2 ランクの AllReduce を実機で検証）
@@ -357,12 +359,12 @@ Phase 7 / 8 の完了条件とは別に、スループットを主指標とし�
 | 1 | API の直列化解除と continuous batching | batch 8 の tokens/sec が batch 1 の 3 倍以上（単機） |
 | 2 | `forward_step_batch` と KV cache プール | 複数系列の生成が個別生成と一致し、バッチ稼働率を計測できる |
 | 3 | Vulkan の `Backend` 接続（Level Zero と選択可能に） | CLI / API からバックエンドを選択でき、CPU と数値一致 |
-| 4 | VRAM 検出と `plan_devices` の `runtime` 接続 | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
+| 4 | VRAM 検出とデバイス情報の `mesh` / `protocol` 接続（`runtime` の増減は実装済み） | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
 | 5 | 勾配バケットと AllReduce オーバーラップ | 4 ランクでスケーリング効率 70% 以上 |
 | 6 | 帯域・負荷を考慮した配置 | レプリカ数と帯域を入力にした配置をテストで検証 |
 | 7 | Pipeline 並列（WAN） | 2 ランクで計算と転送がオーバーラップする |
 | 8 | 転送時圧縮・量子化 | 精度予算内で転送量が削減される |
-| 9 | 自動復旧・エラスティック増減 | ノード離脱から自動再開までの時間を計測 |
+| 9 | 自動復旧・エラスティック増減（GPU の増減は `runtime` まで実装済み） | ノード離脱から自動再開までの時間、GPU 増減で落としたリクエスト数を計測 |
 
 数値目標は暫定で、`benchmarks/` の実測に合わせて更新します。
 
