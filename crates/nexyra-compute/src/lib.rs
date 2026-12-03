@@ -12,7 +12,7 @@
 
 use core::fmt;
 
-use nexyra_core::Result;
+use nexyra_core::{Error, Result};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-compute";
@@ -174,4 +174,91 @@ pub trait Backend: Send + Sync {
         cols: usize,
         eps: f32,
     ) -> Result<()>;
+}
+
+/// 量子化行列積の実行先。
+///
+/// INT8 活性と INT8 / INT4 重みの積和を i32 で返す。スケールは掛けない。
+/// CPU と GPU のバックエンドが同じ形で実装でき、量子化線形層から使う。
+pub trait QuantizedMatmul: Send + Sync {
+    /// `x[m, k]`（INT8）× `w[n, k]`（INT8）→ `[m, n]`（i32）。
+    fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>>;
+
+    /// `x[m, k]`（INT8）× `w[n, k]`（INT4、2 値パック）→ `[m, n]`（i32）。
+    ///
+    /// 重みは下位ニブルが先。`w.len()` は `n * k` の要素数に対するパック長
+    /// `(n * k).div_ceil(2)` でなければならない。
+    fn matmul_i4_packed(
+        &self,
+        x: &[i8],
+        w: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>>;
+}
+
+/// 量子化行列積の CPU 参照実装。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpuQuantizedMatmul;
+
+impl QuantizedMatmul for CpuQuantizedMatmul {
+    fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        if x.len() != mk || w.len() != kn {
+            return Err(Error::shape(format!(
+                "quant matmul: expected x.len()={mk}, w.len()={kn}, got {} and {}",
+                x.len(),
+                w.len()
+            )));
+        }
+        let mut out = vec![0i32; m * n];
+        for t in 0..m {
+            for r in 0..n {
+                let mut acc = 0i32;
+                for c in 0..k {
+                    acc += i32::from(x[t * k + c]) * i32::from(w[r * k + c]);
+                }
+                out[t * n + r] = acc;
+            }
+        }
+        Ok(out)
+    }
+
+    fn matmul_i4_packed(
+        &self,
+        x: &[i8],
+        w: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        if x.len() != mk || w.len() != kn.div_ceil(2) {
+            return Err(Error::shape(format!(
+                "quant matmul: expected x.len()={mk}, w.len()={}, got {} and {}",
+                kn.div_ceil(2),
+                x.len(),
+                w.len()
+            )));
+        }
+        let mut out = vec![0i32; m * n];
+        for t in 0..m {
+            for r in 0..n {
+                let mut acc = 0i32;
+                for c in 0..k {
+                    acc += i32::from(x[t * k + c]) * i32::from(unpack_i4(w, r * k + c));
+                }
+                out[t * n + r] = acc;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn unpack_i4(data: &[u8], index: usize) -> i8 {
+    let nibble = (data[index / 2] >> ((index % 2) * 4)) & 0x0f;
+    ((nibble << 4) as i8) >> 4
 }

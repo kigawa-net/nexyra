@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | `nexyra-core` | 共通型・エラー・識別子・バージョン情報 | なし | 1 |
 | `nexyra-memory` | ホストアロケータ・メモリプール | core | 1 |
-| `nexyra-compute` | バックエンド抽象（Device・Buffer・Queue） | core | 1 |
+| `nexyra-compute` | バックエンド抽象（Device・Buffer・Queue）・量子化行列積 `QuantizedMatmul` | core | 1 |
 | `nexyra-kernel` | カーネル記述・SPIR-V 組み立て・起動設定 | core | 1 |
 
 ## テンソルと自動微分
@@ -28,9 +28,9 @@
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention・TransformerBlock・量子化線形層 | core, tensor, graph, memory, compute, autograd | 3 |
+| `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention・TransformerBlock・量子化線形層（`forward_with`） | core, tensor, graph, memory, compute, autograd | 3 |
 | `nexyra-router` | Router・MoE・計算深度・Expert 配置とトークン転送・整合性損失 | core, neural, graph, compute, tensor, protocol | 6 |
-| `nexyra-lm` | backbone と LM head、KV cache、batch forward | core, tensor, neural, tokenizer, compute, autograd | 3 |
+| `nexyra-lm` | backbone と LM head、KV cache、batch forward、量子化 Transformer（`forward_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
 | `nexyra-optimizer` | SGD・AdamW・勾配クリップ・学習率スケジュール | core, tensor, autograd | 2 |
 
 ## 学習と推論

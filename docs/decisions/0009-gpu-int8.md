@@ -28,9 +28,13 @@
 
 - `nexyra-kernel`: `matmul_i8_i32` / `matmul_i4_i32`（SPIR-V）と、整数型・シフト・除算・
   ビットキャストのビルダー API（実装済み）。
-- `nexyra-backend-vulkan`: `VulkanBackend::matmul_i8` / `matmul_i4`（実装済み）。
-  CPU 参照実装との一致テストを、列数がパック境界の倍数でない形や 0 次元も含めて追加した。
-- 未実装: タイル化による高速化、Level Zero / HIP の INT8 / INT4、推論経路への接続。
+- `nexyra-backend-vulkan`: `VulkanBackend::matmul_i8` / `matmul_i4` / `matmul_i4_packed`
+  （実装済み）。CPU 参照実装との一致テストを、列数がパック境界の倍数でない形や
+  0 次元も含めて追加した。
+- `nexyra-compute` の `QuantizedMatmul` と `CpuQuantizedMatmul`、それを実装した
+  `CpuBackend` / `VulkanBackend`（実装済み）。`QuantizedLinear::forward_with` と
+  `QuantizedTransformerLm::forward_with` から GPU を使える。
+- 未実装: タイル化による高速化、Level Zero / HIP の INT8 / INT4。
 - `benchmarks/` に INT8 と f32 のスループット・VRAM 比較を追加する。
 
 ## 検討した代替案

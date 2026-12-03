@@ -21,3 +21,4 @@ nexyra-autograd.workspace = true
 
 [dev-dependencies]
 nexyra-backend-cpu.workspace = true
+nexyra-backend-vulkan.workspace = true

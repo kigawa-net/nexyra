@@ -5,6 +5,7 @@
 //! RMSNorm・softmax・残差は `f32` のまま計算する。勾配は扱わない。
 
 use nexyra_autograd::Graph;
+use nexyra_compute::{CpuQuantizedMatmul, QuantizedMatmul};
 use nexyra_core::{Error, Result};
 use nexyra_neural::{Attention, Linear, QuantizedLinear, RmsNorm};
 
@@ -125,6 +126,13 @@ impl QuantizedTransformerLm {
 
     /// `tokens` → logits `[tokens.len(), vocab_size]`。推論のみ。
     pub fn forward(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_with(tokens, &CpuQuantizedMatmul)
+    }
+
+    /// 指定したバックエンドで [`QuantizedTransformerLm::forward`] を実行する。
+    ///
+    /// `exec` は [`nexyra_compute::QuantizedMatmul`] を実装した CPU / GPU バックエンド。
+    pub fn forward_with(&self, tokens: &[u32], exec: &dyn QuantizedMatmul) -> Result<Vec<f32>> {
         if tokens.is_empty() || tokens.len() > self.config.max_seq_len {
             return Err(Error::invalid_argument(format!(
                 "QuantizedTransformerLm: sequence length {} must be in 1..={}",
@@ -151,19 +159,19 @@ impl QuantizedTransformerLm {
         }
         for block in &self.blocks {
             let n1 = rms_norm(&x, &block.norm1, seq, hidden, eps);
-            let a = attention_forward(&block.attn, &n1, seq, hidden)?;
+            let a = attention_forward(&block.attn, &n1, seq, hidden, exec)?;
             for (v, a) in x.iter_mut().zip(a.iter()) {
                 *v += a;
             }
             let n2 = rms_norm(&x, &block.norm2, seq, hidden, eps);
-            let f = ff_forward(&block.ff, &n2, seq)?;
+            let f = ff_forward(&block.ff, &n2, seq, exec)?;
             for (v, f) in x.iter_mut().zip(f.iter()) {
                 *v += f;
             }
         }
         let x = rms_norm(&x, &self.final_norm, seq, hidden, eps);
         match &self.head {
-            Some(head) => head.forward(&x, seq),
+            Some(head) => head.forward_with(&x, seq, exec),
             None => matmul_bt(&x, &self.embedding, seq, hidden, self.config.vocab_size),
         }
     }
@@ -187,14 +195,15 @@ fn attention_forward(
     x: &[f32],
     seq: usize,
     hidden: usize,
+    exec: &dyn QuantizedMatmul,
 ) -> Result<Vec<f32>> {
     let hd = attn.head_dim;
     let inv_sqrt = 1.0 / (hd as f32).sqrt();
     let mut out = vec![0.0; seq * hidden];
     for head in &attn.heads {
-        let q = head.q.forward(x, seq)?;
-        let k = head.k.forward(x, seq)?;
-        let v = head.v.forward(x, seq)?;
+        let q = head.q.forward_with(x, seq, exec)?;
+        let k = head.k.forward_with(x, seq, exec)?;
+        let v = head.v.forward_with(x, seq, exec)?;
         let mut scores = vec![0.0f32; seq * seq];
         for i in 0..seq {
             for j in 0..seq {
@@ -220,7 +229,7 @@ fn attention_forward(
                 ctx[i * hd + d] = acc;
             }
         }
-        let o = head.o.forward(&ctx, seq)?;
+        let o = head.o.forward_with(&ctx, seq, exec)?;
         for (dst, src) in out.iter_mut().zip(o.iter()) {
             *dst += src;
         }
@@ -247,12 +256,17 @@ fn softmax_rows(scores: &mut [f32], rows: usize) {
     }
 }
 
-fn ff_forward(ff: &QuantizedFeedForward, x: &[f32], seq: usize) -> Result<Vec<f32>> {
-    let mut h = ff.up.forward(x, seq)?;
+fn ff_forward(
+    ff: &QuantizedFeedForward,
+    x: &[f32],
+    seq: usize,
+    exec: &dyn QuantizedMatmul,
+) -> Result<Vec<f32>> {
+    let mut h = ff.up.forward_with(x, seq, exec)?;
     for v in h.iter_mut() {
         *v = *v / (1.0 + (-*v).exp());
     }
-    ff.down.forward(&h, seq)
+    ff.down.forward_with(&h, seq, exec)
 }
 
 /// `a[m, k]` と `b[n, k]` の転置積 `[m, n]`。
@@ -274,6 +288,7 @@ fn matmul_bt(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f
 mod tests {
     use super::*;
     use nexyra_backend_cpu::CpuBackend;
+    use nexyra_backend_vulkan::VulkanBackend;
 
     fn build(tie: bool) -> (Graph, TransformerLm, LmConfig) {
         let mut graph = Graph::new();
@@ -304,6 +319,39 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff < 0.3, "max diff {max_diff}");
         assert_eq!(q.config().vocab_size, config.vocab_size);
+    }
+
+    #[test]
+    fn quantized_forward_with_cpu_matches_forward() {
+        let (graph, model, _config) = build(false);
+        let tokens = [1u32, 3, 2, 5];
+        let q = model.quantize(&graph).unwrap();
+        let be = CpuBackend::new();
+        assert_eq!(
+            q.forward(&tokens).unwrap(),
+            q.forward_with(&tokens, &be).unwrap()
+        );
+    }
+
+    #[test]
+    fn quantized_forward_with_vulkan_matches_cpu() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let (graph, model, _config) = build(false);
+        let tokens = [1u32, 3, 2, 5];
+        let q = model.quantize(&graph).unwrap();
+        let cpu = q.forward(&tokens).unwrap();
+        let gpu = q
+            .forward_with(&tokens, &VulkanBackend::new().unwrap())
+            .unwrap();
+        assert_eq!(cpu.len(), gpu.len());
+        let max_diff = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "max diff {max_diff}");
     }
 
     #[test]
