@@ -124,6 +124,47 @@ impl LmCache {
     }
 }
 
+/// バッチ推論用の KV cache（系列ごとに [`LayerCache`] を持つ）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LmBatchCache {
+    /// `layers[layer][sequence]`。
+    pub layers: Vec<Vec<LayerCache>>,
+    /// 系列ごとのキャッシュ済みトークン数。
+    pub lens: Vec<usize>,
+}
+
+impl LmBatchCache {
+    /// バッチ内の系列数。
+    pub fn batch(&self) -> usize {
+        self.lens.len()
+    }
+
+    /// 系列が無いか。
+    pub fn is_empty(&self) -> bool {
+        self.lens.is_empty()
+    }
+
+    /// 系列ごとのキャッシュ長。
+    pub fn positions(&self) -> &[usize] {
+        &self.lens
+    }
+
+    /// 全系列のキャッシュを空に戻す。
+    pub fn reset(&mut self) {
+        self.lens.fill(0);
+        for layer in &mut self.layers {
+            for cache in layer {
+                cache.len = 0;
+                for head in &mut cache.heads {
+                    head.k.clear();
+                    head.v.clear();
+                    head.len = 0;
+                }
+            }
+        }
+    }
+}
+
 /// decoder-only Transformer 言語モデル。
 #[derive(Debug, Clone)]
 pub struct TransformerLm {
@@ -405,6 +446,122 @@ impl TransformerLm {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// バッチ KV cache を使い、各系列 1 トークンずつをまとめて処理する。
+    ///
+    /// `tokens` は系列数と同じ長さで、各要素がその系列の次のトークン。
+    /// 位置は `cache.lens[s]` から続く。`max_seq_len` を超える場合はエラーで、
+    /// キャッシュは変更されない。
+    pub fn forward_step_batch(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        tokens: &[u32],
+        cache: &mut LmBatchCache,
+    ) -> Result<NodeId> {
+        let batch = tokens.len();
+        if batch == 0
+            || cache.lens.len() != batch
+            || cache.layers.len() != self.blocks.len()
+            || cache.layers.iter().any(|layer| layer.len() != batch)
+        {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: batch {batch} and cache (batch {}, layers {}) do not match",
+                cache.lens.len(),
+                cache.layers.len()
+            )));
+        }
+        if cache
+            .lens
+            .iter()
+            .any(|&len| len + 1 > self.config.max_seq_len)
+        {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: step after cache must total <= {}",
+                self.config.max_seq_len
+            )));
+        }
+        for (sequence, &len) in cache.lens.iter().enumerate() {
+            if cache.layers.iter().any(|layer| layer[sequence].len != len) {
+                return Err(Error::invalid_argument(
+                    "TransformerLm: inconsistent batch cache",
+                ));
+            }
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+
+        let start = cache.lens.clone();
+        let saved: Vec<Vec<Vec<(usize, usize, usize)>>> = cache
+            .layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .iter()
+                    .map(|c| {
+                        c.heads
+                            .iter()
+                            .map(|h| (h.len, h.k.len(), h.v.len()))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut x = self.embedding.forward(graph, be, tokens)?;
+        let result = (|| -> Result<NodeId> {
+            for (b, lc) in self.blocks.iter().zip(cache.layers.iter_mut()) {
+                x = b.forward_step_batch(graph, be, x, lc, &start)?;
+            }
+            let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+            match &self.head {
+                Some(head) => head.forward(graph, be, x),
+                None => {
+                    let wt = graph.transpose(be, self.embedding_table())?;
+                    graph.matmul(be, x, wt)
+                }
+            }
+        })();
+        match result {
+            Ok(out) => {
+                for len in &mut cache.lens {
+                    *len += 1;
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                for (layer, saved_layer) in cache.layers.iter_mut().zip(&saved) {
+                    for (sequence, (c, heads)) in layer.iter_mut().zip(saved_layer).enumerate() {
+                        c.len = start[sequence];
+                        for (head, &(len, k_len, v_len)) in c.heads.iter_mut().zip(heads) {
+                            head.len = len;
+                            head.k.truncate(k_len);
+                            head.v.truncate(v_len);
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 空のバッチ KV cache を作る。
+    pub fn new_batch_cache(&self, batch: usize) -> LmBatchCache {
+        LmBatchCache {
+            layers: self
+                .blocks
+                .iter()
+                .map(|b| (0..batch).map(|_| b.new_cache()).collect())
+                .collect(),
+            lens: vec![0; batch],
         }
     }
 

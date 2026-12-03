@@ -669,6 +669,145 @@ impl Attention {
         cache.len += t;
         Ok(out)
     }
+
+    /// 系列ごとの KV cache を使い、各系列 1 トークンずつをまとめて処理する。
+    ///
+    /// `x_new` は `[batch, hidden]`、`caches[s]` は系列 `s` のキャッシュで
+    /// `caches[s].len == start_positions[s]` を満たすこと。射影は全系列まとめて
+    /// 計算し、注意だけ系列ごとに過去の K/V を連結して計算する。
+    pub fn forward_step_batch(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x_new: NodeId,
+        caches: &mut [LayerCache],
+        start_positions: &[usize],
+    ) -> Result<NodeId> {
+        let batch = caches.len();
+        if batch == 0 || start_positions.len() != batch {
+            return Err(Error::invalid_argument(format!(
+                "Attention: batch {batch} and start_positions {} must match and be non-zero",
+                start_positions.len()
+            )));
+        }
+        match graph.value(x_new)?.shape().dims() {
+            &[rows, _] if rows == batch => {}
+            d => {
+                return Err(Error::shape(format!(
+                    "Attention: expected [{batch}, hidden], got {d:?}"
+                )))
+            }
+        }
+        for (cache, &start) in caches.iter().zip(start_positions) {
+            if cache.len != start || cache.heads.len() != self.num_heads {
+                return Err(Error::invalid_argument(format!(
+                    "Attention: start_pos {start} must equal cache.len {} (heads {}/{})",
+                    cache.len,
+                    cache.heads.len(),
+                    self.num_heads
+                )));
+            }
+        }
+        let hd = self.head_dim;
+        let inv_sqrt = 1.0 / (hd as f32).sqrt();
+        let saved: Vec<Vec<(usize, usize, usize)>> = caches
+            .iter()
+            .map(|cache| {
+                cache
+                    .heads
+                    .iter()
+                    .map(|head| (head.len, head.k.len(), head.v.len()))
+                    .collect()
+            })
+            .collect();
+        let result = (|| -> Result<NodeId> {
+            let mut acc: Option<NodeId> = None;
+            for (head_index, head) in self.heads.iter().enumerate() {
+                let q = head.wq.forward(graph, be, x_new)?;
+                let k = head.wk.forward(graph, be, x_new)?;
+                let v = head.wv.forward(graph, be, x_new)?;
+                let qv = graph.value(q)?.to_vec();
+                let kv = graph.value(k)?.to_vec();
+                let vv = graph.value(v)?.to_vec();
+                let mut ctx = vec![0.0f32; batch * hd];
+                for s in 0..batch {
+                    let start = start_positions[s];
+                    let head_cache = &mut caches[s].heads[head_index];
+                    if head_cache.len != start
+                        || head_cache.k.len() != start * hd
+                        || head_cache.v.len() != start * hd
+                    {
+                        return Err(Error::invalid_argument(
+                            "Attention: inconsistent head cache",
+                        ));
+                    }
+                    head_cache.k.extend_from_slice(&kv[s * hd..(s + 1) * hd]);
+                    head_cache.v.extend_from_slice(&vv[s * hd..(s + 1) * hd]);
+                    head_cache.len += 1;
+                    let total = start + 1;
+                    let mut probs = vec![0.0f32; total];
+                    let mut max = f32::NEG_INFINITY;
+                    for (j, prob) in probs.iter_mut().enumerate() {
+                        let mut dot = 0.0f32;
+                        for d in 0..hd {
+                            dot += qv[s * hd + d] * head_cache.k[j * hd + d];
+                        }
+                        let score = dot * inv_sqrt;
+                        *prob = score;
+                        if score > max {
+                            max = score;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for p in &mut probs {
+                        *p = (*p - max).exp();
+                        sum += *p;
+                    }
+                    if sum > 0.0 {
+                        for p in &mut probs {
+                            *p /= sum;
+                        }
+                    }
+                    for d in 0..hd {
+                        let mut value = 0.0f32;
+                        for (j, &prob) in probs.iter().enumerate() {
+                            value += prob * head_cache.v[j * hd + d];
+                        }
+                        ctx[s * hd + d] = value;
+                    }
+                }
+                let ctx_node = graph.leaf(tensor(&[batch, hd], ctx)?, false);
+                let out = head.wo.forward(graph, be, ctx_node)?;
+                acc = Some(match acc {
+                    None => out,
+                    Some(prev) => graph.add(be, prev, out)?,
+                });
+            }
+            let sum = acc.ok_or_else(|| Error::invalid_argument("Attention: no heads"))?;
+            graph.broadcast_add(be, sum, self.out_bias)
+        })();
+        match result {
+            Ok(out) => {
+                for (cache, &start) in caches.iter_mut().zip(start_positions) {
+                    cache.len = start + 1;
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                for (cache, (lens, &start)) in
+                    caches.iter_mut().zip(saved.iter().zip(start_positions))
+                {
+                    cache.len = start;
+                    for (head, &(len, k_len, v_len)) in cache.heads.iter_mut().zip(lens) {
+                        head.len = len;
+                        head.k.truncate(k_len);
+                        head.v.truncate(v_len);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// pre-norm の Transformer ブロック。
@@ -772,6 +911,25 @@ impl TransformerBlock {
             .attn
             .forward_batched_lengths(graph, be, n1, batch, max_len, lengths)?;
         let x = graph.add(be, x, a)?;
+        let n2 = self.norm2.forward(graph, be, x)?;
+        let f = self.ff.forward(graph, be, n2)?;
+        graph.add(be, x, f)
+    }
+
+    /// 系列ごとの KV cache を使ったバッチステップ。`x_new[batch, hidden]` → 同形状。
+    pub fn forward_step_batch(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x_new: NodeId,
+        caches: &mut [LayerCache],
+        start_positions: &[usize],
+    ) -> Result<NodeId> {
+        let n1 = self.norm1.forward(graph, be, x_new)?;
+        let a = self
+            .attn
+            .forward_step_batch(graph, be, n1, caches, start_positions)?;
+        let x = graph.add(be, x_new, a)?;
         let n2 = self.norm2.forward(graph, be, x)?;
         let f = self.ff.forward(graph, be, n2)?;
         graph.add(be, x, f)
