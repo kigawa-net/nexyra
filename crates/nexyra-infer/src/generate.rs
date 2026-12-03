@@ -354,6 +354,248 @@ impl CachedBatchGenerator {
     }
 }
 
+/// バッチ推論に投入する 1 リクエスト。
+#[derive(Debug, Clone)]
+pub struct BatchRequest {
+    /// 呼び出し側の識別子。
+    pub id: u64,
+    /// プロンプト。
+    pub prompt: Vec<u32>,
+    /// 系列ごとのサンプラ。
+    pub sampler: Sampler,
+    /// 生成する最大トークン数（プロンプトを含まない）。
+    pub max_new_tokens: usize,
+    /// 終端トークン。
+    pub eos_token: Option<u32>,
+    /// eos で止めるか。
+    pub stop_on_eos: bool,
+}
+
+impl BatchRequest {
+    /// eos なし・`max_new_tokens` 指定で作る。
+    pub fn new(id: u64, prompt: Vec<u32>, sampler: Sampler, max_new_tokens: usize) -> Self {
+        Self {
+            id,
+            prompt,
+            sampler,
+            max_new_tokens,
+            eos_token: None,
+            stop_on_eos: true,
+        }
+    }
+}
+
+/// バッチ実行の 1 ステップで起きたこと。
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchEvent {
+    /// 系列 `id` がトークンを 1 個生成した。
+    Token {
+        /// リクエスト ID。
+        id: u64,
+        /// 生成したトークン。
+        token: u32,
+    },
+    /// 系列 `id` が完了した。`tokens` はプロンプトを含む全トークン。
+    Finished {
+        /// リクエスト ID。
+        id: u64,
+        /// プロンプトを含む全トークン。
+        tokens: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Active {
+    id: u64,
+    tokens: Vec<u32>,
+    sampler: Sampler,
+    logits: Vec<f32>,
+    generated: usize,
+    max_new: usize,
+    eos: Option<u32>,
+    stop_on_eos: bool,
+}
+
+/// 途中でリクエストを追加できる簡易 continuous batching 実行器。
+///
+/// `step` の境界で待ち行列から受付し、系列ごとに 1 トークンずつ進める。
+/// 完了した系列は cache から取り除き、空いた枠に次のリクエストを入れる。
+/// KV cache のブロック再利用はまだ行わない。
+pub struct BatchRunner {
+    fixed_len: usize,
+    max_batch: usize,
+    vocab_size: usize,
+    max_seq_len: usize,
+    pending: std::collections::VecDeque<BatchRequest>,
+    active: Vec<Active>,
+    cache: LmBatchCache,
+}
+
+impl BatchRunner {
+    /// 空の実行器を作る。`max_batch` は同時に走らせる系列数の上限。
+    pub fn new(graph: &Graph, lm: &TransformerLm, max_batch: usize) -> Result<Self> {
+        if max_batch == 0 {
+            return Err(Error::invalid_argument(
+                "BatchRunner: max_batch must be > 0",
+            ));
+        }
+        let cfg = lm.config();
+        Ok(Self {
+            fixed_len: graph.len(),
+            max_batch,
+            vocab_size: cfg.vocab_size,
+            max_seq_len: cfg.max_seq_len,
+            pending: std::collections::VecDeque::new(),
+            active: Vec::new(),
+            cache: lm.new_batch_cache(0),
+        })
+    }
+
+    /// 記録済みのパラメータ葉の数。
+    pub fn fixed_len(&self) -> usize {
+        self.fixed_len
+    }
+
+    /// 同時実行数の上限。
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    /// 実行中の系列数。
+    pub fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    /// 待ち行列の長さ。
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 実行中も待ちも無いか。
+    pub fn is_idle(&self) -> bool {
+        self.active.is_empty() && self.pending.is_empty()
+    }
+
+    /// リクエストを待ち行列に積む。入力の妥当性はここで検査する。
+    pub fn submit(&mut self, request: BatchRequest) -> Result<()> {
+        if request.prompt.is_empty() || request.prompt.len() > self.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "BatchRunner: prompt length {} must be in 1..={}",
+                request.prompt.len(),
+                self.max_seq_len
+            )));
+        }
+        if request.max_new_tokens == 0 {
+            return Err(Error::invalid_argument(
+                "BatchRunner: max_new_tokens must be > 0",
+            ));
+        }
+        if let Some(&t) = request
+            .prompt
+            .iter()
+            .find(|&&t| t as usize >= self.vocab_size)
+        {
+            return Err(Error::invalid_argument(format!(
+                "BatchRunner: prompt token {t} >= vocab_size {}",
+                self.vocab_size
+            )));
+        }
+        self.pending.push_back(request);
+        Ok(())
+    }
+
+    /// 空き枠に待ち行列から詰め、全系列を 1 トークンずつ進める。
+    pub fn step(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+    ) -> Result<Vec<BatchEvent>> {
+        let vocab = self.vocab_size;
+        while self.active.len() < self.max_batch {
+            let Some(mut request) = self.pending.pop_front() else {
+                break;
+            };
+            graph.truncate(self.fixed_len);
+            let mut cache = lm.new_cache();
+            let node = lm.forward_step(graph, be, &request.prompt, &mut cache)?;
+            let all = graph.value(node)?.to_vec();
+            let start = (request.prompt.len() - 1) * vocab;
+            let logits = all[start..start + vocab].to_vec();
+            request.sampler.observe(&request.prompt);
+            let prompt_len = request.prompt.len();
+            let tokens = std::mem::take(&mut request.prompt);
+            self.cache.push(cache.layers, prompt_len)?;
+            self.active.push(Active {
+                id: request.id,
+                tokens,
+                sampler: request.sampler,
+                logits,
+                generated: 0,
+                max_new: request.max_new_tokens,
+                eos: request.eos_token,
+                stop_on_eos: request.stop_on_eos,
+            });
+        }
+        graph.truncate(self.fixed_len);
+        if self.active.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut events = Vec::new();
+        let mut finished = Vec::new();
+        let mut keep = Vec::new();
+        let mut step_tokens = Vec::new();
+        for (pos, sequence) in self.active.iter_mut().enumerate() {
+            let full =
+                sequence.generated >= sequence.max_new || sequence.tokens.len() >= self.max_seq_len;
+            if full {
+                finished.push(BatchEvent::Finished {
+                    id: sequence.id,
+                    tokens: sequence.tokens.clone(),
+                });
+                continue;
+            }
+            let next = sequence.sampler.sample(&sequence.logits)?;
+            sequence.tokens.push(next);
+            sequence.generated += 1;
+            events.push(BatchEvent::Token {
+                id: sequence.id,
+                token: next,
+            });
+            let stop = sequence.stop_on_eos && sequence.eos == Some(next);
+            let full =
+                sequence.generated >= sequence.max_new || sequence.tokens.len() >= self.max_seq_len;
+            if stop || full {
+                finished.push(BatchEvent::Finished {
+                    id: sequence.id,
+                    tokens: sequence.tokens.clone(),
+                });
+            } else {
+                keep.push(pos);
+                step_tokens.push(next);
+            }
+        }
+
+        if keep.len() != self.active.len() {
+            self.cache.retain(&keep);
+            let old = std::mem::take(&mut self.active);
+            self.active = keep.iter().map(|&pos| old[pos].clone()).collect();
+        }
+        if !step_tokens.is_empty() {
+            graph.truncate(self.fixed_len);
+            let node = lm.forward_step_batch(graph, be, &step_tokens, &mut self.cache)?;
+            let got = graph.value(node)?.to_vec();
+            for (row, sequence) in self.active.iter_mut().enumerate() {
+                sequence.logits = got[row * vocab..(row + 1) * vocab].to_vec();
+            }
+        }
+        graph.truncate(self.fixed_len);
+        events.extend(finished);
+        Ok(events)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +921,126 @@ mod tests {
         .unwrap();
         assert_eq!(seen.last(), Some(&plain[4]));
         assert!(seen.len() <= 2);
+    }
+
+    use std::collections::BTreeMap;
+
+    /// `BatchRunner` を idle になるまで回し、系列ごとの最終トークン列を集める。
+    fn drive(
+        runner: &mut BatchRunner,
+        g: &mut Graph,
+        be: &CpuBackend,
+        lm: &TransformerLm,
+        mut on_step: impl FnMut(&BatchRunner),
+    ) -> BTreeMap<u64, Vec<u32>> {
+        let mut finals = BTreeMap::new();
+        let mut steps = 0;
+        while !runner.is_idle() {
+            let events = runner.step(g, be, lm).unwrap();
+            for event in events {
+                if let BatchEvent::Finished { id, tokens } = event {
+                    finals.insert(id, tokens);
+                }
+            }
+            on_step(runner);
+            steps += 1;
+            assert!(steps < 10_000, "runner did not become idle");
+        }
+        finals
+    }
+
+    fn request(id: u64, prompt: &[u32], max_new: usize) -> BatchRequest {
+        BatchRequest::new(id, prompt.to_vec(), greedy_s(), max_new)
+    }
+
+    #[test]
+    fn batch_runner_matches_individual() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 4).unwrap();
+        runner.submit(request(1, &[1], 5)).unwrap();
+        runner.submit(request(2, &[1, 2, 3], 5)).unwrap();
+        runner.submit(request(3, &[2, 3, 4, 5], 5)).unwrap();
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals.len(), 3);
+        for (id, prompt) in [
+            (1u64, &[1u32][..]),
+            (2, &[1, 2, 3][..]),
+            (3, &[2, 3, 4, 5][..]),
+        ] {
+            assert_eq!(finals[&id], individual(prompt, 5, 64), "request {id}");
+        }
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_adds_requests_midflight() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 2).unwrap();
+        runner.submit(request(1, &[1, 2], 8)).unwrap();
+        runner.submit(request(2, &[3, 4], 8)).unwrap();
+        // 3 ステップ進めてから 3 本目を積む。
+        for _ in 0..3 {
+            runner.step(&mut g, &be, &lm).unwrap();
+            assert!(runner.active_len() <= 2);
+        }
+        runner.submit(request(3, &[5, 6, 7], 8)).unwrap();
+        let finals = drive(&mut runner, &mut g, &be, &lm, |r| {
+            assert!(r.active_len() <= 2, "max_batch exceeded");
+        });
+        assert_eq!(finals.len(), 3);
+        for (id, prompt) in [
+            (1u64, &[1u32, 2][..]),
+            (2, &[3, 4][..]),
+            (3, &[5, 6, 7][..]),
+        ] {
+            assert_eq!(finals[&id], individual(prompt, 8, 64), "request {id}");
+        }
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_rejects_invalid_input() {
+        let (mut g, _be, lm, _) = setup(8);
+        assert!(BatchRunner::new(&g, &lm, 0).is_err());
+        let mut runner = BatchRunner::new(&g, &lm, 2).unwrap();
+        assert!(runner.submit(request(1, &[], 2)).is_err());
+        assert!(runner.submit(request(1, &[1], 0)).is_err());
+        assert!(runner.submit(request(1, &[V as u32], 2)).is_err());
+        assert!(runner
+            .submit(request(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9], 2))
+            .is_err());
+        assert!(runner.is_idle());
+
+        // max_batch を超えて受付せず、残りは待ち行列に残る。
+        for id in 0..3 {
+            runner.submit(request(id, &[1], 3)).unwrap();
+        }
+        runner.step(&mut g, &_be, &lm).unwrap();
+        assert_eq!(runner.active_len(), 2);
+        assert_eq!(runner.pending_len(), 1);
+    }
+
+    #[test]
+    fn batch_runner_stops_on_eos() {
+        let (mut g, be, lm, _) = setup(64);
+        let full = individual(&[1, 2, 3], 5, 64);
+        let first = full[3];
+        let mut r = BatchRequest::new(7, vec![1, 2, 3], greedy_s(), 5);
+        r.eos_token = Some(first);
+        r.stop_on_eos = true;
+        let mut runner = BatchRunner::new(&g, &lm, 2).unwrap();
+        runner.submit(r).unwrap();
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&7], full[..4].to_vec());
+    }
+
+    #[test]
+    fn batch_runner_empty_step_is_noop() {
+        let (mut g, be, lm, _) = setup(8);
+        let mut runner = BatchRunner::new(&g, &lm, 2).unwrap();
+        assert!(runner.is_idle());
+        assert!(runner.step(&mut g, &be, &lm).unwrap().is_empty());
+        assert_eq!(g.len(), runner.fixed_len());
     }
 
     #[test]
