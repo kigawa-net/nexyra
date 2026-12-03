@@ -318,7 +318,7 @@ WAN では通信量の大きい Tensor Parallelism を避け、Module / Task 単
 | ノードの参加・離脱・ハートビート | ✅ | `mesh::Membership`。時刻は呼び出し側がミリ秒で渡す |
 | 計算資源の検出 | ◐ | `Capabilities`（CPU コア数・メモリ・GPU 名・GPU 一覧）は手動設定。GPU 一覧は `protocol` v2 で伝達し、`runtime::node_join` が台帳に載せる。自動検出は未実装 |
 | モジュール配置とレプリケーション | ✅ | `scheduler::plan`。置けない場合は部分配置を返さずエラー |
-| GPU の増減 | ◐ | `runtime::attach_gpu` / `detach_gpu` / `replan_devices` が台帳を更新し、`DeviceChange` の差分を返す。実行層が差分を適用する drain は未実装 |
+| GPU の増減 | ◐ | `runtime::attach_gpu` / `detach_gpu` / `replan_devices` が台帳を更新し、`DeviceChange` の差分を返す。`apply_device_update` が prepare → drain → stop → start の順を固定。実際の `DeviceExecutor` は未接続 |
 | トポロジ把握と経路選択 | ◐ | `Topology` と `LatencyTable`。経路選択は未実装 |
 | 計算グラフのスケジューリング | ○ | モジュール配置のみ。グラフのノードをノードへ割り当てる仕組みは未実装 |
 | 障害検出と再スケジューリング | ◐ | `Membership::prune` + `Runtime::handle_expired`。タイマーとネットワーク監視は呼び出し側 |
@@ -573,6 +573,19 @@ detach_gpu(node, gpu_id)
   -> 失敗: 何も変えずエラー（代替容量を先に用意する）
 ```
 
+差分の適用順は `runtime::apply_device_update` が固定します。
+
+```text
+1. 追加分の prepare（重みの読み込み・ウォームアップ）
+2. 削除分の drain（新規リクエストを止め、処理中を完了）
+3. 削除分の stop
+4. 追加分の start
+```
+
+prepare が失敗した場合は何も停止しません。実行層は `DeviceExecutor` を実装し、
+実際のモジュールの起動・停止を担当します。in-flight リクエストの完了待ちと
+drain のタイムアウトは実行層の責務です。
+
 ### 8.7 受け入れ条件
 
 - 4 GB の GPU で、収まるモジュールを GPU、収まらないモジュールを CPU に置いて起動できる。
@@ -608,9 +621,10 @@ detach_gpu(node, gpu_id)
 10. **小さい GPU の自動検出**: `plan_devices`、デバイス台帳、増減、`protocol` v2 での
     GPU 一覧伝達は実装済み。残るのは、バックエンドが VRAM を自動検出して
     `GpuInfo` を埋めることと、GPU 側の INT8 / INT4 カーネル。
-11. **GPU 増減の実行層**: `runtime` は `DeviceChange` まで返すが、実行層が drain して
-    差分を適用する仕組みは未接続。in-flight リクエストの完了待ち、drain のタイムアウト、
-    追加 GPU のウォームアップを決める必要がある。
+11. **GPU 増減の実行層**: `runtime` は `DeviceChange` と `apply_device_update` の
+    適用順（prepare → drain → stop → start）まで持つ。実際にモジュールを起動・停止する
+    `DeviceExecutor` の実装、in-flight リクエストの完了待ち、drain のタイムアウト、
+    追加 GPU のウォームアップが未接続。
 
 ## 10. 決定事項
 

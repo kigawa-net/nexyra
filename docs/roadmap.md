@@ -209,6 +209,8 @@
   安定した GPU ID、旧配置との `DeviceChange` 差分。`nexyra-runtime`）
 - GPU 一覧の伝達（`Capabilities::gpus` と `GpuInfo`、`protocol` v2 の NodeInfo、
   `node_join` での台帳への自動登録。`nexyra-mesh` / `nexyra-protocol` / `nexyra-runtime`）
+- 差分の適用順（`apply_device_update` と `DeviceExecutor`。prepare → drain → stop → start。
+  prepare 失敗時は停止しない。`nexyra-runtime`）
 - 並行実行（`runtime::run_parallel`。固定ワーカーで独立ジョブを実行し提出順に結果を返す）
 - リング型の集合通信（`RingLink` 上の AllReduce sum・AllGather・Broadcast。
   `nexyra-collective`）と、TCP 上の `FrameLink`（2 ランクの AllReduce を実機で検証）
@@ -366,7 +368,7 @@ Phase 7 / 8 の完了条件とは別に、スループットを主指標とし�
 | 6 | 帯域・負荷を考慮した配置 | レプリカ数と帯域を入力にした配置をテストで検証 |
 | 7 | Pipeline 並列（WAN） | 2 ランクで計算と転送がオーバーラップする |
 | 8 | 転送時圧縮・量子化 | 精度予算内で転送量が削減される |
-| 9 | 自動復旧・エラスティック増減（GPU の増減は `runtime` まで実装済み） | ノード離脱から自動再開までの時間、GPU 増減で落としたリクエスト数を計測 |
+| 9 | 自動復旧・エラスティック増減（GPU の増減と差分適用順は `runtime` まで実装済み） | ノード離脱から自動再開までの時間、GPU 増減で落としたリクエスト数を計測 |
 
 数値目標は暫定で、`benchmarks/` の実測に合わせて更新します。
 

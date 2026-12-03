@@ -43,8 +43,10 @@ GPU は起動時に固定された資源ではありません。ノードを止�
   `DeviceUpdate` / `DeviceChange`、`handle_device_leave` / `handle_device_expired` を持つ
   （実装済み）。GPU 一覧は `Capabilities::gpus` と `protocol` v2 で伝達する
   （[0008](0008-gpu-protocol.md)）。
-- 未実装: 実行層が `DeviceChange` を適用する drain、VRAM の自動検出、
-  in-flight リクエストの完了待ち。
+- 差分の適用順は `apply_device_update` が prepare → drain → stop → start の順で固定する
+  （実装済み）。実行層は `DeviceExecutor` を実装する。
+- 未実装: 実際にモジュールを起動・停止する `DeviceExecutor`、in-flight リクエストの
+  完了待ち、drain のタイムアウト、VRAM の自動検出。
 - `benchmarks/` に「実行中の GPU 追加・撤去」を追加し、再配置時間、停止したレプリカ数、
   落としたリクエスト数を測る。
 

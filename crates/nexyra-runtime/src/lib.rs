@@ -96,10 +96,62 @@ impl DeviceUpdate {
         &self.changes
     }
 
+    /// 起動・準備が必要な差分。
+    pub fn added(&self) -> impl Iterator<Item = &DeviceChange> + '_ {
+        self.changes.iter().filter(|change| change.is_added())
+    }
+
+    /// drain・停止が必要な差分。
+    pub fn removed(&self) -> impl Iterator<Item = &DeviceChange> + '_ {
+        self.changes.iter().filter(|change| !change.is_added())
+    }
+
     /// 配置と差分を取り出す。
     pub fn into_parts(self) -> (DevicePlacement, Vec<DeviceChange>) {
         (self.placement, self.changes)
     }
+}
+
+/// デバイス配置の差分を実行へ適用する側。
+///
+/// [`apply_device_update`] が呼び出し順を決める。実装はモジュールの実体
+/// （プロセス、スレッド、モデル）を操作する。
+pub trait DeviceExecutor {
+    /// 追加先でモジュールを起動できるよう準備する（重みの読み込み、ウォームアップ）。
+    fn prepare(&mut self, module: &str, to: DeviceAssignment) -> Result<()>;
+
+    /// 削除元のモジュールを drain する。新規リクエストを止め、処理中を完了させる。
+    fn drain(&mut self, module: &str, from: DeviceAssignment) -> Result<()>;
+
+    /// 削除元のモジュールを停止する。
+    fn stop(&mut self, module: &str, from: DeviceAssignment) -> Result<()>;
+
+    /// 追加先のモジュールを起動する。
+    fn start(&mut self, module: &str, to: DeviceAssignment) -> Result<()>;
+}
+
+/// 差分を実行へ適用する。
+///
+/// 順序は「追加分の prepare → 削除分の drain → 削除分の stop → 追加分の start」。
+/// 先に追加分を準備することで、停止から起動までの空白を短くする。prepare が
+/// 失敗した場合は何も停止せずにエラーを返す。
+pub fn apply_device_update(
+    update: &DeviceUpdate,
+    executor: &mut impl DeviceExecutor,
+) -> Result<()> {
+    for change in update.added() {
+        executor.prepare(change.module(), change.assignment())?;
+    }
+    for change in update.removed() {
+        executor.drain(change.module(), change.assignment())?;
+    }
+    for change in update.removed() {
+        executor.stop(change.module(), change.assignment())?;
+    }
+    for change in update.added() {
+        executor.start(change.module(), change.assignment())?;
+    }
+    Ok(())
 }
 
 impl Runtime {
@@ -489,7 +541,7 @@ mod tests {
 mod device_tests {
     use super::*;
     use nexyra_mesh::{Capabilities, GpuInfo};
-    use nexyra_scheduler::DeviceKind;
+    use nexyra_scheduler::{DeviceKind, DevicePlacement};
 
     fn node(id: u64, memory: u64) -> NodeInfo {
         NodeInfo {
@@ -759,5 +811,101 @@ mod device_tests {
                 to: assignment(1, DeviceKind::Gpu(5)),
             }]
         );
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        events: Vec<(&'static str, String, DeviceAssignment)>,
+        fail_on: Option<&'static str>,
+    }
+
+    impl Recorder {
+        fn record(
+            &mut self,
+            action: &'static str,
+            module: &str,
+            assignment: DeviceAssignment,
+        ) -> Result<()> {
+            if self.fail_on == Some(action) {
+                return Err(nexyra_core::Error::invalid_argument("recorded failure"));
+            }
+            self.events.push((action, module.to_string(), assignment));
+            Ok(())
+        }
+    }
+
+    impl DeviceExecutor for Recorder {
+        fn prepare(&mut self, module: &str, to: DeviceAssignment) -> Result<()> {
+            self.record("prepare", module, to)
+        }
+
+        fn drain(&mut self, module: &str, from: DeviceAssignment) -> Result<()> {
+            self.record("drain", module, from)
+        }
+
+        fn stop(&mut self, module: &str, from: DeviceAssignment) -> Result<()> {
+            self.record("stop", module, from)
+        }
+
+        fn start(&mut self, module: &str, to: DeviceAssignment) -> Result<()> {
+            self.record("start", module, to)
+        }
+    }
+
+    fn mixed_update() -> DeviceUpdate {
+        DeviceUpdate {
+            placement: DevicePlacement::default(),
+            changes: vec![
+                DeviceChange::Added {
+                    module: "m".into(),
+                    to: assignment(1, DeviceKind::Gpu(1)),
+                },
+                DeviceChange::Removed {
+                    module: "m".into(),
+                    from: assignment(1, DeviceKind::Cpu),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn apply_device_update_prepares_drains_stops_and_starts_in_order() {
+        let update = mixed_update();
+        assert_eq!(update.added().count(), 1);
+        assert_eq!(update.removed().count(), 1);
+
+        let mut recorder = Recorder::default();
+        apply_device_update(&update, &mut recorder).unwrap();
+        assert_eq!(
+            recorder.events,
+            vec![
+                ("prepare", "m".into(), assignment(1, DeviceKind::Gpu(1))),
+                ("drain", "m".into(), assignment(1, DeviceKind::Cpu)),
+                ("stop", "m".into(), assignment(1, DeviceKind::Cpu)),
+                ("start", "m".into(), assignment(1, DeviceKind::Gpu(1))),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_prepare_does_not_stop_anything() {
+        let update = mixed_update();
+        let mut recorder = Recorder {
+            events: Vec::new(),
+            fail_on: Some("prepare"),
+        };
+        assert!(apply_device_update(&update, &mut recorder).is_err());
+        assert!(recorder.events.is_empty());
+    }
+
+    #[test]
+    fn empty_update_calls_nothing() {
+        let update = DeviceUpdate {
+            placement: DevicePlacement::default(),
+            changes: Vec::new(),
+        };
+        let mut recorder = Recorder::default();
+        apply_device_update(&update, &mut recorder).unwrap();
+        assert!(recorder.events.is_empty());
     }
 }
