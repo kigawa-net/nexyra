@@ -3,15 +3,19 @@
 ## コンテナイメージ
 
 `Dockerfile` は `nexyra serve` と小さなデモモデル **Nexyra Kotova**（`nexyra-kotova`）を
-含むイメージを作ります。モデルは `deploy/model/` に同梱した、kigawa-net の公開
-リポジトリの README / docs（約 2.2M 文字）で学習した約 6.27M パラメータの
-Transformer です。2,500 ステップ（cosine + warmup、grad clip）で学習し、
-検証損失は 4.26 でした。デモ用で、実用品質ではありません。
+含むイメージを作ります。モデルは `deploy/model/` に同梱した、kigawa-net の公開 README / docs（約 2.0M 文字）と、
+OpenCode のセッションノート / チャット履歴を赤秘・整形して混ぜた AI ログ（約 0.36M 文字、
+全体の 15%）で学習した約 6.27M パラメータの Transformer です。2,500 ステップ
+（cosine + warmup、grad clip）で学習し、docs の検証損失は 4.33 でした。
+デモ用で、実用品質ではありません。AI ログはメール・IP・トークン等を伏せていますが、
+内容の完全な除去は保証できません。
 コーパスは `python3 deploy/collect_kigawa_corpus.py` で再生成できます
 （ローカルの公開リポジトリのチェックアウトを読みます）。
 
-`--with-ai-logs` で OpenCode の NOTES / chat-history も赤秘処理して混ぜられますが、
-このモデルには使っていません（品質が崩れたため）。
+`--with-ai-logs` で OpenCode の NOTES / chat-history も赤秘・行フィルタ・重複除去して
+混ぜられます。このモデルでは docs の約 18%（全体の約 15%）を使っています。
+コードブロック・URL・コマンド・表・英語主体の行は落とし、日本語の散文だけを残しています。
+再生成は `python3 deploy/mix_ai_logs.py --docs <docs コーパス> --out <出力>` です。
 
 ```bash
 docker build -t harbor.kigawa.net/private/nexyra:main-<sha> .
