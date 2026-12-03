@@ -282,6 +282,59 @@ fn batch_cache_retain_keeps_selected_sequences() {
 }
 
 #[test]
+fn batch_cache_collects_removed_sequences() {
+    let (mut g, lm) = setup(false);
+    let be = CpuBackend::new();
+    let mut cache = lm.new_batch_cache(3);
+    lm.forward_step_batch(&mut g, &be, &[1, 2, 3], &mut cache)
+        .unwrap();
+    let k0 = cache.layers[0][0].heads[0].k.clone();
+    let k1 = cache.layers[0][1].heads[0].k.clone();
+    let k2 = cache.layers[0][2].heads[0].k.clone();
+    let removed = cache.keep_and_collect_removed(&[1]);
+    assert_eq!(cache.batch(), 1);
+    assert_eq!(cache.layers[0][0].heads[0].k, k1);
+    assert_eq!(removed.len(), 2);
+    assert_eq!(removed[0].len, 1);
+    assert_eq!(removed[0].layers[0].heads[0].k, k0);
+    assert_eq!(removed[1].layers[0].heads[0].k, k2);
+}
+
+#[test]
+fn kv_cache_pool_reuses_empty_caches() {
+    let (mut g, lm) = setup(false);
+    let be = CpuBackend::new();
+    let mut pool = KvCachePool::new(2);
+    let mut cache = LmCache {
+        layers: pool.take(&lm),
+        len: 0,
+    };
+    assert_eq!(pool.misses(), 1);
+    assert_eq!(pool.hits(), 0);
+    lm.forward_step(&mut g, &be, &[1, 2, 3], &mut cache)
+        .unwrap();
+    let capacity = cache.layers[0].heads[0].k.capacity();
+    assert!(capacity >= 3);
+    pool.give(cache.layers);
+    assert_eq!(pool.free_len(), 1);
+
+    let reused = pool.take(&lm);
+    assert_eq!(pool.hits(), 1);
+    assert_eq!(pool.misses(), 1);
+    assert_eq!(reused.len(), lm.config().num_layers);
+    assert!(reused[0].heads[0].k.capacity() >= capacity);
+    assert!(reused.iter().all(|layer| layer.len == 0));
+    assert!(reused
+        .iter()
+        .all(|layer| layer.heads.iter().all(|h| h.k.is_empty() && h.len == 0)));
+
+    // 上限 0 なら戻しても保持しない。
+    let mut no_reuse = KvCachePool::new(0);
+    no_reuse.give(reused);
+    assert_eq!(no_reuse.free_len(), 0);
+}
+
+#[test]
 fn forward_step_matches_full_forward() {
     let be = CpuBackend::new();
     for tie in [false, true] {

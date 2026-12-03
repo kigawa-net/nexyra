@@ -3,7 +3,7 @@
 use nexyra_autograd::Graph;
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
-use nexyra_lm::{LmBatchCache, LmCache, TransformerLm};
+use nexyra_lm::{KvCachePool, LmBatchCache, LmCache, TransformerLm};
 
 use crate::Sampler;
 
@@ -420,7 +420,7 @@ struct Active {
 ///
 /// `step` の境界で待ち行列から受付し、系列ごとに 1 トークンずつ進める。
 /// 完了した系列は cache から取り除き、空いた枠に次のリクエストを入れる。
-/// KV cache のブロック再利用はまだ行わない。
+/// 完了系列の KV cache は [`KvCachePool`] に戻して再利用する。
 pub struct BatchRunner {
     fixed_len: usize,
     max_batch: usize,
@@ -429,6 +429,7 @@ pub struct BatchRunner {
     pending: std::collections::VecDeque<BatchRequest>,
     active: Vec<Active>,
     cache: LmBatchCache,
+    pool: KvCachePool,
 }
 
 impl BatchRunner {
@@ -448,6 +449,7 @@ impl BatchRunner {
             pending: std::collections::VecDeque::new(),
             active: Vec::new(),
             cache: lm.new_batch_cache(0),
+            pool: KvCachePool::new(max_batch),
         })
     }
 
@@ -474,6 +476,11 @@ impl BatchRunner {
     /// 実行中も待ちも無いか。
     pub fn is_idle(&self) -> bool {
         self.active.is_empty() && self.pending.is_empty()
+    }
+
+    /// 完了系列の KV cache を再利用するプール。
+    pub fn cache_pool(&self) -> &KvCachePool {
+        &self.pool
     }
 
     /// リクエストを待ち行列に積む。入力の妥当性はここで検査する。
@@ -517,7 +524,10 @@ impl BatchRunner {
                 break;
             };
             graph.truncate(self.fixed_len);
-            let mut cache = lm.new_cache();
+            let mut cache = LmCache {
+                layers: self.pool.take(lm),
+                len: 0,
+            };
             let node = lm.forward_step(graph, be, &request.prompt, &mut cache)?;
             let all = graph.value(node)?.to_vec();
             let start = (request.prompt.len() - 1) * vocab;
@@ -552,7 +562,7 @@ impl BatchRunner {
             if full {
                 finished.push(BatchEvent::Finished {
                     id: sequence.id,
-                    tokens: sequence.tokens.clone(),
+                    tokens: std::mem::take(&mut sequence.tokens),
                 });
                 continue;
             }
@@ -569,7 +579,7 @@ impl BatchRunner {
             if stop || full {
                 finished.push(BatchEvent::Finished {
                     id: sequence.id,
-                    tokens: sequence.tokens.clone(),
+                    tokens: std::mem::take(&mut sequence.tokens),
                 });
             } else {
                 keep.push(pos);
@@ -578,9 +588,13 @@ impl BatchRunner {
         }
 
         if keep.len() != self.active.len() {
-            self.cache.retain(&keep);
+            let removed = self.cache.keep_and_collect_removed(&keep);
+            for cache in removed {
+                self.pool.give(cache.layers);
+            }
             let old = std::mem::take(&mut self.active);
-            self.active = keep.iter().map(|&pos| old[pos].clone()).collect();
+            let mut slots: Vec<Option<Active>> = old.into_iter().map(Some).collect();
+            self.active = keep.iter().filter_map(|&pos| slots[pos].take()).collect();
         }
         if !step_tokens.is_empty() {
             graph.truncate(self.fixed_len);
@@ -1041,6 +1055,23 @@ mod tests {
         assert!(runner.is_idle());
         assert!(runner.step(&mut g, &be, &lm).unwrap().is_empty());
         assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_reuses_finished_caches() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 1).unwrap();
+        runner.submit(request(1, &[1, 2], 1)).unwrap();
+        let first = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(runner.cache_pool().free_len(), 1);
+        assert_eq!(runner.cache_pool().hits(), 0);
+
+        runner.submit(request(2, &[3, 4], 1)).unwrap();
+        let second = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(runner.cache_pool().hits(), 1);
+        assert_eq!(second[&2], individual(&[3, 4], 1, 64));
+        assert_eq!(g.len(), runner.fixed_len());
+        assert_eq!(first.len(), 1);
     }
 
     #[test]

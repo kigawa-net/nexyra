@@ -166,14 +166,63 @@ impl LmBatchCache {
     }
 
     /// `keep` の位置だけを残し、系列を前に詰める（完了系列の除去用）。
+    ///
+    /// 残す系列は移動するだけで、KV cache のコピーはしない。
     pub fn retain(&mut self, keep: &[usize]) {
+        self.keep_and_collect_removed(keep);
+    }
+
+    /// `keep` の位置だけを残して詰め、取り除いた系列を [`LmCache`] として返す。
+    ///
+    /// 返り値は元の系列順で、完了した系列の KV cache をプールへ戻すのに使う。
+    /// 残す系列の KV cache は移動するだけでコピーしない。
+    pub fn keep_and_collect_removed(&mut self, keep: &[usize]) -> Vec<LmCache> {
         let old_layers = std::mem::take(&mut self.layers);
         let old_lens = std::mem::take(&mut self.lens);
-        self.layers = old_layers
-            .iter()
-            .map(|layer| keep.iter().map(|&i| layer[i].clone()).collect())
+        let batch = old_lens.len();
+        let num_layers = old_layers.len();
+        let mut keep_mask = vec![false; batch];
+        for &i in keep {
+            keep_mask[i] = true;
+        }
+
+        // layer-major から series-major へ移し替える。
+        let mut per_sequence: Vec<Vec<Option<LayerCache>>> = (0..batch)
+            .map(|_| {
+                let mut layers = Vec::with_capacity(num_layers);
+                layers.resize_with(num_layers, || None);
+                layers
+            })
             .collect();
+        for (l, layer) in old_layers.into_iter().enumerate() {
+            for (s, cache) in layer.into_iter().enumerate() {
+                per_sequence[s][l] = Some(cache);
+            }
+        }
+
+        let mut kept: Vec<Vec<LayerCache>> = (0..num_layers)
+            .map(|_| Vec::with_capacity(keep.len()))
+            .collect();
+        let mut removed = Vec::new();
+        for (s, layers) in per_sequence.into_iter().enumerate() {
+            let layers: Vec<LayerCache> = layers
+                .into_iter()
+                .map(|cache| cache.expect("layer cache present"))
+                .collect();
+            if keep_mask[s] {
+                for (l, cache) in layers.into_iter().enumerate() {
+                    kept[l].push(cache);
+                }
+            } else {
+                removed.push(LmCache {
+                    layers,
+                    len: old_lens[s],
+                });
+            }
+        }
+        self.layers = kept;
         self.lens = keep.iter().map(|&i| old_lens[i]).collect();
+        removed
     }
 
     /// 全系列のキャッシュを空に戻す。
@@ -189,6 +238,89 @@ impl LmBatchCache {
                 }
             }
         }
+    }
+}
+
+/// 完了した系列の KV cache を再利用するプール。
+///
+/// ブロック単位ではなく系列単位で層キャッシュの組（`Vec<LayerCache>`）を丸ごと
+/// 再利用する。`give` で戻されたキャッシュは K/V を `clear` するので、確保済みの
+/// 容量だけが残る。`max_free` を超えた分は破棄する。
+#[derive(Debug, Default)]
+pub struct KvCachePool {
+    free: Vec<Vec<LayerCache>>,
+    max_free: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl KvCachePool {
+    /// 最大 `max_free` 系列分を保持するプールを作る。0 なら再利用しない。
+    pub fn new(max_free: usize) -> Self {
+        Self {
+            free: Vec::new(),
+            max_free,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// 保持できる系列数の上限。
+    pub fn max_free(&self) -> usize {
+        self.max_free
+    }
+
+    /// いま保持している系列数。
+    pub fn free_len(&self) -> usize {
+        self.free.len()
+    }
+
+    /// 再利用できた回数（`take` が空きを返した回数）。
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// 新規確保した回数（`take` が空だった回数）。
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// 1 系列分の層キャッシュを確保する。空きがあればそれを再利用する。
+    pub fn take(&mut self, lm: &TransformerLm) -> Vec<LayerCache> {
+        match self.free.pop() {
+            Some(layers) => {
+                self.hits += 1;
+                layers
+            }
+            None => {
+                self.misses += 1;
+                lm.new_cache().layers
+            }
+        }
+    }
+
+    /// 使い終わった系列の層キャッシュを空にしてプールへ戻す。
+    ///
+    /// 同じモデルのキャッシュだけを戻すこと（層数・ヘッド数が違うと `take` の
+    /// 再利用先でエラーになる）。上限を超えた分はそのまま捨てる。
+    pub fn give(&mut self, mut layers: Vec<LayerCache>) {
+        if self.free.len() >= self.max_free {
+            return;
+        }
+        for layer in &mut layers {
+            layer.len = 0;
+            for head in &mut layer.heads {
+                head.k.clear();
+                head.v.clear();
+                head.len = 0;
+            }
+        }
+        self.free.push(layers);
+    }
+
+    /// 保持しているキャッシュをすべて捨てる。
+    pub fn clear(&mut self) {
+        self.free.clear();
     }
 }
 
