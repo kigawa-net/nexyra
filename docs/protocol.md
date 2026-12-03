@@ -1,9 +1,12 @@
-# Nexyra Protocol（案）
+# Nexyra Protocol（v2）
 
 外部の通信フレームワークを使わず、TCP 上に独自のバイナリプロトコルを実装します。
 この文書は Phase 5 で実装する仕様の出発点であり、実装前に確定させます。
 フレーム（16 バイトヘッダ）・増分デコーダ・TCP トランスポート・基本的な
 メッセージの符号化は `nexyra-protocol` に実装済みです。
+
+v2 で `NodeInfo` に GPU 一覧を追加しました。v1 とは相互運用できません
+（[ADR 0008](decisions/0008-gpu-protocol.md)）。
 
 ## 1. 設計方針
 
@@ -29,7 +32,7 @@
 | フィールド | 内容 |
 | --- | --- |
 | magic | `NXYR`（0x4E 0x58 0x59 0x52） |
-| ver | プロトコルバージョン。不一致は接続を閉じる |
+| ver | プロトコルバージョン。不一致は接続を閉じる（現在は 2） |
 | type | メッセージ種別（下表） |
 | flags | 圧縮・量子化・最終チャンクなどのビット |
 | stream | 多重化用のストリーム ID |
@@ -53,6 +56,24 @@
 | 0x30 | COLLECTIVE | AllReduce / AllGather / Broadcast |
 | 0x40 | ERROR | エラーコードとメッセージ |
 | 0x41 | PING / PONG | 疎通確認 |
+
+### 3.1 NodeInfo（v2）
+
+`MEMBERSHIP` などで共有するノード情報のペイロードです。すべてリトルエンディアン、
+文字列は長さ（u32）+ UTF-8 です。
+
+```text
+id(u64) | addr(string) | cpu_cores(u16) | memory_bytes(u64)
+| gpu_flag(u8) | gpu_name(string, flag=1 のみ)
+| last_seen_ms(u64)
+| gpu_count(u16) | gpu_count 回の { id(u64) | name(string) | memory_bytes(u64) }
+```
+
+- `gpu_flag` と `gpu_name` は代表的な GPU 名です。ノード単位のアフィニティに使います。
+- `gpu_count` 以降が v2 の拡張です。GPU ごとに安定した ID、名前、VRAM を持ちます。
+- `gpu_count` は最大 64。ID はノード内で一意で 0 は無効、VRAM は 1 以上です。
+- v1 のペイロード（`last_seen_ms` で終わる）は `gpu_count = 0` として読みます。
+- v1 のノードは v2 のフレームをバージョン不一致として拒否します。
 
 ## 4. 多重化とフロー制御
 
@@ -88,4 +109,4 @@
 - 最大フレーム長とチャンクサイズの既定値
 - 圧縮方式（潜在表現の量子化を含む）
 - NAT 越えとノード探索（DHT / Gossip）の具体的な方式
-- 後方互換のポリシー（マイナーバージョンの扱い）
+- 後方互換のポリシー（現在はメジャー番号のみで、v1 と v2 は非互換。マイナー拡張の扱いは未定）

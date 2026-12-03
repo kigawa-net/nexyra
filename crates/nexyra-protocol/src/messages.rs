@@ -4,7 +4,7 @@
 //! すべてリトルエンディアンで、文字列は長さ（u32）+ UTF-8。
 
 use nexyra_core::{Error, Result};
-use nexyra_mesh::{Capabilities, NodeInfo};
+use nexyra_mesh::{Capabilities, GpuInfo, NodeInfo, MAX_GPUS};
 
 use crate::{
     get_string, get_u16, get_u32, get_u64, put_string, put_u16, put_u32, put_u64, VERSION,
@@ -83,6 +83,12 @@ pub fn encode_node_info(info: &NodeInfo) -> Result<Vec<u8>> {
         None => out.push(0),
     }
     put_u64(&mut out, info.last_seen_ms);
+    put_u16(&mut out, info.capabilities.gpus.len() as u16);
+    for gpu in &info.capabilities.gpus {
+        put_u64(&mut out, gpu.id);
+        put_string(&mut out, &gpu.name)?;
+        put_u64(&mut out, gpu.memory_bytes);
+    }
     Ok(out)
 }
 
@@ -103,6 +109,25 @@ pub fn decode_node_info(bytes: &[u8]) -> Result<NodeInfo> {
         _ => return Err(invalid("invalid gpu flag")),
     };
     let last_seen_ms = get_u64(bytes, &mut pos)?;
+    // v2 以降は GPU 一覧が続く。v1 のペイロードはここで終わる。
+    let mut gpus = Vec::new();
+    if pos < bytes.len() {
+        let count = get_u16(bytes, &mut pos)? as usize;
+        if count > MAX_GPUS {
+            return Err(invalid(format!("too many gpus (max {MAX_GPUS})")));
+        }
+        gpus.reserve(count);
+        for _ in 0..count {
+            let id = get_u64(bytes, &mut pos)?;
+            let name = get_string(bytes, &mut pos)?;
+            let memory_bytes = get_u64(bytes, &mut pos)?;
+            gpus.push(GpuInfo {
+                id,
+                name,
+                memory_bytes,
+            });
+        }
+    }
     if pos != bytes.len() {
         return Err(invalid("trailing bytes in node info"));
     }
@@ -113,6 +138,7 @@ pub fn decode_node_info(bytes: &[u8]) -> Result<NodeInfo> {
             cpu_cores,
             memory_bytes,
             gpu,
+            gpus,
         },
         last_seen_ms,
     };
@@ -157,6 +183,18 @@ mod tests {
                 cpu_cores: 16,
                 memory_bytes: 32 << 30,
                 gpu: Some("Arc A750".into()),
+                gpus: vec![
+                    GpuInfo {
+                        id: 1,
+                        name: "Arc A750".into(),
+                        memory_bytes: 8 << 30,
+                    },
+                    GpuInfo {
+                        id: 2,
+                        name: "Arc A380".into(),
+                        memory_bytes: 6 << 30,
+                    },
+                ],
             },
             last_seen_ms: 1234,
         }
@@ -185,12 +223,29 @@ mod tests {
 
         let mut no_gpu = info.clone();
         no_gpu.capabilities.gpu = None;
+        no_gpu.capabilities.gpus.clear();
         let bytes = encode_node_info(&no_gpu).unwrap();
         assert_eq!(decode_node_info(&bytes).unwrap(), no_gpu);
 
         let mut bad = bytes.clone();
         bad.pop();
         assert!(decode_node_info(&bad).is_err());
+
+        let mut invalid = info.clone();
+        invalid.capabilities.gpus[0].memory_bytes = 0;
+        assert!(encode_node_info(&invalid).is_err());
+    }
+
+    #[test]
+    fn node_info_reads_a_v1_payload_without_gpus() {
+        let mut info = node();
+        info.capabilities.gpus.clear();
+        let mut bytes = encode_node_info(&info).unwrap();
+        // v1 は last_seen_ms で終わる。v2 の GPU 数（u16 = 0）を削る。
+        bytes.truncate(bytes.len() - 2);
+        let decoded = decode_node_info(&bytes).unwrap();
+        assert!(decoded.capabilities.gpus.is_empty());
+        assert_eq!(decoded.capabilities.gpu, info.capabilities.gpu);
     }
 
     #[test]

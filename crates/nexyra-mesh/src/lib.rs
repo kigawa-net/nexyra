@@ -19,6 +19,40 @@ pub const CRATE_NAME: &str = "nexyra-mesh";
 /// ノード識別子（0 は無効）。
 pub type NodeId = u64;
 
+/// 1 ノードで扱う GPU の最大数。
+pub const MAX_GPUS: usize = 64;
+
+/// ノードに付いている GPU 1 枚。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// ノード内で一意な GPU ID（0 は無効）。
+    pub id: u64,
+    /// GPU 名（1..=64 バイト）。
+    pub name: String,
+    /// 利用可能な VRAM（バイト）。0 は不正。
+    pub memory_bytes: u64,
+}
+
+impl GpuInfo {
+    /// 値を検証する。
+    pub fn validate(&self) -> Result<()> {
+        if self.id == 0 {
+            return Err(Error::invalid_argument("mesh: gpu id 0 is reserved"));
+        }
+        if self.name.is_empty() || self.name.len() > 64 {
+            return Err(Error::invalid_argument(
+                "mesh: gpu name must be 1..=64 bytes",
+            ));
+        }
+        if self.memory_bytes == 0 {
+            return Err(Error::invalid_argument(
+                "mesh: gpu memory must be greater than 0",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// ノードの計算資源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
@@ -26,18 +60,35 @@ pub struct Capabilities {
     pub cpu_cores: u16,
     /// 利用可能メモリ（バイト）。
     pub memory_bytes: u64,
-    /// GPU 名（無ければ `None`）。
+    /// 代表的な GPU 名（無ければ `None`）。ノード単位のアフィニティに使う。
     pub gpu: Option<String>,
+    /// デバイス単位の GPU 一覧。VRAM と安定した ID を持つ。
+    pub gpus: Vec<GpuInfo>,
 }
 
 impl Capabilities {
-    /// 値を検証する。GPU 名は 64 バイト以下。
+    /// 値を検証する。GPU 名は 64 バイト以下、GPU は最大 [`MAX_GPUS`] 枚。
     pub fn validate(&self) -> Result<()> {
         if let Some(gpu) = &self.gpu {
             if gpu.is_empty() || gpu.len() > 64 {
                 return Err(Error::invalid_argument(
                     "mesh: gpu name must be 1..=64 bytes",
                 ));
+            }
+        }
+        if self.gpus.len() > MAX_GPUS {
+            return Err(Error::invalid_argument(format!(
+                "mesh: too many gpus (max {MAX_GPUS})"
+            )));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for gpu in &self.gpus {
+            gpu.validate()?;
+            if !ids.insert(gpu.id) {
+                return Err(Error::invalid_argument(format!(
+                    "mesh: duplicate gpu id {}",
+                    gpu.id
+                )));
             }
         }
         Ok(())
@@ -265,6 +316,7 @@ mod tests {
                 cpu_cores: 8,
                 memory_bytes: 16 << 30,
                 gpu: Some("Arc A750".into()),
+                gpus: Vec::new(),
             },
             last_seen_ms: seen,
         }
@@ -323,6 +375,41 @@ mod tests {
         let mut n = node(1, 0);
         n.capabilities.gpu = Some(String::new());
         assert!(m.join(n).is_err());
+        let mut n = node(1, 0);
+        n.capabilities.gpus = vec![GpuInfo {
+            id: 0,
+            name: "gpu".into(),
+            memory_bytes: 1,
+        }];
+        assert!(m.join(n).is_err());
+        let mut n = node(1, 0);
+        n.capabilities.gpus = vec![
+            GpuInfo {
+                id: 1,
+                name: "a".into(),
+                memory_bytes: 1,
+            },
+            GpuInfo {
+                id: 1,
+                name: "b".into(),
+                memory_bytes: 1,
+            },
+        ];
+        assert!(m.join(n).is_err());
+        let mut n = node(1, 0);
+        n.capabilities.gpus = vec![GpuInfo {
+            id: 1,
+            name: "gpu".into(),
+            memory_bytes: 0,
+        }];
+        assert!(m.join(n).is_err());
+        let mut n = node(1, 0);
+        n.capabilities.gpus = vec![GpuInfo {
+            id: 1,
+            name: "gpu".into(),
+            memory_bytes: 1,
+        }];
+        assert!(m.join(n).is_ok());
         assert!(Membership::new(0).is_err());
     }
 
