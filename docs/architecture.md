@@ -252,8 +252,9 @@ text
 `CachedGenerator` が層ごとの KV cache（`LmCache`）を使い、プロンプト以降を 1 トークンずつ
 進めます。`nexyra-api` の `/v1/completions` と `/v1/chat/completions` は、CLI の
 `ModelCompleter` 経由でこの経路を呼びます。モデルは 1 つで、生成は `Mutex` により
-直列化されます。これは単一リクエストの正しさを優先した経路で、スループット重視の
-バッチ経路は 7.2 で設計します。
+直列化されます。複数系列をまとめる `CachedBatchGenerator`（`forward_step_batch` と
+`LmBatchCache`）は実装済みですが、API のスケジューラと KV cache プールはまだ
+接続していません（7.2）。
 
 ### 3.2 動的ニューラル経路（◐ 部品のみ）
 
@@ -404,7 +405,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
 | 1 | API の直列化 | `Mutex` で 1 リクエストずつ生成 | リクエストキュー + バッチスケジューラ |
-| 2 | 推論バッチ未対応 | `forward_step_batch` とバッチ KV cache は実装済み（各系列 1 トークンずつ）。生成器・スケジューラ・プールは未接続 | continuous batching と KV cache プール |
+| 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator` は実装済み。スケジューラと KV cache プールは未接続 | continuous batching と KV cache プール |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
 | 5 | 転送量 | 圧縮・量子化フラグは定義のみ | 活性化量子化・潜在圧縮 |
@@ -434,8 +435,9 @@ client
 - API の非同期化: `Completer` をキュー経由にし、生成ワーカーと HTTP スレッドを分離する。
 - 計測: tokens/sec、TTFT p50/p95、バッチ稼働率、KV cache 使用率。
 
-現状は `forward_step_batch` まで実装し、生成器・スケジューラ・プールはまだ無い。
-API は 1 系列ずつ `CachedGenerator` を回し、`Mutex` で直列化している。
+現状は `forward_step_batch` と `CachedBatchGenerator` まで実装し、スケジューラと
+KV cache プールはまだ無い。API は 1 系列ずつ `CachedGenerator` を回し、
+`Mutex` で直列化している。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -462,7 +464,7 @@ API は 1 系列ずつ `CachedGenerator` を回し、`Mutex` で直列化して�
 | 順 | 作業 | 効果 | 主な変更先 |
 | --- | --- | --- | --- |
 | 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli` |
-| 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer`（`forward_step_batch` は実装済み） |
+| 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer`（`forward_step_batch` と `CachedBatchGenerator` は実装済み） |
 | 3 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする | 大 | `nexyra-backend-vulkan`, `nexyra-cli` |
 | 4 | VRAM 検出とデバイス情報の `mesh` / `protocol` 接続（Vulkan / Level Zero / HIP 実装済み） | 大 | `nexyra-mesh`, `nexyra-protocol`, `nexyra-scheduler`, `nexyra-runtime` |
 | 5 | 勾配バケットと AllReduce のオーバーラップ | 大 | `nexyra-train`, `nexyra-collective` |
@@ -625,8 +627,8 @@ drain のタイムアウトは実行層の責務です。
 6. **自動障害復旧**: 現状は手動の再計画と再起動。タイマー・監視・自動再開を
    `nexyra-runtime` に寄せるか、上位の運用層に置くかを決める。
 7. **API の並行性とバッチ推論**: モデルを `Mutex` で直列化し、`CachedGenerator` は
-   1 系列ずつ動く。`forward_step_batch` とバッチ KV cache は実装済みなので、次は
-   KV cache プール、バッチ生成器、リクエストキューを接続する。
+   1 系列ずつ動く。`forward_step_batch`・バッチ KV cache・`CachedBatchGenerator` は
+   実装済みなので、次は KV cache プール、スケジューラ、リクエストキューを接続する。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
    GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は

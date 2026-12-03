@@ -263,6 +263,25 @@ fn forward_step_batch_rejects_bad_input_and_rolls_back() {
 }
 
 #[test]
+fn batch_cache_retain_keeps_selected_sequences() {
+    let (mut g, lm) = setup(false);
+    let be = CpuBackend::new();
+    let mut cache = lm.new_batch_cache(3);
+    lm.forward_step_batch(&mut g, &be, &[1, 2, 3], &mut cache)
+        .unwrap();
+    let k0 = cache.layers[0][0].heads[0].k.clone();
+    let k2 = cache.layers[0][2].heads[0].k.clone();
+    cache.retain(&[0, 2]);
+    assert_eq!(cache.batch(), 2);
+    assert!(cache.positions().iter().all(|&len| len == 1));
+    assert_eq!(cache.layers[0][0].heads[0].k, k0);
+    assert_eq!(cache.layers[0][1].heads[0].k, k2);
+    lm.forward_step_batch(&mut g, &be, &[4, 5], &mut cache)
+        .unwrap();
+    assert!(cache.positions().iter().all(|&len| len == 2));
+}
+
+#[test]
 fn forward_step_matches_full_forward() {
     let be = CpuBackend::new();
     for tie in [false, true] {

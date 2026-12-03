@@ -3,7 +3,7 @@
 use nexyra_autograd::Graph;
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
-use nexyra_lm::{LmCache, TransformerLm};
+use nexyra_lm::{LmBatchCache, LmCache, TransformerLm};
 
 use crate::Sampler;
 
@@ -233,6 +233,127 @@ impl CachedGenerator {
     }
 }
 
+/// KV cache を使うバッチ生成器。
+///
+/// プロンプトは系列ごとに個別に prefill し、その後は全系列を 1 トークンずつ
+/// まとめて進める。`max_new_tokens` / `max_seq_len` / eos で終わった系列は
+/// cache から取り除き、残りだけで続ける。
+#[derive(Debug, Clone)]
+pub struct CachedBatchGenerator {
+    fixed_len: usize,
+    cache: LmBatchCache,
+}
+
+impl CachedBatchGenerator {
+    /// モデル初期化直後の `graph.len()` を記録し、空のバッチ cache を作る。
+    pub fn new(graph: &Graph, lm: &TransformerLm, batch: usize) -> Self {
+        Self {
+            fixed_len: graph.len(),
+            cache: lm.new_batch_cache(batch),
+        }
+    }
+
+    /// 記録済みのパラメータ葉の数。
+    pub fn fixed_len(&self) -> usize {
+        self.fixed_len
+    }
+
+    /// プロンプト列から生成し、各系列のプロンプトを含む全トークン列を返す。
+    ///
+    /// `samplers` は系列数と同じ長さで、各系列が独立にサンプリングする。
+    /// プロンプトは系列ごとに長さが違ってよい。呼び出しごとに cache は作り直される。
+    pub fn generate(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+        prompts: &[&[u32]],
+        samplers: &mut [Sampler],
+        config: &GenerateConfig,
+    ) -> Result<Vec<Vec<u32>>> {
+        config.validate()?;
+        let cfg = lm.config();
+        let batch = prompts.len();
+        if batch == 0 || samplers.len() != batch {
+            return Err(Error::invalid_argument(format!(
+                "batch generate: {} prompts and {} samplers must match and be non-zero",
+                prompts.len(),
+                samplers.len()
+            )));
+        }
+        for prompt in prompts {
+            if prompt.is_empty() || prompt.len() > cfg.max_seq_len {
+                return Err(Error::invalid_argument(format!(
+                    "batch generate: prompt length {} must be in 1..={}",
+                    prompt.len(),
+                    cfg.max_seq_len
+                )));
+            }
+            if let Some(&t) = prompt.iter().find(|&&t| t as usize >= cfg.vocab_size) {
+                return Err(Error::invalid_argument(format!(
+                    "batch generate: prompt token {t} >= vocab_size {}",
+                    cfg.vocab_size
+                )));
+            }
+        }
+
+        self.cache = lm.new_batch_cache(batch);
+        let mut tokens: Vec<Vec<u32>> = prompts.iter().map(|p| p.to_vec()).collect();
+        let mut logits: Vec<Vec<f32>> = Vec::with_capacity(batch);
+        for (s, prompt) in prompts.iter().enumerate() {
+            graph.truncate(self.fixed_len);
+            let mut cache = lm.new_cache();
+            let node = lm.forward_step(graph, be, prompt, &mut cache)?;
+            let all = graph.value(node)?.to_vec();
+            let start = (prompt.len() - 1) * cfg.vocab_size;
+            logits.push(all[start..start + cfg.vocab_size].to_vec());
+            for (dst, src) in self.cache.layers.iter_mut().zip(&cache.layers) {
+                dst[s] = src.clone();
+            }
+            self.cache.lens[s] = prompt.len();
+            samplers[s].observe(prompt);
+        }
+        graph.truncate(self.fixed_len);
+
+        let mut active: Vec<usize> = (0..batch).collect();
+        let mut generated = vec![0usize; batch];
+        while !active.is_empty() {
+            let mut keep = Vec::new();
+            let mut step_seqs = Vec::new();
+            let mut step_tokens = Vec::new();
+            for (pos, &s) in active.iter().enumerate() {
+                if generated[s] >= config.max_new_tokens || tokens[s].len() >= cfg.max_seq_len {
+                    continue;
+                }
+                let next = samplers[s].sample(&logits[s])?;
+                tokens[s].push(next);
+                generated[s] += 1;
+                let stop = config.stop_on_eos && config.eos_token == Some(next);
+                let full =
+                    generated[s] >= config.max_new_tokens || tokens[s].len() >= cfg.max_seq_len;
+                if !stop && !full {
+                    keep.push(pos);
+                    step_seqs.push(s);
+                    step_tokens.push(next);
+                }
+            }
+            if keep.is_empty() {
+                break;
+            }
+            self.cache.retain(&keep);
+            active = keep.iter().map(|&pos| active[pos]).collect();
+            graph.truncate(self.fixed_len);
+            let node = lm.forward_step_batch(graph, be, &step_tokens, &mut self.cache)?;
+            let got = graph.value(node)?.to_vec();
+            for (row, &s) in step_seqs.iter().enumerate() {
+                logits[s] = got[row * cfg.vocab_size..(row + 1) * cfg.vocab_size].to_vec();
+            }
+        }
+        graph.truncate(self.fixed_len);
+        Ok(tokens)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +488,107 @@ mod tests {
             .unwrap();
         assert_eq!(g.len(), cg.fixed_len());
         out
+    }
+
+    fn individual(prompt: &[u32], max_new: usize, max_seq: usize) -> Vec<u32> {
+        let (mut g, be, lm, _) = setup(max_seq);
+        let mut cg = CachedGenerator::new(&g, &lm);
+        cg.generate(
+            &mut g,
+            &be,
+            &lm,
+            prompt,
+            &mut greedy_s(),
+            &GenerateConfig::new(max_new),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_generator_matches_individual() {
+        let (mut g, be, lm, _) = setup(64);
+        let prompts: Vec<&[u32]> = vec![&[1], &[1, 2, 3], &[2, 3, 4, 5]];
+        let mut samplers = vec![greedy_s(), greedy_s(), greedy_s()];
+        let mut bg = CachedBatchGenerator::new(&g, &lm, prompts.len());
+        let got = bg
+            .generate(
+                &mut g,
+                &be,
+                &lm,
+                &prompts,
+                &mut samplers,
+                &GenerateConfig::new(5),
+            )
+            .unwrap();
+        assert_eq!(g.len(), bg.fixed_len());
+        assert_eq!(got.len(), prompts.len());
+        for (i, prompt) in prompts.iter().enumerate() {
+            assert_eq!(got[i], individual(prompt, 5, 64), "prompt {i}");
+        }
+    }
+
+    #[test]
+    fn batch_generator_stops_at_max_seq_and_is_reusable() {
+        let (mut g, be, lm, _) = setup(5);
+        let prompts: Vec<&[u32]> = vec![&[1, 2, 3], &[4, 5, 6]];
+        let mut bg = CachedBatchGenerator::new(&g, &lm, prompts.len());
+        let first = bg
+            .generate(
+                &mut g,
+                &be,
+                &lm,
+                &prompts,
+                &mut [greedy_s(), greedy_s()],
+                &GenerateConfig::new(10),
+            )
+            .unwrap();
+        assert!(first.iter().all(|tokens| tokens.len() == 5));
+        let second = bg
+            .generate(
+                &mut g,
+                &be,
+                &lm,
+                &prompts,
+                &mut [greedy_s(), greedy_s()],
+                &GenerateConfig::new(10),
+            )
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(g.len(), bg.fixed_len());
+    }
+
+    #[test]
+    fn batch_generator_invalid_inputs() {
+        let (mut g, be, lm, _) = setup(5);
+        let mut bg = CachedBatchGenerator::new(&g, &lm, 2);
+        let c = GenerateConfig::new(2);
+        assert!(bg.generate(&mut g, &be, &lm, &[], &mut [], &c).is_err());
+        assert!(bg
+            .generate(&mut g, &be, &lm, &[&[1]], &mut [greedy_s()], &c)
+            .is_ok());
+        assert!(bg
+            .generate(&mut g, &be, &lm, &[&[1], &[2]], &mut [greedy_s()], &c)
+            .is_err());
+        assert!(bg
+            .generate(
+                &mut g,
+                &be,
+                &lm,
+                &[&[1], &[V as u32]],
+                &mut [greedy_s(), greedy_s()],
+                &c
+            )
+            .is_err());
+        assert!(bg
+            .generate(
+                &mut g,
+                &be,
+                &lm,
+                &[&[1], &[2]],
+                &mut [greedy_s(), greedy_s()],
+                &GenerateConfig::new(0)
+            )
+            .is_err());
     }
 
     #[test]

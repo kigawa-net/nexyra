@@ -149,6 +149,17 @@ impl LmBatchCache {
         &self.lens
     }
 
+    /// `keep` の位置だけを残し、系列を前に詰める（完了系列の除去用）。
+    pub fn retain(&mut self, keep: &[usize]) {
+        let old_layers = std::mem::take(&mut self.layers);
+        let old_lens = std::mem::take(&mut self.lens);
+        self.layers = old_layers
+            .iter()
+            .map(|layer| keep.iter().map(|&i| layer[i].clone()).collect())
+            .collect();
+        self.lens = keep.iter().map(|&i| old_lens[i]).collect();
+    }
+
     /// 全系列のキャッシュを空に戻す。
     pub fn reset(&mut self) {
         self.lens.fill(0);
