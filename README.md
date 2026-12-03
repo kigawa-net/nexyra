@@ -9,19 +9,16 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 複数のコンピューターがニューラルネットワークの一部を担当し、協調して 1 つの大規模言語モデルとして
 振る舞うことを目指します。名称は Nexus（接続・結合）と Neural（神経回路）に由来します。
 
-> **現在の状態: Phase 4（GPU Compute）進行中**
-> Phase 0–3 は完了し、Tokenizer → LM → 学習 → CLI → 生成（KV cache）が動きます。
-> Vulkan Compute は add と FP32 matmul（16×16 共有メモリタイル）まで実装し、
-> Intel Arc A750 と lavapipe で CPU と一致することを確認しました。
-> 256³ matmul は Arc A750 で約 90 GFLOP/s、512³ で約 240 GFLOP/s（32×32 タイル）。
-> `relu(A@B + bias)` の融合カーネル、小さな演算の一括 submit（`add_batch`、単発比 6.3 倍）、
-> 学習の batch・勾配クリップ・warmup/cosine・検証損失・ベスト保存、
-> OpenAI 互換 API の SSE ストリーミングに対応しています（テスト 449 件）。
-> Phase 5 は TCP トランスポート・多重化・テンソルのチャンク転送（ACK 付きウィンドウ・
-> 再送）・集合通信・モジュール配置・2〜3 ランクのデータ並列学習・分散評価・
-> チェックポイントのネットワーク配布と再開まで実装済みです。
-> Phase 6 は学習済みゲート付き Router（補助損失を含む）と動的計算深度から着手しています。
-> 進捗は [docs/roadmap.md](docs/roadmap.md) を参照してください。
+> **現在の状態: Phase 6 完了 / Phase 7 進行中**
+> Phase 0–6 は完了し、Tokenizer → LM → 学習 → CLI → 生成（KV cache）→
+> OpenAI 互換 API（SSE ストリーミング・chat completions）が動きます。
+> 分散は TCP トランスポート・多重化・チャンク転送（ACK・再送）・集合通信・
+> モジュール配置・2〜4 ランクのデータ並列学習・分散評価・チェックポイント配布と再開まで
+> 実装済みです。Phase 6 は Router・MoE・動的計算深度・Expert のトークン転送を実装しました
+> （推論・学習への接続は未完了）。Phase 7 は疑似 WAN 遅延での AllReduce 計測と
+> 異種 GPU 基盤から着手しています。
+> スループットを主指標とする設計方針は
+> [ADR 0005](docs/decisions/0005-throughput-first.md) を参照してください。
 
 ## 目次
 
@@ -42,6 +39,9 @@ Nexyra（ネクシラ）は、分散コンピューティングを前提とし�
 | 原則 | 内容 |
 | --- | --- |
 | Distributed First | 分散環境を前提とした設計 |
+| Throughput First | 集約スループットを最優先し、TTFT は制約として扱う |
+| Communication Overlap | 通信を計算で隠し、露出時間を減らす |
+| Replicate for Throughput | スループットは複製、容量は分割で稼ぐ |
 | Zero External Dependencies | 外部ライブラリへの依存を排除 |
 | Decentralized | 中央管理ノードを必須としない |
 | Hardware Agnostic | 異なるメーカーの GPU・CPU に対応 |
@@ -64,7 +64,8 @@ CPU / GPU / Network
 ```
 
 上部のレイヤほど利用者に近く、下部のレイヤほどハードウェアに近くなります。
-クレート間の依存は常にこの層の下向きにだけ張ります（[docs/architecture.md](docs/architecture.md)）。
+クレート間の依存は原則としてこの層の下向きにだけ張ります。分散基盤は複数の層から
+利用する横断クレートとして扱います（[docs/architecture.md](docs/architecture.md)）。
 
 ### 動的ニューラルグラフ
 
@@ -224,11 +225,11 @@ Vulkan のテストはデバイスが無い環境では自動的にスキップ�
 | 1 | Core / Tensor（CPU 演算・メモリ・dtype） | 完了 |
 | 2 | Autograd（逆伝播・Optimizer・数値検証） | 完了 |
 | 3 | Language Model（Tokenizer・Transformer・小規模学習） | 完了 |
-| 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 進行中 |
-| 5 | Distributed Runtime（プロトコル・P2P・分散学習） | 未着手 |
-| 6 | Dynamic Neural Graph（Router・動的経路） | 進行中 |
-| 7 | WAN Optimization（圧縮・地理分散・障害復旧） | 未着手 |
-| 8 | Large Language Model（大規模学習・Expert・記憶・API） | 未着手 |
+| 4 | GPU Compute（Vulkan・メモリ・Kernel Fusion） | 完了 |
+| 5 | Distributed Runtime（プロトコル・P2P・分散学習） | 完了（実機の障害試験を除く） |
+| 6 | Dynamic Neural Graph（Router・動的経路） | 完了（部品。推論・学習への接続は未） |
+| 7 | WAN Optimization（圧縮・地理分散・障害復旧） | 進行中 |
+| 8 | Large Language Model（大規模学習・Expert・記憶・API） | 進行中（API を前倒し実装） |
 
 各フェーズの成果物と完了条件は [docs/roadmap.md](docs/roadmap.md)。
 
