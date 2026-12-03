@@ -178,8 +178,8 @@
   `NEXYRA_HIP_HSACO` を設定したときだけ実機で実行）
 - VRAM 検出（Vulkan / Level Zero / HIP）と `nexyra gpus` コマンド
   （GPU 名と VRAM を TSV で表示。ソフトウェア Vulkan は除外）
-- Vulkan の INT8 行列積（`matmul_i8`。i8 × i8 → i32 累積、i8 は u32 にパック。
-  CPU 参照実装との一致テスト。スケールは呼び出し側で適用）
+- Vulkan の INT8 / INT4 行列積（`matmul_i8` / `matmul_i4`。i32 累積、i8 は u32、
+  INT4 重みは 8 個/語にパック。CPU 参照実装との一致テスト。スケールは呼び出し側で適用）
 - SPIR-V カーネル（`kernels/vulkan/`）
 - CPU バックエンドとの結果一致テスト
 - Kernel Fusion の初期実装

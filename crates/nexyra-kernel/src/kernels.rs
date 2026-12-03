@@ -433,10 +433,28 @@ fn build_matmul() -> Vec<u32> {
 /// u32 に詰めて渡す（呼び出し側でパック）。1 スレッドが 1 出力を担当する素朴な実装で、
 /// タイル化はしていない。プッシュ定数は `{ u32 m; u32 n; u32 k; }`。
 pub fn matmul_i8_i32() -> Vec<u32> {
-    build_matmul_i8()
+    build_matmul_int(8)
 }
 
-fn build_matmul_i8() -> Vec<u32> {
+/// INT4 重み × INT8 活性の行列積（i8 × i4 → i32）の SPIR-V。
+///
+/// 形とプッシュ定数は [`matmul_i8_i32`] と同じ。重みは 4bit を 8 個ずつ u32 に
+/// 詰めて渡す（下位ニブルが先）。活性は INT8 のまま。
+pub fn matmul_i4_i32() -> Vec<u32> {
+    build_matmul_int(4)
+}
+
+fn build_matmul_int(weight_bits: u32) -> Vec<u32> {
+    assert!(
+        weight_bits == 4 || weight_bits == 8,
+        "weight_bits must be 4 or 8"
+    );
+    let w_per_word = 32 / weight_bits;
+    let w_word_shift = w_per_word.trailing_zeros();
+    let w_lane_mask = w_per_word - 1;
+    let w_lane_shift = weight_bits.trailing_zeros();
+    let w_value_mask = if weight_bits == 8 { 0xff } else { 0x0f };
+    let w_sign_shift = 32 - weight_bits;
     let mut b = SpirvBuilder::new(VERSION_1_3);
 
     let void = b.type_void();
@@ -481,6 +499,11 @@ fn build_matmul_i8() -> Vec<u32> {
     let c24 = b.const_u32(24);
     let mask = b.const_u32(0xff);
     let zero = b.const_i32(0);
+    let c_w_word = b.const_u32(w_word_shift);
+    let c_w_lane_mask = b.const_u32(w_lane_mask);
+    let c_w_lane_shift = b.const_u32(w_lane_shift);
+    let c_w_mask = b.const_u32(w_value_mask);
+    let c_w_sign = b.const_u32(w_sign_shift);
 
     let gid_var = b.variable(gid_ptr, StorageClass::Input);
     b.decorate_builtin(gid_var, BuiltIn::GlobalInvocationId);
@@ -558,20 +581,20 @@ fn build_matmul_i8() -> Vec<u32> {
     let xi_shifted = b.shift_left_logical(i32t, xi, c24);
     let xi = b.shift_right_arithmetic(i32t, xi_shifted, c24);
 
-    // w の 1 バイトを取り出す。
+    // w の 1 値を取り出す（INT8 は 1 バイト、INT4 はニブル）。
     let w_line = b.iadd(u32t, w_base, c);
-    let w_word = b.shift_right_logical(u32t, w_line, c2);
-    let w_lane = b.bitwise_and(u32t, w_line, c3);
-    let w_shift = b.shift_left_logical(u32t, w_lane, c3);
+    let w_word = b.shift_right_logical(u32t, w_line, c_w_word);
+    let w_lane = b.bitwise_and(u32t, w_line, c_w_lane_mask);
+    let w_shift = b.shift_left_logical(u32t, w_lane, c_w_lane_shift);
     let wp = b.access_chain(sb_u32_elem_ptr, buf_w, &[c0, w_word]);
     let ww = b.load(u32t, wp);
     let wb = {
         let shifted = b.shift_right_logical(u32t, ww, w_shift);
-        b.bitwise_and(u32t, shifted, mask)
+        b.bitwise_and(u32t, shifted, c_w_mask)
     };
     let wi = b.bitcast(i32t, wb);
-    let wi_shifted = b.shift_left_logical(i32t, wi, c24);
-    let wi = b.shift_right_arithmetic(i32t, wi_shifted, c24);
+    let wi_shifted = b.shift_left_logical(i32t, wi, c_w_sign);
+    let wi = b.shift_right_arithmetic(i32t, wi_shifted, c_w_sign);
 
     let prod = b.imul(i32t, xi, wi);
     b.iadd_into(sum_next, i32t, sum, prod);
@@ -1698,5 +1721,11 @@ mod tests {
         assert!(instructions
             .iter()
             .any(|(op, o)| *op == 21 && o.get(1) == Some(&32) && o.get(2) == Some(&1)));
+
+        let w4 = matmul_i4_i32();
+        assert_eq!(w4[0], MAGIC);
+        assert_eq!(w4[1], VERSION_1_3);
+        assert_eq!(w4, matmul_i4_i32());
+        assert_ne!(w, w4);
     }
 }

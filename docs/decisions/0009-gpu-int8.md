@@ -21,15 +21,16 @@
 - **整数の累積は i32**。i8 × i8 の和が i32 を超える規模は想定しない。
 - **スケールは呼び出し側の責務**。行ごとの活性スケール（`QuantizedRows`）と
   重みスケールを CPU 側で掛ければ、既存の量子化 API と組み合わせられる。
-- INT4 は同じ枠組みで、1 バイトに 2 値を詰めて取り出す。今回は INT8 だけを実装する。
+- INT4 は同じ枠組みで、1 バイトに 2 値を詰めて取り出す。今回 INT8 と INT4 の両方を
+  実装する（INT4 は重みのみ。活性は INT8）。
 
 ## 帰結
 
-- `nexyra-kernel`: `matmul_i8_i32`（SPIR-V）と、整数型・シフト・除算・ビットキャストの
-  ビルダー API（実装済み）。
-- `nexyra-backend-vulkan`: `VulkanBackend::matmul_i8`（実装済み）。CPU 参照実装との
-  一致テストを、列数が 4 の倍数でない形や 0 次元も含めて追加した。
-- 未実装: INT4 カーネル、タイル化による高速化、Level Zero / HIP の INT8、推論経路への接続。
+- `nexyra-kernel`: `matmul_i8_i32` / `matmul_i4_i32`（SPIR-V）と、整数型・シフト・除算・
+  ビットキャストのビルダー API（実装済み）。
+- `nexyra-backend-vulkan`: `VulkanBackend::matmul_i8` / `matmul_i4`（実装済み）。
+  CPU 参照実装との一致テストを、列数がパック境界の倍数でない形や 0 次元も含めて追加した。
+- 未実装: タイル化による高速化、Level Zero / HIP の INT8 / INT4、推論経路への接続。
 - `benchmarks/` に INT8 と f32 のスループット・VRAM 比較を追加する。
 
 ## 検討した代替案
