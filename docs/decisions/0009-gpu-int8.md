@@ -16,8 +16,9 @@
   `Vec<i32>` を返す。スケールは掛けない（呼び出し側で適用する）。
 - **i8 は 4 バイトずつ u32 にパックして転送する**。シェーダ内でシフトとマスクで
   1 バイトを取り出し、符号拡張する。8 ビット storage buffer の拡張を要求しない。
-- **1 スレッドが 1 出力を担当する素朴なカーネルから始める**。タイル化・共有メモリは
-  まだ行わない。正しさを先に固定し、スループットは後で最適化する。
+- **1 スレッドが 1 出力を担当する素朴なカーネルから始める**。正しさを先に固定し、
+  スループットは後で最適化する。現在は 16×16 の共有メモリタイル版
+  （`matmul_i8_i32_tiled` / `matmul_i4_i32_tiled`）を既定に置き換えた。
 - **整数の累積は i32**。i8 × i8 の和が i32 を超える規模は想定しない。
 - **スケールは呼び出し側の責務**。行ごとの活性スケール（`QuantizedRows`）と
   重みスケールを CPU 側で掛ければ、既存の量子化 API と組み合わせられる。
@@ -26,15 +27,18 @@
 
 ## 帰結
 
-- `nexyra-kernel`: `matmul_i8_i32` / `matmul_i4_i32`（SPIR-V）と、整数型・シフト・除算・
-  ビットキャストのビルダー API（実装済み）。
+- `nexyra-kernel`: `matmul_i8_i32` / `matmul_i4_i32`（素朴版）と
+  `matmul_i8_i32_tiled` / `matmul_i4_i32_tiled`（16×16 共有メモリタイル）の SPIR-V、
+  整数型・シフト・除算・ビットキャストのビルダー API（実装済み）。
 - `nexyra-backend-vulkan`: `VulkanBackend::matmul_i8` / `matmul_i4` / `matmul_i4_packed`
-  （実装済み）。CPU 参照実装との一致テストを、列数がパック境界の倍数でない形や
-  0 次元も含めて追加した。
+  はタイル版を既定で使う（実装済み）。CPU 参照実装との一致テストを、列数がパック境界の
+  倍数でない形や 0 次元も含めて追加した。
 - `nexyra-compute` の `QuantizedMatmul` と `CpuQuantizedMatmul`、それを実装した
   `CpuBackend` / `VulkanBackend`（実装済み）。`QuantizedLinear::forward_with` と
   `QuantizedTransformerLm::forward_with` から GPU を使える。
-- 未実装: タイル化による高速化、Level Zero / HIP の INT8 / INT4。
+- `int_matmul_bench` で Arc A750 の 512³ が約 4.0〜7.5 ms → 約 1.5〜1.9 ms、
+  1024³ が約 17〜33 ms → 約 10〜13 ms（ホスト転送込み）。
+- 未実装: Level Zero / HIP の INT8 / INT4。
 - `benchmarks/` に INT8 と f32 のスループット・VRAM 比較を追加する。
 
 ## 検討した代替案
