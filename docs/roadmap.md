@@ -90,13 +90,14 @@
 - batch forward（`TransformerLm::forward_batch`、flatten + ブロック対角マスク）
 - KV cache（`TransformerLm::forward_step` / `CachedGenerator`。キャッシュありとなしの生成が一致）
 - CLI サブコマンド（`nexyra train` / `nexyra generate`、モデルディレクトリの保存・読み込み）
-- `nexyra generate --quantized i8|i4 --backend cpu|vulkan`（量子化重みで自己回帰生成。
-  Vulkan が無い環境では `vulkan` 指定がエラーになる）
+- `nexyra generate --quantized i8|i4 --backend cpu|vulkan`（量子化重み + KV cache で
+  自己回帰生成。Vulkan が無い環境では `vulkan` 指定がエラーになる）
 - `nexyra train` の `--schedule`（constant/cosine）・`--warmup`・`--min-lr`・
   `--max-grad-norm`・`--resume`
 - 推論用の量子化線形層（`QuantizedLinear`。INT8 / INT4 重み × 行ごとの INT8 活性）
 - 量子化 Transformer 推論（`TransformerLm::quantize` / `quantize_i4` →
-  `QuantizedTransformerLm::forward` / `forward_with`。射影のみ量子化）
+  `QuantizedTransformerLm::forward` / `forward_with`。射影のみ量子化）と
+  KV cache（`QuantizedCache` / `forward_step_with`。全系列 forward と一致）
 - 検証損失とベストチェックポイント（`--val-corpus`・`--val-every`・`--save-best`）
 - 一気通貫の実例 `cargo run -p nexyra-cli --example tiny_lm`
 

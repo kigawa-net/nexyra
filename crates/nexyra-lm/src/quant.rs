@@ -51,6 +51,52 @@ struct QuantizedFeedForward {
     down: QuantizedLinear,
 }
 
+/// 量子化モデルの KV cache（推論専用）。
+///
+/// 射影は量子化するが、cache する K/V は量子化線形層が出した `f32` のまま。
+/// [`QuantizedTransformerLm::forward_step_with`] で系列を伸ばすたびに追記する。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QuantizedCache {
+    layers: Vec<QuantizedLayerCache>,
+    len: usize,
+}
+
+impl QuantizedCache {
+    /// キャッシュ済みトークン数。
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 空か。
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// キャッシュを空に戻す。確保済みの領域は残す。
+    pub fn reset(&mut self) {
+        self.len = 0;
+        for layer in &mut self.layers {
+            for head in &mut layer.heads {
+                head.k.clear();
+                head.v.clear();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct QuantizedLayerCache {
+    heads: Vec<QuantizedHeadCache>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct QuantizedHeadCache {
+    /// `[cached_len, head_dim]`。
+    k: Vec<f32>,
+    /// `[cached_len, head_dim]`。
+    v: Vec<f32>,
+}
+
 impl TransformerLm {
     /// 重みを `graph` から読み、INT8 の推論モデルを作る。
     pub fn quantize(&self, graph: &Graph) -> Result<QuantizedTransformerLm> {
@@ -184,6 +230,124 @@ impl QuantizedTransformerLm {
             None => matmul_bt(&x, &self.embedding, seq, hidden, self.config.vocab_size),
         }
     }
+
+    /// このモデル用の空の KV cache を作る。
+    pub fn new_cache(&self) -> QuantizedCache {
+        QuantizedCache {
+            layers: self
+                .blocks
+                .iter()
+                .map(|block| QuantizedLayerCache {
+                    heads: block
+                        .attn
+                        .heads
+                        .iter()
+                        .map(|_| QuantizedHeadCache::default())
+                        .collect(),
+                })
+                .collect(),
+            len: 0,
+        }
+    }
+
+    /// `cache` に `tokens` を追記し、その tokens の logits `[tokens.len(), vocab_size]` を返す。
+    ///
+    /// 因果アテンションのみ対応する。失敗したときは cache を呼び出し前の長さに戻す。
+    pub fn forward_step_with(
+        &self,
+        tokens: &[u32],
+        cache: &mut QuantizedCache,
+        exec: &dyn QuantizedMatmul,
+    ) -> Result<Vec<f32>> {
+        let start = cache.len;
+        if tokens.is_empty() || start + tokens.len() > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "QuantizedTransformerLm: step of {} tokens after {} cached must be non-empty and total <= {}",
+                tokens.len(),
+                start,
+                self.config.max_seq_len
+            )));
+        }
+        if cache.layers.len() != self.blocks.len()
+            || cache
+                .layers
+                .iter()
+                .zip(&self.blocks)
+                .any(|(layer, block)| layer.heads.len() != block.attn.heads.len())
+        {
+            return Err(Error::invalid_argument(
+                "QuantizedTransformerLm: inconsistent cache",
+            ));
+        }
+        if self.blocks.iter().any(|block| !block.attn.causal) {
+            return Err(Error::Unsupported(
+                "QuantizedTransformerLm: cache requires causal attention",
+            ));
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+
+        let seq = tokens.len();
+        let hidden = self.config.hidden_size;
+        let eps = self.config.rms_eps;
+        let mut x = Vec::with_capacity(seq * hidden);
+        for &t in tokens {
+            let at = t as usize * hidden;
+            x.extend_from_slice(&self.embedding[at..at + hidden]);
+        }
+        let saved: Vec<Vec<(usize, usize)>> = cache
+            .layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .heads
+                    .iter()
+                    .map(|head| (head.k.len(), head.v.len()))
+                    .collect()
+            })
+            .collect();
+        let result = (|| -> Result<Vec<f32>> {
+            for (block, layer) in self.blocks.iter().zip(cache.layers.iter_mut()) {
+                let n1 = rms_norm(&x, &block.norm1, seq, hidden, eps);
+                let a = attention_step(&block.attn, &n1, seq, start, hidden, layer, exec)?;
+                for (v, a) in x.iter_mut().zip(a.iter()) {
+                    *v += a;
+                }
+                let n2 = rms_norm(&x, &block.norm2, seq, hidden, eps);
+                let f = ff_forward(&block.ff, &n2, seq, exec)?;
+                for (v, f) in x.iter_mut().zip(f.iter()) {
+                    *v += f;
+                }
+            }
+            let x = rms_norm(&x, &self.final_norm, seq, hidden, eps);
+            match &self.head {
+                Some(head) => head.forward_with(&x, seq, exec),
+                None => matmul_bt(&x, &self.embedding, seq, hidden, self.config.vocab_size),
+            }
+        })();
+        match result {
+            Ok(out) => {
+                cache.len += seq;
+                Ok(out)
+            }
+            Err(e) => {
+                for (layer, lens) in cache.layers.iter_mut().zip(&saved) {
+                    for (head, &(k_len, v_len)) in layer.heads.iter_mut().zip(lens) {
+                        head.k.truncate(k_len);
+                        head.v.truncate(v_len);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 fn rms_norm(x: &[f32], weight: &[f32], rows: usize, cols: usize, eps: f32) -> Vec<f32> {
@@ -239,6 +403,58 @@ fn attention_forward(
             }
         }
         let o = head.o.forward_with(&ctx, seq, exec)?;
+        for (dst, src) in out.iter_mut().zip(o.iter()) {
+            *dst += src;
+        }
+    }
+    for (i, v) in out.iter_mut().enumerate() {
+        *v += attn.out_bias[i % hidden];
+    }
+    Ok(out)
+}
+
+fn attention_step(
+    attn: &QuantizedAttention,
+    x: &[f32],
+    steps: usize,
+    start: usize,
+    hidden: usize,
+    cache: &mut QuantizedLayerCache,
+    exec: &dyn QuantizedMatmul,
+) -> Result<Vec<f32>> {
+    let hd = attn.head_dim;
+    let inv_sqrt = 1.0 / (hd as f32).sqrt();
+    let total = start + steps;
+    let mut out = vec![0.0f32; steps * hidden];
+    for (head, cached) in attn.heads.iter().zip(cache.heads.iter_mut()) {
+        let q = head.q.forward_with(x, steps, exec)?;
+        let k = head.k.forward_with(x, steps, exec)?;
+        let v = head.v.forward_with(x, steps, exec)?;
+        cached.k.extend_from_slice(&k);
+        cached.v.extend_from_slice(&v);
+        let mut scores = vec![f32::NEG_INFINITY; steps * total];
+        for i in 0..steps {
+            let key_len = if attn.causal { start + i + 1 } else { total };
+            for j in 0..key_len {
+                let mut acc = 0.0f32;
+                for d in 0..hd {
+                    acc += q[i * hd + d] * cached.k[j * hd + d];
+                }
+                scores[i * total + j] = acc * inv_sqrt;
+            }
+        }
+        softmax_rows(&mut scores, total);
+        let mut ctx = vec![0.0f32; steps * hd];
+        for i in 0..steps {
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for j in 0..total {
+                    acc += scores[i * total + j] * cached.v[j * hd + d];
+                }
+                ctx[i * hd + d] = acc;
+            }
+        }
+        let o = head.o.forward_with(&ctx, steps, exec)?;
         for (dst, src) in out.iter_mut().zip(o.iter()) {
             *dst += src;
         }
@@ -361,6 +577,55 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "max diff {max_diff}");
+    }
+
+    #[test]
+    fn quantized_forward_step_matches_full_forward() {
+        let (graph, model, _config) = build(false);
+        let tokens = [1u32, 3, 2, 5, 7, 4];
+        let be = CpuBackend::new();
+        for q in [
+            model.quantize(&graph).unwrap(),
+            model.quantize_i4(&graph).unwrap(),
+        ] {
+            let full = q.forward_with(&tokens, &be).unwrap();
+            let vocab = q.config().vocab_size;
+            let mut cache = q.new_cache();
+            assert!(cache.is_empty());
+            // 前半をまとめて、残りを 1 トークンずつ伸ばす。
+            let mut logits = q.forward_step_with(&tokens[..2], &mut cache, &be).unwrap();
+            assert_eq!(cache.len(), 2);
+            for &token in &tokens[2..] {
+                logits = q.forward_step_with(&[token], &mut cache, &be).unwrap();
+            }
+            assert_eq!(cache.len(), tokens.len());
+            let last = &full[(tokens.len() - 1) * vocab..];
+            let max_diff = logits
+                .iter()
+                .zip(last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "max diff {max_diff}");
+            cache.reset();
+            assert!(cache.is_empty());
+        }
+    }
+
+    #[test]
+    fn quantized_forward_step_rejects_bad_input_and_keeps_cache() {
+        let (graph, model, config) = build(false);
+        let q = model.quantize(&graph).unwrap();
+        let be = CpuBackend::new();
+        let mut cache = q.new_cache();
+        q.forward_step_with(&[1, 2], &mut cache, &be).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(q.forward_step_with(&[], &mut cache, &be).is_err());
+        assert!(q
+            .forward_step_with(&[config.vocab_size as u32], &mut cache, &be)
+            .is_err());
+        let too_long = vec![1u32; config.max_seq_len];
+        assert!(q.forward_step_with(&too_long, &mut cache, &be).is_err());
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]

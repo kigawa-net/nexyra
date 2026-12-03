@@ -30,7 +30,7 @@
 | --- | --- | --- | --- |
 | `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention・TransformerBlock・量子化線形層（`forward_with`） | core, tensor, graph, memory, compute, autograd | 3 |
 | `nexyra-router` | Router・MoE・計算深度・Expert 配置とトークン転送・整合性損失 | core, neural, graph, compute, tensor, protocol | 6 |
-| `nexyra-lm` | backbone と LM head、KV cache、batch forward、量子化 Transformer（`forward_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
+| `nexyra-lm` | backbone と LM head、KV cache、batch forward、量子化 Transformer（`forward_with` / `forward_step_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
 | `nexyra-optimizer` | SGD・AdamW・勾配クリップ・学習率スケジュール | core, tensor, autograd | 2 |
 
 ## 学習と推論

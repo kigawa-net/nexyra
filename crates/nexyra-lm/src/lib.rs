@@ -17,7 +17,7 @@ pub mod quant;
 
 use nexyra_neural::{Embedding, LayerCache, Lcg, Linear, TransformerBlock};
 use nexyra_tensor::{Shape, Tensor};
-pub use quant::QuantizedTransformerLm;
+pub use quant::{QuantizedCache, QuantizedTransformerLm};
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-lm";
