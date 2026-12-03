@@ -194,6 +194,75 @@ fn forward_with_vulkan_backend_matches_cpu() {
 }
 
 #[test]
+fn forward_step_batch_matches_individual() {
+    let (mut g, lm) = setup(false);
+    let seqs = [[1u32, 3, 2, 5], [4, 5, 6, 7], [0, 2, 8, 9]];
+    let vocab = lm.config().vocab_size;
+    let mut wanted: Vec<Vec<Vec<f32>>> = vec![Vec::new(); seqs.len()];
+    let mut caches: Vec<LmCache> = (0..seqs.len()).map(|_| lm.new_cache()).collect();
+    for step in 0..seqs[0].len() {
+        for (s, seq) in seqs.iter().enumerate() {
+            let node = lm
+                .forward_step(&mut g, &CpuBackend::new(), &[seq[step]], &mut caches[s])
+                .unwrap();
+            wanted[s].push(g.value(node).unwrap().to_vec());
+        }
+    }
+
+    let mut cache = lm.new_batch_cache(seqs.len());
+    assert_eq!(cache.batch(), seqs.len());
+    for step in 0..seqs[0].len() {
+        let tokens: Vec<u32> = seqs.iter().map(|seq| seq[step]).collect();
+        let node = lm
+            .forward_step_batch(&mut g, &CpuBackend::new(), &tokens, &mut cache)
+            .unwrap();
+        let got = g.value(node).unwrap().to_vec();
+        assert_eq!(got.len(), seqs.len() * vocab);
+        assert_eq!(cache.positions().len(), seqs.len());
+        assert!(cache.positions().iter().all(|&len| len == step + 1));
+        for s in 0..seqs.len() {
+            let row = &got[s * vocab..(s + 1) * vocab];
+            let want = &wanted[s][step];
+            let max_diff = row
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "step {step} seq {s}: {max_diff}");
+        }
+    }
+    cache.reset();
+    assert!(cache.positions().iter().all(|&len| len == 0));
+}
+
+#[test]
+fn forward_step_batch_rejects_bad_input_and_rolls_back() {
+    let (mut g, lm) = setup(false);
+    let be = CpuBackend::new();
+    let mut cache = lm.new_batch_cache(2);
+    lm.forward_step_batch(&mut g, &be, &[1, 2], &mut cache)
+        .unwrap();
+    let positions = cache.positions().to_vec();
+    let k_len = cache.layers[0][0].heads[0].k.len();
+
+    assert!(lm
+        .forward_step_batch(&mut g, &be, &[1], &mut cache)
+        .is_err());
+    assert!(lm
+        .forward_step_batch(&mut g, &be, &[1, 20], &mut cache)
+        .is_err());
+    assert_eq!(cache.positions(), positions);
+    assert_eq!(cache.layers[0][0].heads[0].k.len(), k_len);
+
+    // max_seq_len を超える。
+    let mut long = lm.new_batch_cache(2);
+    long.lens = vec![lm.config().max_seq_len, 0];
+    assert!(lm
+        .forward_step_batch(&mut g, &be, &[1, 2], &mut long)
+        .is_err());
+}
+
+#[test]
 fn forward_step_matches_full_forward() {
     let be = CpuBackend::new();
     for tie in [false, true] {
