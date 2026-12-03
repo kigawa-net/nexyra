@@ -17,4 +17,7 @@ pub use sampler::{greedy, Sampler, SamplingConfig};
 
 mod generate;
 
-pub use generate::{CachedBatchGenerator, CachedGenerator, GenerateConfig, Generator};
+pub use generate::{
+    BatchEvent, BatchRequest, BatchRunner, CachedBatchGenerator, CachedGenerator, GenerateConfig,
+    Generator,
+};

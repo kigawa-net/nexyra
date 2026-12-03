@@ -34,6 +34,7 @@
 | CLI / API | f32 の Vulkan 選択 | `generate --backend vulkan` と `start_server_with`（quantized なし）を実行 | 生成が決定的で、通常・ストリーミング API が応答する |
 | バッチ推論 | `forward_step_batch` | 3 系列・4 ステップをバッチで進め、系列ごとの `forward_step` と比較 | 各ステップの logits が 1e-5 以内で一致し、エラー時に cache が戻る |
 | バッチ生成 | `CachedBatchGenerator` | 長さの違う 3 プロンプトを greedy で生成し、個別の `CachedGenerator` と比較 | トークン列が一致し、`max_seq_len` で打ち切り、再実行も決定的 |
+| バッチ実行 | `BatchRunner` | `max_batch` を超えるリクエストを積み、途中追加・eos・不正入力を確認 | 個別生成とトークン列が一致し、実行中の系列数が `max_batch` を超えない |
 | GPU カーネル | softmax / RMSNorm | `softmax_f32` / `rms_norm_f32` を CPU と比較し、`compare_bench` で時間を計測 | 値が 1e-4 以内で一致。2048² で GPU は 11.6 / 12.5 ms、CPU は 11.1 / 5.3 ms（明示 API のみ） |
 | GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |
 | GPU 量子化 | 量子化 KV cache | `QuantizedCache` でプロンプト + 1 トークンずつ伸ばし、全系列 forward と比較 | 最終行の logits が 1e-5 以内で一致（i8 / i4） |

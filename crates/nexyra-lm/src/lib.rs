@@ -149,6 +149,22 @@ impl LmBatchCache {
         &self.lens
     }
 
+    /// 1 系列分の層キャッシュを末尾に追加する。
+    pub fn push(&mut self, layers: Vec<LayerCache>, len: usize) -> nexyra_core::Result<()> {
+        if layers.len() != self.layers.len() {
+            return Err(nexyra_core::Error::invalid_argument(format!(
+                "LmBatchCache: expected {} layers, got {}",
+                self.layers.len(),
+                layers.len()
+            )));
+        }
+        for (dst, src) in self.layers.iter_mut().zip(layers) {
+            dst.push(src);
+        }
+        self.lens.push(len);
+        Ok(())
+    }
+
     /// `keep` の位置だけを残し、系列を前に詰める（完了系列の除去用）。
     pub fn retain(&mut self, keep: &[usize]) {
         let old_layers = std::mem::take(&mut self.layers);
