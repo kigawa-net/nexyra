@@ -21,8 +21,9 @@
 //!
 //! キュー長には上限（[`MAX_QUEUED_JOBS`]）があり、あふれた分は HTTP スレッドを
 //! ブロックさせてバックプレッシャにする。受付は `priority` と待ちステップによる
-//! エージングで決める。呼び出し側が購読をやめた系列は、次のステップで
-//! [`BatchRunner::cancel`] により取り消す。
+//! エージングで決める。長いプロンプトは [`MAX_PREFILL_TOKENS`] ごとに分割して
+//! prefill し、他の系列のデコードを止めない。呼び出し側が購読をやめた系列は、
+//! 次のステップで [`BatchRunner::cancel`] により取り消す。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -53,6 +54,10 @@ const MAX_QUEUED_JOBS: usize = 64;
 
 /// 完了したプロンプトの KV cache を保持する件数（prefix 共有）。
 const MAX_PREFIX_ENTRIES: usize = 8;
+
+/// 1 ステップで prefill するプロンプトトークン数の上限（長いプロンプトで
+/// 他の系列のデコードを止めないための分割）。
+const MAX_PREFILL_TOKENS: usize = 64;
 
 /// サーバー側の既定値。
 #[derive(Debug, Clone, PartialEq)]
@@ -251,13 +256,15 @@ impl Worker {
         let fixed_len = runner.fixed_len();
         let max_batch = runner.max_batch();
         let max_prefix = runner.prefix_cache().max_entries();
+        let max_prefill = runner.max_prefill_tokens();
         self.state.graph.truncate(fixed_len);
         self.runner = Some(
-            BatchRunner::with_prefix_cache(
+            BatchRunner::with_limits(
                 &self.state.graph,
                 &self.state.lm,
                 max_batch,
                 max_prefix,
+                max_prefill,
             )
             .expect("max_batch is positive"),
         );
@@ -487,11 +494,12 @@ fn start(
     let runner = if quantized.is_some() {
         None
     } else {
-        Some(BatchRunner::with_prefix_cache(
+        Some(BatchRunner::with_limits(
             &graph,
             &lm,
             MAX_BATCH,
             MAX_PREFIX_ENTRIES,
+            MAX_PREFILL_TOKENS,
         )?)
     };
     let worker = Worker {
