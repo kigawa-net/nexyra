@@ -523,7 +523,8 @@ VRAM は Vulkan の `detect_devices` / `VulkanBackend::vram_bytes`、Level Zero 
 ### 8.3 推論
 
 - 重みは INT8 / INT4、活性は必要に応じて INT8 に量子化する。CPU は INT8 / INT4 を実装済み。
-  GPU は Vulkan の INT8 / INT4 行列積（i32 累積）まで実装し、タイル化は未実装。
+  GPU は Vulkan の INT8 / INT4 行列積（i32 累積）を実装し、`QuantizedMatmul` 経由で
+  量子化線形層の `forward_with` から使える。タイル化は未実装。
 - KV cache は系列ごとに予算を持ち、上限を超えたら batch を縮小するか cache を退避する。
 - モデルが 1 デバイスに収まらない場合は、層またはモジュール単位で分割し、
   Pipeline / Module 並列で動かす。
@@ -624,9 +625,9 @@ drain のタイムアウトは実行層の責務です。
    `nexyra-api` のエンドポイント一覧など、実装より先行・不足した記述が残っている。
    `docs/crates.md` はこの見直しで更新済み。
 10. **小さい GPU の自動検出**: `plan_devices`、デバイス台帳、増減、`protocol` v2 での
-    GPU 一覧伝達、Vulkan / Level Zero / HIP の VRAM 検出、Vulkan の INT8 / INT4 行列積は
-    実装済み。残るのは INT8 / INT4 のタイル化、Level Zero / HIP の整数カーネル、
-    推論経路への接続。
+    GPU 一覧伝達、Vulkan / Level Zero / HIP の VRAM 検出、Vulkan の INT8 / INT4 行列積、
+    `QuantizedLinear` / `QuantizedTransformerLm` の `forward_with` は実装済み。残るのは
+    INT8 / INT4 のタイル化、Level Zero / HIP の整数カーネル。
 11. **GPU 増減の実行層**: `runtime` は `DeviceChange` と `apply_device_update` の
     適用順（prepare → drain → stop → start）まで持つ。実際にモジュールを起動・停止する
     `DeviceExecutor` の実装、in-flight リクエストの完了待ち、drain のタイムアウト、

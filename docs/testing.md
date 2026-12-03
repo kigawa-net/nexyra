@@ -29,6 +29,7 @@
 | GPU 増減 | VRAM 検出 | `VulkanBackend::vram_bytes` / `detect_devices`、Level Zero / HIP の `memory_info` | device-local / 総メモリが返り、`GpuInfo` を作れる |
 | GPU 増減 | GPU 検出 CLI | `nexyra gpus` | 実機の GPU 名と VRAM が TSV で出る（ソフトウェア Vulkan は出ない） |
 | GPU 量子化 | INT8 / INT4 行列積 | `VulkanBackend::matmul_i8` / `matmul_i4` と CPU 参照 | i8 × i8 / i8 × i4 → i32 が一致（パック境界でない列数と 0 次元を含む） |
+| GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |
 | 耐障害性 | 復旧時間 | ノード停止から再開まで | 目標時間内に再開する |
 | 拡張性 | モジュール追加時の性能変化 | 追加前後の比較 | 既存品質を劣化させない |
 | 数値精度 | 演算誤差・勾配誤差 | 参照実装・数値微分との比較 | FP32 で 1e-5 目安 |

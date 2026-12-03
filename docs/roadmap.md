@@ -180,6 +180,9 @@
   （GPU 名と VRAM を TSV で表示。ソフトウェア Vulkan は除外）
 - Vulkan の INT8 / INT4 行列積（`matmul_i8` / `matmul_i4`。i32 累積、i8 は u32、
   INT4 重みは 8 個/語にパック。CPU 参照実装との一致テスト。スケールは呼び出し側で適用）
+- 量子化推論のバックエンド接続（`QuantizedMatmul` と `CpuQuantizedMatmul`。
+  `QuantizedLinear::forward_with` / `QuantizedTransformerLm::forward_with` から
+  CPU / Vulkan を選択。Vulkan と CPU の logits 一致テスト）
 - SPIR-V カーネル（`kernels/vulkan/`）
 - CPU バックエンドとの結果一致テスト
 - Kernel Fusion の初期実装

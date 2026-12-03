@@ -3,6 +3,7 @@
 //! 学習済みの `f32` 重みを INT8 / INT4 に量子化し、活性も行ごとに量子化して
 //! 整数で積和する。逆伝播は対象外（推論専用）。
 
+use nexyra_compute::QuantizedMatmul;
 use nexyra_core::{Error, Result};
 use nexyra_tensor::{QuantizedI4, QuantizedI8, QuantizedRows, Tensor};
 
@@ -56,6 +57,40 @@ impl QuantizedWeight {
             Self::I8(w) => w.matmul_activations(x, out, tokens, rows),
             Self::I4(w) => w.matmul_activations(x, out, tokens, rows),
         }
+    }
+
+    fn scale(&self) -> f32 {
+        match self {
+            Self::I8(w) => w.scale,
+            Self::I4(w) => w.scale,
+        }
+    }
+
+    /// 指定したバックエンドで量子化行列積を実行する。
+    fn matmul_activations_with(
+        &self,
+        x: &QuantizedRows,
+        out: &mut [f32],
+        tokens: usize,
+        rows: usize,
+        exec: &dyn QuantizedMatmul,
+    ) -> Result<()> {
+        if out.len() != tokens * rows || x.data.len() != tokens * x.cols {
+            return Err(Error::shape(
+                "QuantizedLinear: activations or output length mismatch",
+            ));
+        }
+        let acc = match self {
+            Self::I8(w) => exec.matmul_i8(&x.data, &w.data, tokens, x.cols, rows)?,
+            Self::I4(w) => exec.matmul_i4_packed(&x.data, &w.data, tokens, x.cols, rows)?,
+        };
+        for t in 0..tokens {
+            let scale = x.scales[t] * self.scale();
+            for r in 0..rows {
+                out[t * rows + r] = acc[t * rows + r] as f32 * scale;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -212,6 +247,40 @@ impl QuantizedLinear {
         }
         Ok(out)
     }
+
+    /// 指定したバックエンドで [`QuantizedLinear::forward`] を実行する。
+    ///
+    /// `exec` は [`nexyra_compute::QuantizedMatmul`] を実装した CPU / GPU バックエンド。
+    pub fn forward_with(
+        &self,
+        x: &[f32],
+        tokens: usize,
+        exec: &dyn QuantizedMatmul,
+    ) -> Result<Vec<f32>> {
+        if x.len() != tokens * self.in_features {
+            return Err(Error::shape(format!(
+                "QuantizedLinear: input has {} values, expected {} for {tokens}x{}",
+                x.len(),
+                tokens * self.in_features,
+                self.in_features
+            )));
+        }
+        let activations = QuantizedRows::quantize(x, tokens, self.in_features)?;
+        let mut out = vec![0.0; tokens * self.out_features];
+        self.weight.matmul_activations_with(
+            &activations,
+            &mut out,
+            tokens,
+            self.out_features,
+            exec,
+        )?;
+        for t in 0..tokens {
+            for o in 0..self.out_features {
+                out[t * self.out_features + o] += self.bias[o];
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -337,5 +406,25 @@ mod tests {
 
         let rank1 = Tensor::from_vec(Shape::new(vec![12]).unwrap(), w).unwrap();
         assert!(QuantizedLinear::from_tensor(&rank1, None).is_err());
+    }
+
+    #[test]
+    fn forward_with_cpu_backend_matches_forward() {
+        let w = weights(5, 7);
+        let b = [0.1f32, -0.2, 0.0, 0.3, -0.4, 0.2, 0.05];
+        let x = [0.5f32, -1.0, 0.25, -0.75, 0.0, 1.0, 0.2, -0.3, 0.9, -0.1];
+        let be = nexyra_backend_cpu::CpuBackend;
+
+        let q8 = QuantizedLinear::from_slice(&w, 5, 7, Some(&b)).unwrap();
+        assert_eq!(
+            q8.forward(&x, 2).unwrap(),
+            q8.forward_with(&x, 2, &be).unwrap()
+        );
+
+        let q4 = QuantizedLinear::from_slice_i4(&w, 5, 7, Some(&b)).unwrap();
+        assert_eq!(
+            q4.forward(&x, 2).unwrap(),
+            q4.forward_with(&x, 2, &be).unwrap()
+        );
     }
 }

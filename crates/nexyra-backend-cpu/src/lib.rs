@@ -22,7 +22,7 @@ mod matmul;
 mod norm;
 mod reduce;
 
-use nexyra_compute::{Backend, Device};
+use nexyra_compute::{Backend, CpuQuantizedMatmul, Device, QuantizedMatmul};
 use nexyra_core::{Error, Result};
 
 /// クレート名。
@@ -151,6 +151,23 @@ impl Backend for CpuBackend {
         eps: f32,
     ) -> Result<()> {
         norm::layer_norm(x, weight, bias, out, rows, cols, eps)
+    }
+}
+
+impl QuantizedMatmul for CpuBackend {
+    fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
+        CpuQuantizedMatmul.matmul_i8(x, w, m, k, n)
+    }
+
+    fn matmul_i4_packed(
+        &self,
+        x: &[i8],
+        w: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>> {
+        CpuQuantizedMatmul.matmul_i4_packed(x, w, m, k, n)
     }
 }
 

@@ -1460,6 +1460,79 @@ impl VulkanBackend {
         )?;
         Ok(call.read_i32(2, mn))
     }
+
+    /// パック済み INT4 重みを使う [`VulkanBackend::matmul_i4`]。
+    ///
+    /// `w` は下位ニブルが先の 2 値パックで、長さは `(n * k).div_ceil(2)`。
+    /// `QuantizedI4` の `data` をそのまま渡せる。
+    pub fn matmul_i4_packed(
+        &self,
+        x: &[i8],
+        w: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>> {
+        let mk = m.checked_mul(k).ok_or(Error::Overflow)?;
+        let kn = k.checked_mul(n).ok_or(Error::Overflow)?;
+        let mn = m.checked_mul(n).ok_or(Error::Overflow)?;
+        if x.len() != mk || w.len() != kn.div_ceil(2) {
+            return Err(Error::Shape {
+                message: format!(
+                    "matmul_i4_packed: expected x.len()={mk}, w.len()={}, got {} and {}",
+                    kn.div_ceil(2),
+                    x.len(),
+                    w.len()
+                ),
+            });
+        }
+        if mn == 0 {
+            return Ok(Vec::new());
+        }
+        if k == 0 {
+            return Ok(vec![0i32; mn]);
+        }
+        let packed_x = pack_i8(x);
+        let packed_w = pack_i4_bytes(w);
+        let m32 = u32::try_from(m).map_err(|_| Error::Overflow)?;
+        let k32 = u32::try_from(k).map_err(|_| Error::Overflow)?;
+        let n32 = u32::try_from(n).map_err(|_| Error::Overflow)?;
+        let x_bytes = packed_x.len().checked_mul(4).ok_or(Error::Overflow)?;
+        let w_bytes = packed_w.len().checked_mul(4).ok_or(Error::Overflow)?;
+        let out_bytes = mn.checked_mul(4).ok_or(Error::Overflow)?;
+        let groups = u32::try_from(mn.div_ceil(nexyra_kernel::kernels::LOCAL_SIZE_X as usize))
+            .map_err(|_| Error::Overflow)?;
+        if groups > MAX_GROUPS {
+            return Err(Error::Unsupported(
+                "matmul_i4_packed: matrix too large for one dispatch",
+            ));
+        }
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&m32.to_ne_bytes());
+        push[4..8].copy_from_slice(&n32.to_ne_bytes());
+        push[8..12].copy_from_slice(&k32.to_ne_bytes());
+
+        let mut call = Call::new(self, self.lock_state());
+        call.acquire_buffers(&[x_bytes, w_bytes, out_bytes])?;
+        call.write_u32(0, &packed_x);
+        call.write_u32(1, &packed_w);
+        let set = call.st.descriptor_set;
+        call.record_and_submit(
+            set,
+            (self.matmul_i4_pipeline, self.matmul_i4_pipeline_layout),
+            &push,
+            [groups, 1, 1],
+        )?;
+        Ok(call.read_i32(2, mn))
+    }
+}
+
+fn pack_i4_bytes(data: &[u8]) -> Vec<u32> {
+    let mut words = vec![0u32; data.len().div_ceil(4)];
+    for (index, &value) in data.iter().enumerate() {
+        words[index / 4] |= u32::from(value) << ((index % 4) * 8);
+    }
+    words
 }
 
 fn pack_i4(data: &[i8]) -> Result<Vec<u32>> {
@@ -1481,6 +1554,23 @@ fn pack_i8(data: &[i8]) -> Vec<u32> {
         words[index / 4] |= u32::from(value as u8) << ((index % 4) * 8);
     }
     words
+}
+
+impl nexyra_compute::QuantizedMatmul for VulkanBackend {
+    fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
+        VulkanBackend::matmul_i8(self, x, w, m, k, n)
+    }
+
+    fn matmul_i4_packed(
+        &self,
+        x: &[i8],
+        w: &[u8],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<i32>> {
+        VulkanBackend::matmul_i4_packed(self, x, w, m, k, n)
+    }
 }
 
 impl Drop for VulkanBackend {
@@ -2561,6 +2651,32 @@ mod tests {
                 be.matmul_i4(&[1i8; 4], &[8i8; 4], 2, 2, 2),
                 Err(Error::InvalidArgument { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn matmul_i4_packed_matches_unpacked_values() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        let pack = |values: &[i8]| -> Vec<u8> {
+            let mut bytes = vec![0u8; values.len().div_ceil(2)];
+            for (i, &v) in values.iter().enumerate() {
+                bytes[i / 2] |= (v as u8 & 0x0f) << ((i % 2) * 4);
+            }
+            bytes
+        };
+        for_each_device(|be| {
+            for (m, k, n) in [(1, 1, 1), (2, 5, 3), (7, 9, 5), (16, 16, 16), (3, 4, 0)] {
+                let x = i8_data(m * k, 1);
+                let w = i4_data(n * k, 2);
+                let packed = pack(&w);
+                assert_eq!(
+                    be.matmul_i4_packed(&x, &packed, m, k, n).unwrap(),
+                    be.matmul_i4(&x, &w, m, k, n).unwrap(),
+                    "{m}x{k}x{n}"
+                );
+            }
         });
     }
 
