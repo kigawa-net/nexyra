@@ -261,6 +261,37 @@ fn serve_f32_with_vulkan_backend() {
 }
 
 #[test]
+fn serve_handles_concurrent_requests() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 2,
+        temperature: 0.0,
+        seed: 1,
+    };
+    let server = start_server(&model, "127.0.0.1:0", &defaults).unwrap();
+    let addr = server.addr();
+
+    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+    assert_eq!(st, 200, "{body}");
+    let expected = text_of(&body);
+
+    // 同時接続でも生成ワーカーがバッチで処理し、貪欲生成の結果は変わらない。
+    let mut threads = Vec::new();
+    for _ in 0..6 {
+        threads.push(std::thread::spawn(move || {
+            let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+            assert_eq!(st, 200, "{body}");
+            text_of(&body)
+        }));
+    }
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), expected);
+    }
+    server.shutdown();
+}
+
+#[test]
 fn serve_streams_sse() {
     let tmp = TempDir::new();
     let model = train_small(&tmp);

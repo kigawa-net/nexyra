@@ -14,18 +14,22 @@
 //!
 //! # 並行性
 //!
-//! モデル（計算グラフ）は 1 つで、`Mutex` により生成を直列化する。
-//! 複数接続は受け付けるが、生成中の他リクエストはロック待ちになる。
+//! モデル（計算グラフ）を所有する生成ワーカースレッドを 1 本だけ起動し、
+//! HTTP スレッドはリクエストをキューへ積んで応答を待つ。`f32` 推論では
+//! [`BatchRunner`] が複数系列をまとめて 1 トークンずつ進める。量子化推論は
+//! バッチ非対応なので、ワーカー内で 1 リクエストずつ実行する。
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use nexyra_api::{Completer, CompletionRequest, CompletionResponse, RunningServer, Server};
 use nexyra_autograd::Graph;
 use nexyra_core::Error;
-use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
+use nexyra_infer::{BatchEvent, BatchRequest, BatchRunner, Sampler, SamplingConfig};
 use nexyra_lm::{QuantizedTransformerLm, TransformerLm};
 use nexyra_tokenizer::BpeTokenizer;
 
@@ -35,6 +39,9 @@ use crate::{generate_quantized_tokens, load_model, LoadedModel, SelectedBackend}
 
 /// 小さなデモモデルが同じ語句を繰り返すのを抑えるペナルティ。
 const REPETITION_PENALTY: f32 = 1.3;
+
+/// 同時にバッチ実行する系列数の上限。
+const MAX_BATCH: usize = 8;
 
 /// サーバー側の既定値。
 #[derive(Debug, Clone, PartialEq)]
@@ -88,30 +95,183 @@ impl From<&ServeArgs> for InferenceOptions {
 struct State {
     graph: Graph,
     lm: TransformerLm,
-    tokenizer: BpeTokenizer,
-    fixed_len: usize,
     backend: SelectedBackend,
     quantized: Option<QuantizedTransformerLm>,
 }
 
+/// 生成ワーカーへの依頼。
+struct Job {
+    prompt: Vec<u32>,
+    sampler: Sampler,
+    max_new: usize,
+    reply: mpsc::Sender<Reply>,
+}
+
+/// ワーカーから呼び出し側への応答。
+enum Reply {
+    Token(u32),
+    Done(Result<(), Error>),
+}
+
+/// モデルを所有し、キューからリクエストを取り出して 1 トークンずつ進める。
+struct Worker {
+    state: State,
+    /// `f32` 推論のときだけ `Some`。量子化推論はバッチ非対応。
+    runner: Option<BatchRunner>,
+    /// 実行中・待機中のリクエストの応答先。
+    jobs: HashMap<u64, mpsc::Sender<Reply>>,
+    next_id: u64,
+}
+
+impl Worker {
+    fn submit(&mut self, job: Job) {
+        let Job {
+            prompt,
+            sampler,
+            max_new,
+            reply,
+        } = job;
+        if self.runner.is_none() {
+            self.run_quantized(prompt, sampler, max_new, reply);
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = BatchRequest {
+            id,
+            prompt,
+            sampler,
+            max_new_tokens: max_new,
+            eos_token: None,
+            stop_on_eos: true,
+        };
+        let runner = self.runner.as_mut().expect("checked above");
+        match runner.submit(request) {
+            Ok(()) => {
+                self.jobs.insert(id, reply);
+            }
+            Err(e) => {
+                let _ = reply.send(Reply::Done(Err(e)));
+            }
+        }
+    }
+
+    /// 量子化推論。ワーカー内で 1 リクエストずつ実行する。
+    fn run_quantized(
+        &mut self,
+        prompt: Vec<u32>,
+        mut sampler: Sampler,
+        max_new: usize,
+        reply: mpsc::Sender<Reply>,
+    ) {
+        let state = &mut self.state;
+        let Some(model) = &state.quantized else {
+            let _ = reply.send(Reply::Done(Err(Error::io(
+                "serve: quantized worker has no quantized model",
+            ))));
+            return;
+        };
+        let result = generate_quantized_tokens(
+            model,
+            &state.backend,
+            &prompt,
+            &mut sampler,
+            max_new,
+            |token| {
+                let _ = reply.send(Reply::Token(token));
+                Ok(())
+            },
+        );
+        let done = match result {
+            Ok(_) => Reply::Done(Ok(())),
+            Err(e) => Reply::Done(Err(e)),
+        };
+        let _ = reply.send(done);
+    }
+
+    fn step(&mut self) -> Result<Vec<BatchEvent>, Error> {
+        let Self { state, runner, .. } = self;
+        let Some(runner) = runner.as_mut() else {
+            return Ok(Vec::new());
+        };
+        runner.step(&mut state.graph, &state.backend, &state.lm)
+    }
+
+    fn dispatch(&mut self, events: Vec<BatchEvent>) {
+        for event in events {
+            match event {
+                BatchEvent::Token { id, token } => {
+                    if let Some(reply) = self.jobs.get(&id) {
+                        let _ = reply.send(Reply::Token(token));
+                    }
+                }
+                BatchEvent::Finished { id, .. } => {
+                    if let Some(reply) = self.jobs.remove(&id) {
+                        let _ = reply.send(Reply::Done(Ok(())));
+                    }
+                }
+            }
+        }
+    }
+
+    /// ステップ失敗時に実行中・待機中の全リクエストを失敗させ、runner を作り直す。
+    fn fail_all(&mut self, error: Error) {
+        for (_, reply) in self.jobs.drain() {
+            let _ = reply.send(Reply::Done(Err(error.clone())));
+        }
+        let Some(runner) = self.runner.as_ref() else {
+            return;
+        };
+        let fixed_len = runner.fixed_len();
+        let max_batch = runner.max_batch();
+        self.state.graph.truncate(fixed_len);
+        self.runner = Some(
+            BatchRunner::new(&self.state.graph, &self.state.lm, max_batch)
+                .expect("max_batch is positive"),
+        );
+    }
+
+    fn run(mut self, jobs: mpsc::Receiver<Job>) {
+        loop {
+            loop {
+                match jobs.try_recv() {
+                    Ok(job) => self.submit(job),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            let idle = match self.runner.as_ref() {
+                Some(runner) => runner.is_idle(),
+                None => true,
+            };
+            if idle {
+                match jobs.recv() {
+                    Ok(job) => {
+                        self.submit(job);
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            }
+            match self.step() {
+                Ok(events) => self.dispatch(events),
+                Err(e) => self.fail_all(e),
+            }
+        }
+    }
+}
+
 struct ModelCompleter {
-    state: Mutex<State>,
+    jobs: Mutex<mpsc::Sender<Job>>,
+    tokenizer: Arc<BpeTokenizer>,
+    max_seq_len: usize,
     defaults: ServeDefaults,
     counter: AtomicU64,
 }
 
 impl ModelCompleter {
-    /// ロックを取る。パニックで poison されていても、グラフはどのみち
-    /// `fixed_len` まで巻き戻してから使うので回復して続行する。
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-impl Completer for ModelCompleter {
-    fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, Error> {
+    /// リクエストから生成に必要な部品を作る（プロンプトは末尾 `max_seq_len` に切る）。
+    fn prepare(&self, req: &CompletionRequest) -> Result<(usize, Vec<u32>, Sampler), Error> {
         let max_new = req.max_tokens.min(self.defaults.max_tokens);
         let temperature = if req.temperature > 0.0 {
             req.temperature
@@ -122,6 +282,33 @@ impl Completer for ModelCompleter {
             .defaults
             .seed
             .wrapping_add(self.counter.fetch_add(1, Ordering::Relaxed));
+        let sampler = Sampler::new(SamplingConfig {
+            temperature,
+            top_k: None,
+            top_p: 1.0,
+            seed,
+            repetition_penalty: REPETITION_PENALTY,
+        })?;
+        let mut prompt = self.tokenizer.encode(&req.prompt)?;
+        if prompt.len() > self.max_seq_len {
+            prompt.drain(..prompt.len() - self.max_seq_len);
+        }
+        Ok((max_new, prompt, sampler))
+    }
+
+    fn enqueue(&self, job: Job) -> Result<(), Error> {
+        let tx = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tx.send(job)
+            .map_err(|_| Error::io("serve: inference worker stopped"))
+    }
+}
+
+impl Completer for ModelCompleter {
+    fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, Error> {
+        let (max_new, prompt, sampler) = self.prepare(req)?;
         let model = nexyra_api::MODEL_ID.to_string();
         if max_new == 0 {
             return Ok(CompletionResponse {
@@ -129,40 +316,23 @@ impl Completer for ModelCompleter {
                 model,
             });
         }
-
-        let mut sampler = Sampler::new(SamplingConfig {
-            temperature,
-            top_k: None,
-            top_p: 1.0,
-            seed,
-            repetition_penalty: REPETITION_PENALTY,
+        let (tx, rx) = mpsc::channel();
+        self.enqueue(Job {
+            prompt,
+            sampler,
+            max_new,
+            reply: tx,
         })?;
-
-        let mut guard = self.lock();
-        let st = &mut *guard;
-        let mut prompt = st.tokenizer.encode(&req.prompt)?;
-        let max_seq = st.lm.config().max_seq_len;
-        if prompt.len() > max_seq {
-            prompt.drain(..prompt.len() - max_seq);
+        let mut tokens = Vec::new();
+        loop {
+            match rx.recv() {
+                Ok(Reply::Token(token)) => tokens.push(token),
+                Ok(Reply::Done(Ok(()))) => break,
+                Ok(Reply::Done(Err(e))) => return Err(e),
+                Err(_) => return Err(Error::io("serve: inference worker stopped")),
+            }
         }
-        let tokens = if let Some(q) = &st.quantized {
-            generate_quantized_tokens(q, &st.backend, &prompt, &mut sampler, max_new, |_| Ok(()))?
-        } else {
-            // 前回の中断などで残った中間ノードを捨ててから生成器を作る。
-            st.graph.truncate(st.fixed_len);
-            let mut generator = CachedGenerator::new(&st.graph, &st.lm);
-            let result = generator.generate(
-                &mut st.graph,
-                &st.backend,
-                &st.lm,
-                &prompt,
-                &mut sampler,
-                &GenerateConfig::new(max_new),
-            );
-            st.graph.truncate(st.fixed_len);
-            result?
-        };
-        let text = st.tokenizer.decode(&tokens[prompt.len()..])?;
+        let text = self.tokenizer.decode(&tokens)?;
         Ok(CompletionResponse { text, model })
     }
 
@@ -171,68 +341,30 @@ impl Completer for ModelCompleter {
         req: &CompletionRequest,
         sink: &mut dyn FnMut(&str) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let max_new = req.max_tokens.min(self.defaults.max_tokens);
-        let temperature = if req.temperature > 0.0 {
-            req.temperature
-        } else {
-            self.defaults.temperature
-        };
-        let seed = self
-            .defaults
-            .seed
-            .wrapping_add(self.counter.fetch_add(1, Ordering::Relaxed));
+        let (max_new, prompt, sampler) = self.prepare(req)?;
         if max_new == 0 {
             return Ok(());
         }
-        let mut sampler = Sampler::new(SamplingConfig {
-            temperature,
-            top_k: None,
-            top_p: 1.0,
-            seed,
-            repetition_penalty: REPETITION_PENALTY,
+        let (tx, rx) = mpsc::channel();
+        self.enqueue(Job {
+            prompt,
+            sampler,
+            max_new,
+            reply: tx,
         })?;
-
-        let mut guard = self.lock();
-        let State {
-            graph,
-            lm,
-            tokenizer,
-            fixed_len,
-            backend,
-            quantized,
-        } = &mut *guard;
-        let mut prompt = tokenizer.encode(&req.prompt)?;
-        let max_seq = lm.config().max_seq_len;
-        if prompt.len() > max_seq {
-            prompt.drain(..prompt.len() - max_seq);
-        }
         let mut pending: Vec<u8> = Vec::new();
-        if let Some(q) = quantized {
-            generate_quantized_tokens(q, backend, &prompt, &mut sampler, max_new, |token| {
-                if let Some(bytes) = tokenizer.token_bytes(token) {
-                    pending.extend_from_slice(bytes);
-                }
-                flush_utf8(&mut pending, &mut *sink)
-            })?;
-        } else {
-            graph.truncate(*fixed_len);
-            let mut generator = CachedGenerator::new(graph, lm);
-            let result = generator.generate_stream(
-                graph,
-                backend,
-                lm,
-                &prompt,
-                &mut sampler,
-                &GenerateConfig::new(max_new),
-                |token| {
-                    if let Some(bytes) = tokenizer.token_bytes(token) {
+        loop {
+            match rx.recv() {
+                Ok(Reply::Token(token)) => {
+                    if let Some(bytes) = self.tokenizer.token_bytes(token) {
                         pending.extend_from_slice(bytes);
                     }
-                    flush_utf8(&mut pending, &mut *sink)
-                },
-            );
-            graph.truncate(*fixed_len);
-            result?;
+                    flush_utf8(&mut pending, sink)?;
+                }
+                Ok(Reply::Done(Ok(()))) => break,
+                Ok(Reply::Done(Err(e))) => return Err(e),
+                Err(_) => return Err(Error::io("serve: inference worker stopped")),
+            }
         }
         if !pending.is_empty() {
             sink(&String::from_utf8_lossy(&pending))?;
@@ -302,7 +434,6 @@ fn start(
         graph,
         lm,
         tokenizer,
-        fixed_len,
         num_parameters,
     } = load_model(model_dir)?;
     let quantized = match options.quantized {
@@ -317,15 +448,33 @@ fn start(
         vocab_size: tokenizer.vocab_size(),
         num_parameters,
     };
-    let completer = ModelCompleter {
-        state: Mutex::new(State {
+    let max_seq_len = lm.config().max_seq_len;
+    // 量子化推論はバッチ非対応なので、そのときは runner を作らない。
+    let runner = if quantized.is_some() {
+        None
+    } else {
+        Some(BatchRunner::new(&graph, &lm, MAX_BATCH)?)
+    };
+    let worker = Worker {
+        state: State {
             graph,
             lm,
-            tokenizer,
-            fixed_len,
             backend,
             quantized,
-        }),
+        },
+        runner,
+        jobs: HashMap::new(),
+        next_id: 0,
+    };
+    let (jobs_tx, jobs_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("nexyra-serve-worker".into())
+        .spawn(move || worker.run(jobs_rx))
+        .map_err(|e| Error::io(format!("serve worker: {e}")))?;
+    let completer = ModelCompleter {
+        jobs: Mutex::new(jobs_tx),
+        tokenizer: Arc::new(tokenizer),
+        max_seq_len,
         defaults: defaults.clone(),
         counter: AtomicU64::new(0),
     };

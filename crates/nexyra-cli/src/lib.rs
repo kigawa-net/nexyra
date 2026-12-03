@@ -311,7 +311,6 @@ pub(crate) struct LoadedModel {
     pub(crate) graph: Graph,
     pub(crate) lm: TransformerLm,
     pub(crate) tokenizer: BpeTokenizer,
-    pub(crate) fixed_len: usize,
     pub(crate) num_parameters: usize,
 }
 
@@ -333,7 +332,6 @@ pub(crate) fn load_model(dir: &Path) -> Result<LoadedModel, Error> {
     let mut graph = Graph::new();
     // 初期値は直後の load で全パラメータが置き換わるので seed は何でもよい。
     let lm = TransformerLm::init(&mut graph, config, 0)?;
-    let fixed_len = graph.len();
     Trainer::load(
         &mut graph,
         &lm,
@@ -349,7 +347,6 @@ pub(crate) fn load_model(dir: &Path) -> Result<LoadedModel, Error> {
         graph,
         lm,
         tokenizer,
-        fixed_len,
         num_parameters,
     })
 }

@@ -70,7 +70,7 @@ GPU バックエンドは `unsafe` を許可し、OS・GPU ドライバ API の�
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-cli` | CLI エントリポイント・モデル保存/読み込み・合成ルート・GPU 検出 | core, api, train, infer, runtime, autograd, backend-cpu, backend-vulkan, backend-levelzero, backend-hip, compute, lm, storage, tokenizer | 3 |
+| `nexyra-cli` | CLI エントリポイント・モデル保存/読み込み・合成ルート・GPU 検出・API 配信の生成ワーカー（`BatchRunner` 接続） | core, api, train, infer, runtime, autograd, backend-cpu, backend-vulkan, backend-levelzero, backend-hip, compute, lm, storage, tokenizer | 3 |
 
 ## 追加時のルール
 
