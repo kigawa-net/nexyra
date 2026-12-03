@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use nexyra_backend_cpu::CpuBackend;
+use nexyra_backend_vulkan::VulkanBackend;
 
 use super::*;
 
@@ -168,6 +169,28 @@ fn one_sgd_step_reduces_or_keeps_finite_loss() {
     let after = g.value(l1).unwrap().to_vec()[0];
     assert!(before.is_finite() && after.is_finite());
     assert!(after < before, "{before} -> {after}");
+}
+
+#[test]
+fn forward_with_vulkan_backend_matches_cpu() {
+    if !VulkanBackend::is_available() {
+        return;
+    }
+    let (mut g, lm) = setup(false);
+    let tokens = [1u32, 3, 2, 5];
+    let cpu_node = lm.forward(&mut g, &CpuBackend::new(), &tokens).unwrap();
+    let cpu = g.value(cpu_node).unwrap().to_vec();
+    let gpu_node = lm
+        .forward(&mut g, &VulkanBackend::new().unwrap(), &tokens)
+        .unwrap();
+    let gpu = g.value(gpu_node).unwrap().to_vec();
+    assert_eq!(cpu.len(), gpu.len());
+    let max_diff = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-3, "max diff {max_diff}");
 }
 
 #[test]

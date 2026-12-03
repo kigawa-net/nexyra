@@ -18,6 +18,8 @@ use core::ffi::c_void;
 use core::ptr;
 use std::sync::{Mutex, MutexGuard};
 
+use nexyra_backend_cpu::CpuBackend;
+use nexyra_compute::{Backend, Device, DeviceKind};
 use nexyra_core::{Error, Result};
 
 use ffi::{check, cstr, Fns, Handle, Library};
@@ -1550,6 +1552,127 @@ fn pack_i8(data: &[i8]) -> Vec<u32> {
     words
 }
 
+impl Backend for VulkanBackend {
+    fn device(&self) -> Device {
+        Device::new(DeviceKind::Vulkan, 0)
+    }
+
+    fn name(&self) -> &'static str {
+        "vulkan"
+    }
+
+    fn vram_bytes(&self) -> Option<u64> {
+        Some(self.vram_bytes())
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn add(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        let got = VulkanBackend::add(self, a, b)?;
+        if got.len() != out.len() {
+            return Err(Error::shape(format!(
+                "vulkan add: expected out.len()={}, got {}",
+                got.len(),
+                out.len()
+            )));
+        }
+        out.copy_from_slice(&got);
+        Ok(())
+    }
+
+    fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().sub(a, b, out)
+    }
+
+    fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().mul(a, b, out)
+    }
+
+    fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().div(a, b, out)
+    }
+
+    fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        let got = VulkanBackend::matmul(self, a, b, m, k, n)?;
+        if got.len() != out.len() {
+            return Err(Error::shape(format!(
+                "vulkan matmul: expected out.len()={}, got {}",
+                got.len(),
+                out.len()
+            )));
+        }
+        out.copy_from_slice(&got);
+        Ok(())
+    }
+
+    fn transpose(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        CpuBackend::new().transpose(a, out, rows, cols)
+    }
+
+    fn sum(&self, a: &[f32]) -> Result<f32> {
+        CpuBackend::new().sum(a)
+    }
+
+    fn mean(&self, a: &[f32]) -> Result<f32> {
+        CpuBackend::new().mean(a)
+    }
+
+    fn max(&self, a: &[f32]) -> Result<f32> {
+        CpuBackend::new().max(a)
+    }
+
+    fn relu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().relu(a, out)
+    }
+
+    fn silu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().silu(a, out)
+    }
+
+    fn gelu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
+        CpuBackend::new().gelu(a, out)
+    }
+
+    fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+        CpuBackend::new().softmax(a, out, rows, cols)
+    }
+
+    fn rms_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        CpuBackend::new().rms_norm(x, weight, out, rows, cols, eps)
+    }
+
+    fn layer_norm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        CpuBackend::new().layer_norm(x, weight, bias, out, rows, cols, eps)
+    }
+}
+
 impl nexyra_compute::QuantizedMatmul for VulkanBackend {
     fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
         VulkanBackend::matmul_i8(self, x, w, m, k, n)
@@ -2451,6 +2574,35 @@ mod tests {
             // 再利用したバッファに前回の内容が残っていても結果に影響しない。
             let zeros = vec![0.0f32; m * k];
             assert_eq!(be.add(&zeros, &zeros).unwrap(), zeros);
+        });
+    }
+
+    #[test]
+    fn backend_trait_mixes_gpu_and_cpu_fallback() {
+        if !VulkanBackend::is_available() {
+            return;
+        }
+        for_each_device(|be| {
+            assert_eq!(be.name(), "vulkan");
+            assert_eq!(be.device().kind(), DeviceKind::Vulkan);
+            assert!(<VulkanBackend as Backend>::vram_bytes(be).is_some());
+
+            let a = [1.0f32, -2.0, 3.0, 0.0];
+            let b = [0.5f32, 2.0, -1.5, 4.0];
+            let mut out = [0.0f32; 4];
+            Backend::add(be, &a, &b, &mut out).unwrap();
+            assert_eq!(out, [1.5, 0.0, 1.5, 4.0]);
+            Backend::sub(be, &a, &b, &mut out).unwrap();
+            assert_eq!(out, [0.5, -4.0, 4.5, -4.0]);
+            Backend::relu(be, &a, &mut out).unwrap();
+            assert_eq!(out, [1.0, 0.0, 3.0, 0.0]);
+            assert!((Backend::sum(be, &a).unwrap() - 2.0).abs() < 1e-6);
+
+            let x = [1.0f32, 2.0, 3.0, 4.0];
+            let y = [5.0f32, 6.0, 7.0, 8.0];
+            let mut m = [0.0f32; 4];
+            Backend::matmul(be, &x, &y, &mut m, 2, 2, 2).unwrap();
+            assert_eq!(m, [19.0, 22.0, 43.0, 50.0]);
         });
     }
 

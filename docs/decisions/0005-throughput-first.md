@@ -10,7 +10,8 @@
 
 - API はモデルを `Mutex` で直列化し、生成を 1 リクエストずつ処理する
 - 推論は `CachedGenerator` の 1 系列ずつで、バッチ推論がない
-- CLI / API は `CpuBackend` 固定で、Vulkan は `Backend` トレイトを実装していない
+- CLI / API の f32 経路は `CpuBackend` 固定で、Vulkan は `Backend` を実装済み
+  （add / matmul を GPU、他は CPU フォールバック）だが f32 の生成・配信では未選択
 - 分散学習は 2〜4 ランクで動くが、AllReduce をステップ末尾で同期的に待つ
 - 転送時の圧縮・量子化フラグは定義だけで、実装されていない
 
