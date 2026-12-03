@@ -410,8 +410,8 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
 
 /// 量子化した重みで自己回帰生成する。
 ///
-/// KV cache を持たないため、各ステップで系列全体を計算し直す。`max_seq_len` に
-/// 達したら打ち切る。系列長・語彙の検査は通常の生成と同じ。
+/// 最初のプロンプトだけまとめて計算し、以降は KV cache に 1 トークンずつ追記する。
+/// `max_seq_len` に達したら打ち切る。系列長・語彙の検査は通常の生成と同じ。
 fn generate_quantized(
     graph: &Graph,
     lm: &TransformerLm,
@@ -449,19 +449,30 @@ fn generate_quantized(
         InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
     };
     let vocab = cfg.vocab_size;
+    let mut cache = model.new_cache();
+    let mut logits = model.forward_step_with(prompt, &mut cache, exec.as_ref())?;
     let mut tokens = prompt.to_vec();
     sampler.observe(&tokens);
-    for _ in 0..max_new {
+    for step in 0..max_new {
         if tokens.len() >= cfg.max_seq_len {
             break;
         }
-        let logits = model.forward_with(&tokens, exec.as_ref())?;
-        let start = (tokens.len() - 1) * vocab;
+        let rows = logits.len() / vocab;
+        if rows == 0 || logits.len() % vocab != 0 {
+            return Err(Error::invalid_argument(
+                "logits shape does not match [seq, vocab]",
+            ));
+        }
+        let start = (rows - 1) * vocab;
         let last = logits
             .get(start..start + vocab)
             .ok_or_else(|| Error::invalid_argument("logits shape does not match [seq, vocab]"))?;
         let next = sampler.sample(last)?;
         tokens.push(next);
+        if step + 1 == max_new || tokens.len() >= cfg.max_seq_len {
+            break;
+        }
+        logits = model.forward_step_with(&[next], &mut cache, exec.as_ref())?;
     }
     Ok(tokens)
 }
