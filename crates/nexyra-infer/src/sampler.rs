@@ -23,6 +23,8 @@ pub struct SamplingConfig {
     pub top_p: f32,
     /// PRNG のシード。0 でもよい。
     pub seed: u64,
+    /// 繰り返しペナルティ。1.0 で無効。1.0 以上かつ有限。
+    pub repetition_penalty: f32,
 }
 
 impl Default for SamplingConfig {
@@ -32,6 +34,7 @@ impl Default for SamplingConfig {
             top_k: None,
             top_p: 1.0,
             seed: 0,
+            repetition_penalty: 1.0,
         }
     }
 }
@@ -41,6 +44,8 @@ impl Default for SamplingConfig {
 pub struct Sampler {
     config: SamplingConfig,
     state: u64,
+    /// これまでに観測したトークン。繰り返しペナルティに使う。
+    seen: Vec<bool>,
 }
 
 /// splitmix64 の 1 ステップ（シード拡散用）。
@@ -91,12 +96,21 @@ impl Sampler {
         if config.top_k == Some(0) {
             return Err(Error::invalid_argument("top_k must be >= 1"));
         }
+        if !config.repetition_penalty.is_finite() || config.repetition_penalty < 1.0 {
+            return Err(Error::invalid_argument(
+                "repetition_penalty must be finite and >= 1",
+            ));
+        }
         // seed=0 でも xorshift の不動点（状態 0）にならないよう拡散する。
         let mut state = splitmix64(config.seed);
         if state == 0 {
             state = 0x9E37_79B9_7F4A_7C15;
         }
-        Ok(Self { config, state })
+        Ok(Self {
+            config,
+            state,
+            seen: Vec::new(),
+        })
     }
 
     /// 現在の設定を返す。
@@ -125,13 +139,62 @@ impl Sampler {
     /// → top-k → top-p（累積確率が `top_p` 以上になる最小の上位集合、最低 1 個）
     /// → 再正規化 → PRNG で抽選。確率が同じ要素はインデックスの小さい方が上位。
     /// 非有限値の扱いはモジュール doc を参照。
+    ///
+    /// `repetition_penalty > 1.0` のときは、[`Self::observe`] とそれまでの生成で
+    /// 観測したトークンの logit を抑えてから抽選する。
     pub fn sample(&mut self, logits: &[f32]) -> Result<u32> {
         if logits.is_empty() {
             return Err(Error::invalid_argument("logits must not be empty"));
         }
-        if self.config.temperature == 0.0 {
-            return greedy(logits);
+        let adjusted = self.penalized(logits);
+        let logits = adjusted.as_deref().unwrap_or(logits);
+        let token = if self.config.temperature == 0.0 {
+            greedy(logits)?
+        } else {
+            self.sample_probs(logits)?
+        };
+        self.remember(token);
+        Ok(token)
+    }
+
+    /// 観測済みトークンに繰り返しペナルティを適用した logits を返す。
+    /// ペナルティが 1.0（無効）なら `None`。
+    fn penalized(&self, logits: &[f32]) -> Option<Vec<f32>> {
+        let penalty = self.config.repetition_penalty;
+        if penalty <= 1.0 {
+            return None;
         }
+        let mut out = logits.to_vec();
+        for (i, seen) in self.seen.iter().enumerate().take(out.len()) {
+            if !*seen {
+                continue;
+            }
+            if out[i] > 0.0 {
+                out[i] /= penalty;
+            } else {
+                out[i] *= penalty;
+            }
+        }
+        Some(out)
+    }
+
+    /// 指定したトークンを「観測済み」として記録する。プロンプトを渡すのに使う。
+    pub fn observe(&mut self, tokens: &[u32]) {
+        for &token in tokens {
+            self.remember(token);
+        }
+    }
+
+    fn remember(&mut self, token: u32) {
+        let index = token as usize;
+        if self.seen.len() <= index {
+            self.seen.resize(index + 1, false);
+        }
+        self.seen[index] = true;
+    }
+
+    /// 温度 > 0 の抽選本体。
+    fn sample_probs(&mut self, logits: &[f32]) -> Result<u32> {
         let t = f64::from(self.config.temperature);
         let max = logits
             .iter()
@@ -204,6 +267,7 @@ mod tests {
             top_k,
             top_p,
             seed,
+            repetition_penalty: 1.0,
         })
         .unwrap()
     }
@@ -286,6 +350,32 @@ mod tests {
     }
 
     #[test]
+    fn repetition_penalty_avoids_observed_token() {
+        let mut s = Sampler::new(SamplingConfig {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            ..SamplingConfig::default()
+        })
+        .unwrap();
+        s.observe(&[1]);
+        // token 1 が最大だが、観測済みなので 1.0 / 2 = 0.5 に下がり token 0 が勝つ。
+        assert_eq!(s.sample(&[0.9, 1.0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn repetition_penalty_records_sampled_tokens() {
+        let mut s = Sampler::new(SamplingConfig {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            ..SamplingConfig::default()
+        })
+        .unwrap();
+        assert_eq!(s.sample(&[0.9, 1.0]).unwrap(), 1);
+        // 直前の 1 がペナルティを受け、次は 0 が選ばれる。
+        assert_eq!(s.sample(&[0.9, 1.0]).unwrap(), 0);
+    }
+
+    #[test]
     fn invalid_inputs_and_non_finite() {
         let mut s = sampler(1.0, None, 1.0, 0);
         assert!(s.sample(&[]).is_err());
@@ -312,6 +402,13 @@ mod tests {
             ..SamplingConfig::default()
         })
         .is_err());
+        for bad in [0.5, f32::NAN, f32::INFINITY] {
+            assert!(Sampler::new(SamplingConfig {
+                repetition_penalty: bad,
+                ..SamplingConfig::default()
+            })
+            .is_err());
+        }
         // NaN は選ばれない。+inf は選ばれる。
         for _ in 0..50 {
             assert_eq!(s.sample(&[f32::NAN, 0.0, f32::NEG_INFINITY]).unwrap(), 1);

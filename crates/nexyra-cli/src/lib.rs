@@ -360,6 +360,7 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
         top_k: args.top_k,
         top_p: args.top_p,
         seed: args.seed,
+        repetition_penalty: 1.0,
     })?;
     let prompt = tokenizer.encode(&args.prompt)?;
     let mut generator = CachedGenerator::new(&graph, &lm);

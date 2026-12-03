@@ -34,6 +34,9 @@ use crate::args::ServeArgs;
 use crate::error::CliError;
 use crate::{load_model, LoadedModel};
 
+/// 小さなデモモデルが同じ語句を繰り返すのを抑えるペナルティ。
+const REPETITION_PENALTY: f32 = 1.3;
+
 /// サーバー側の既定値。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServeDefaults {
@@ -113,6 +116,7 @@ impl Completer for ModelCompleter {
             top_k: None,
             top_p: 1.0,
             seed,
+            repetition_penalty: REPETITION_PENALTY,
         })?;
 
         let mut guard = self.lock();
@@ -162,6 +166,7 @@ impl Completer for ModelCompleter {
             top_k: None,
             top_p: 1.0,
             seed,
+            repetition_penalty: REPETITION_PENALTY,
         })?;
 
         let mut guard = self.lock();

@@ -114,6 +114,7 @@ impl Generator {
             )));
         }
         let mut tokens = prompt.to_vec();
+        sampler.observe(&tokens);
         for _ in 0..config.max_new_tokens {
             if tokens.len() >= cfg.max_seq_len {
                 break;
@@ -202,6 +203,7 @@ impl CachedGenerator {
         }
         self.cache.reset();
         let mut tokens = prompt.to_vec();
+        sampler.observe(&tokens);
         let vocab = cfg.vocab_size;
         for step in 0..config.max_new_tokens {
             if tokens.len() >= cfg.max_seq_len {
@@ -255,6 +257,7 @@ mod tests {
             top_k: None,
             top_p: 1.0,
             seed: 0,
+            repetition_penalty: 1.0,
         })
         .unwrap()
     }
@@ -265,6 +268,7 @@ mod tests {
             top_k: None,
             top_p: 1.0,
             seed,
+            repetition_penalty: 1.0,
         })
         .unwrap()
     }
