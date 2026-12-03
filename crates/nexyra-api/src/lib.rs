@@ -46,6 +46,10 @@ pub struct CompletionRequest {
     pub temperature: f32,
     /// SSE でストリーミングするか。
     pub stream: bool,
+    /// 受付の優先度（0..=255、大きいほど先）。省略時は 0。
+    ///
+    /// OpenAI 互換 API の拡張。バッチ推論の待ち行列で同じ実効優先度なら古い順。
+    pub priority: u8,
 }
 
 /// テキスト補完レスポンス。
@@ -369,6 +373,19 @@ fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
     }
 }
 
+fn parse_priority(json: &Json) -> std::result::Result<u8, String> {
+    match json.get("priority") {
+        None | Some(Json::Null) => Ok(0),
+        Some(Json::Number(n)) => {
+            if n.fract() != 0.0 || *n < 0.0 || *n > 255.0 {
+                return Err("'priority' must be an integer in 0..=255".into());
+            }
+            Ok(*n as u8)
+        }
+        Some(_) => Err("'priority' must be a number".into()),
+    }
+}
+
 fn parse_completion_request(req: &http::Request) -> std::result::Result<CompletionRequest, String> {
     if !req.has_content_length {
         return Err("Content-Length header is required".into());
@@ -414,6 +431,7 @@ fn parse_completion_request(req: &http::Request) -> std::result::Result<Completi
         max_tokens,
         temperature,
         stream,
+        priority: parse_priority(&json)?,
     })
 }
 
@@ -485,6 +503,7 @@ fn chat_request(req: &http::Request) -> std::result::Result<CompletionRequest, S
         max_tokens,
         temperature,
         stream,
+        priority: parse_priority(&json)?,
     })
 }
 
