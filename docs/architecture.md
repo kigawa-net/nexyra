@@ -255,8 +255,9 @@ text
 `ModelCompleter` 経由で、モデルを所有する単一の生成ワーカーへリクエストを積みます。
 `f32` 推論では `BatchRunner`（`forward_step_batch`・`LmBatchCache`・`KvCachePool`・
 `PrefixCache`）が複数系列をまとめて 1 トークンずつ進め、量子化推論はワーカー内で
-1 系列ずつ実行します。待ち時間上限・優先度を持つスケジューラとブロック単位の
-KV cache ページングはまだありません（7.2）。
+1 系列ずつ実行します。優先度と分割 prefill を持つスケジューラは実装済みです。
+デコード込みのトークン予算・待ち時間上限とブロック単位の KV cache ページングは
+まだありません（7.2）。
 
 ### 3.2 動的ニューラル経路（◐ 部品のみ）
 
@@ -406,7 +407,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きリクエストキュー（64 件）、購読解除時の `cancel`、優先度（API の `priority`）と待ちステップによるエージングは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。最大バッチトークン・待ち時間上限・明示的なキャンセル API は未対応 | 最大バッチトークンと締切に基づく受付制御 |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill は実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。デコード込みの最大バッチトークン・待ち時間上限・明示的なキャンセル API は未対応 | 締切に基づく受付制御とデコード込みのトークン予算 |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）は実装済み。ブロック単位のページングは未了 | ブロック単位の KV cache プール |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -436,8 +437,9 @@ client
   cache から除去して空き枠に次のリクエストを入れる簡易 continuous batching（実装済み）。
   `cancel` で待機中・実行中の系列を取り消し、cache をプールへ戻せる（実装済み）。
 - `BatchScheduler`: 待ち行列の上限（64 件）によるバックプレッシャ、優先度
-  （0..=255）と待ちステップによるエージング（同値は FIFO）は実装済み。
-  最大バッチトークンと明示的な待ち時間上限（締切）は未実装。
+  （0..=255）と待ちステップによるエージング（同値は FIFO）、`max_prefill_tokens`
+  による prefill の分割（実装済み）。デコード込みの最大バッチトークンと
+  明示的な待ち時間上限（締切）は未実装。
 - `KvCachePool`: 完了系列の層キャッシュを系列単位で空にして再利用する（実装済み）。
 - `PrefixCache`: 完了したプロンプトの KV cache をトークン列で保持し、同じ prefix を
   持つ次のリクエストで残りだけを prefill する（実装済み、連続領域ベース）。
@@ -448,9 +450,9 @@ client
 
 現状は `forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`（キャンセル付き）・
 `KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）・
-API の生成ワーカー（上限付きキュー、優先度とエージング）まで実装済み。`f32` 推論は
-複数リクエストをバッチし、量子化推論はワーカー内で直列に処理する。残りは
-最大バッチトークン・待ち時間上限と、ブロック単位の KV cache ページングである。
+API の生成ワーカー（上限付きキュー、優先度とエージング、分割 prefill）まで実装済み。
+`f32` 推論は複数リクエストをバッチし、量子化推論はワーカー内で直列に処理する。残りは
+デコード込みの最大バッチトークン・待ち時間上限と、ブロック単位の KV cache ページングである。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -476,7 +478,7 @@ API の生成ワーカー（上限付きキュー、優先度とエージング�
 
 | 順 | 作業 | 効果 | 主な変更先 |
 | --- | --- | --- | --- |
-| 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli`（生成ワーカー・`BatchRunner`・優先度付きスケジューラは実装済み） |
+| 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli`（生成ワーカー・`BatchRunner`・優先度付きスケジューラ・分割 prefill は実装済み） |
 | 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer`（`forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`・`KvCachePool`・`PrefixCache` は実装済み） |
 | 3 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする | 大 | `nexyra-backend-vulkan`, `nexyra-cli` |
 | 4 | VRAM 検出とデバイス情報の `mesh` / `protocol` 接続（Vulkan / Level Zero / HIP 実装済み） | 大 | `nexyra-mesh`, `nexyra-protocol`, `nexyra-scheduler`, `nexyra-runtime` |
@@ -642,9 +644,11 @@ drain のタイムアウトは実行層の責務です。
 7. **API の並行性とバッチ推論**: API は生成ワーカーに接続し、`f32` 推論は
    `BatchRunner` で複数系列をまとめて進める。量子化推論はワーカー内で直列。
    キューは上限付きで、優先度（0..=255）と待ちステップによるエージングで受付順を
-   決め、購読をやめた系列は `BatchRunner::cancel` で除去する。完了したプロンプトは
-   `PrefixCache` で保持し、同じ prefix の prefill を省く。次は最大バッチトークン・
-   待ち時間上限、明示的なキャンセル API、ブロック単位の KV cache ページングを進める。
+   決め、長いプロンプトは `max_prefill_tokens` で分割して他の系列のデコードを
+   止めない。購読をやめた系列は `BatchRunner::cancel` で除去する。完了したプロンプトは
+   `PrefixCache` で保持し、同じ prefix の prefill を省く。次はデコード込みの
+   最大バッチトークン・待ち時間上限、明示的なキャンセル API、ブロック単位の
+   KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
    GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は

@@ -441,6 +441,20 @@ impl Pending {
     }
 }
 
+/// プロンプトを prefill 中のリクエスト。
+#[derive(Debug)]
+struct Prefill {
+    id: u64,
+    prompt: Vec<u32>,
+    cache: LmCache,
+    /// 次に処理するプロンプト位置。
+    pos: usize,
+    sampler: Sampler,
+    max_new: usize,
+    eos: Option<u32>,
+    stop_on_eos: bool,
+}
+
 /// 途中でリクエストを追加できる簡易 continuous batching 実行器。
 ///
 /// `step` の境界で待ち行列から受付し、系列ごとに 1 トークンずつ進める。
@@ -453,16 +467,20 @@ pub struct BatchRunner {
     max_seq_len: usize,
     pending: std::collections::VecDeque<Pending>,
     active: Vec<Active>,
+    prefilling: Vec<Prefill>,
     cache: LmBatchCache,
     pool: KvCachePool,
     prefix: PrefixCache,
+    /// 1 ステップで prefill するトークン数の上限。0 は無制限。
+    max_prefill_tokens: usize,
 }
 
 impl BatchRunner {
     /// 空の実行器を作る。`max_batch` は同時に走らせる系列数の上限。
     ///
-    /// prefix キャッシュは無効。共有 prefix を再利用するには
-    /// [`BatchRunner::with_prefix_cache`] を使う。
+    /// prefix キャッシュは無効で、prefill は 1 ステップで完了させる。共有 prefix や
+    /// prefill の分割を使うには [`BatchRunner::with_prefix_cache`] または
+    /// [`BatchRunner::with_limits`] を使う。
     pub fn new(graph: &Graph, lm: &TransformerLm, max_batch: usize) -> Result<Self> {
         Self::with_prefix_cache(graph, lm, max_batch, 0)
     }
@@ -473,6 +491,21 @@ impl BatchRunner {
         lm: &TransformerLm,
         max_batch: usize,
         max_prefix_entries: usize,
+    ) -> Result<Self> {
+        Self::with_limits(graph, lm, max_batch, max_prefix_entries, 0)
+    }
+
+    /// prefix キャッシュと prefill の分割を指定して実行器を作る。
+    ///
+    /// `max_prefill_tokens` は 1 ステップで処理するプロンプトトークン数の上限。
+    /// 0 なら無制限（プロンプトを 1 ステップで prefill する）。長いプロンプトで
+    /// 他の系列のデコードを止めないようにするには小さめの値を指定する。
+    pub fn with_limits(
+        graph: &Graph,
+        lm: &TransformerLm,
+        max_batch: usize,
+        max_prefix_entries: usize,
+        max_prefill_tokens: usize,
     ) -> Result<Self> {
         if max_batch == 0 {
             return Err(Error::invalid_argument(
@@ -487,9 +520,11 @@ impl BatchRunner {
             max_seq_len: cfg.max_seq_len,
             pending: std::collections::VecDeque::new(),
             active: Vec::new(),
+            prefilling: Vec::new(),
             cache: lm.new_batch_cache(0),
             pool: KvCachePool::new(max_batch),
             prefix: PrefixCache::new(max_prefix_entries),
+            max_prefill_tokens,
         })
     }
 
@@ -508,14 +543,24 @@ impl BatchRunner {
         self.active.len()
     }
 
+    /// prefill 中の系列数。
+    pub fn prefilling_len(&self) -> usize {
+        self.prefilling.len()
+    }
+
+    /// 1 ステップで prefill するトークン数の上限（0 は無制限）。
+    pub fn max_prefill_tokens(&self) -> usize {
+        self.max_prefill_tokens
+    }
+
     /// 待ち行列の長さ。
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
-    /// 実行中も待ちも無いか。
+    /// 実行中・prefill 中・待ちがすべて無いか。
     pub fn is_idle(&self) -> bool {
-        self.active.is_empty() && self.pending.is_empty()
+        self.active.is_empty() && self.prefilling.is_empty() && self.pending.is_empty()
     }
 
     /// 完了系列の KV cache を再利用するプール。
@@ -540,6 +585,17 @@ impl BatchRunner {
         self.pending
             .retain(|pending| !ids.contains(&pending.request.id));
         let mut cancelled = before - self.pending.len();
+
+        let mut kept_prefill = Vec::with_capacity(self.prefilling.len());
+        for prefill in self.prefilling.drain(..) {
+            if ids.contains(&prefill.id) {
+                cancelled += 1;
+                self.pool.give(prefill.cache.layers);
+            } else {
+                kept_prefill.push(prefill);
+            }
+        }
+        self.prefilling = kept_prefill;
 
         let mut keep = Vec::new();
         for (pos, sequence) in self.active.iter().enumerate() {
@@ -620,26 +676,28 @@ impl BatchRunner {
         Ok(())
     }
 
-    /// 空き枠に待ち行列から詰め、全系列を 1 トークンずつ進める。
-    pub fn step(
-        &mut self,
-        graph: &mut Graph,
-        be: &impl Backend,
-        lm: &TransformerLm,
-    ) -> Result<Vec<BatchEvent>> {
-        let vocab = self.vocab_size;
-        for pending in &mut self.pending {
-            pending.waited = pending.waited.saturating_add(1);
-        }
-        while self.active.len() < self.max_batch {
+    /// 空き枠（active + prefill 中 < `max_batch`）に待ち行列から詰める。
+    ///
+    /// cache の確保と prefix の取り出しだけを行い、prefill は [`Self::run_prefills`]
+    /// で進める。
+    fn admit_pending(&mut self, lm: &TransformerLm) {
+        while self.active.len() + self.prefilling.len() < self.max_batch {
             let Some(pos) = self.next_pending() else {
                 break;
             };
-            let Some(Pending { mut request, .. }) = self.pending.remove(pos) else {
+            let Some(Pending { request, .. }) = self.pending.remove(pos) else {
                 break;
             };
-            let prompt = std::mem::take(&mut request.prompt);
-            let (mut cache, start) = match self.prefix.take_longest(&prompt) {
+            let BatchRequest {
+                id,
+                prompt,
+                sampler,
+                max_new_tokens,
+                eos_token,
+                stop_on_eos,
+                ..
+            } = request;
+            let (cache, start) = match self.prefix.take_longest(&prompt) {
                 Some(mut cached) => {
                     let matched = cached.len();
                     // logits を得るために最後の 1 トークンは必ず prefill する。
@@ -655,27 +713,92 @@ impl BatchRunner {
                     0,
                 ),
             };
-            graph.truncate(self.fixed_len);
-            let node = lm.forward_step(graph, be, &prompt[start..], &mut cache)?;
-            let all = graph.value(node)?.to_vec();
-            let last = (prompt.len() - start - 1) * vocab;
-            let logits = all[last..last + vocab].to_vec();
-            request.sampler.observe(&prompt);
-            let prompt_len = prompt.len();
-            let tokens = prompt.clone();
-            self.cache.push(cache.layers, prompt_len)?;
-            self.active.push(Active {
-                id: request.id,
+            self.prefilling.push(Prefill {
+                id,
                 prompt,
-                tokens,
-                sampler: request.sampler,
-                logits,
-                generated: 0,
-                max_new: request.max_new_tokens,
-                eos: request.eos_token,
-                stop_on_eos: request.stop_on_eos,
+                cache,
+                pos: start,
+                sampler,
+                max_new: max_new_tokens,
+                eos: eos_token,
+                stop_on_eos,
             });
         }
+    }
+
+    /// prefill を 1 ステップ分進め、完了したリクエストを active に移す。
+    fn run_prefills(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+    ) -> Result<()> {
+        let vocab = self.vocab_size;
+        let mut budget = if self.max_prefill_tokens == 0 {
+            None
+        } else {
+            Some(self.max_prefill_tokens)
+        };
+        let mut i = 0;
+        while i < self.prefilling.len() {
+            if budget.is_some_and(|b| b == 0) {
+                break;
+            }
+            let start = self.prefilling[i].pos;
+            let total = self.prefilling[i].prompt.len();
+            let remaining = total - start;
+            let take = budget.map_or(remaining, |b| remaining.min(b.max(1)));
+            let end = start + take;
+            let (node, done) = {
+                let prefill = &mut self.prefilling[i];
+                graph.truncate(self.fixed_len);
+                let node =
+                    lm.forward_step(graph, be, &prefill.prompt[start..end], &mut prefill.cache)?;
+                prefill.pos = end;
+                (node, end == total)
+            };
+            if let Some(b) = &mut budget {
+                *b = b.saturating_sub(take);
+            }
+            if done {
+                let all = graph.value(node)?.to_vec();
+                let logits = all[all.len() - vocab..].to_vec();
+                let mut prefill = self.prefilling.remove(i);
+                prefill.sampler.observe(&prefill.prompt);
+                let prompt_len = prefill.prompt.len();
+                let tokens = prefill.prompt.clone();
+                self.cache.push(prefill.cache.layers, prompt_len)?;
+                self.active.push(Active {
+                    id: prefill.id,
+                    prompt: prefill.prompt,
+                    tokens,
+                    sampler: prefill.sampler,
+                    logits,
+                    generated: 0,
+                    max_new: prefill.max_new,
+                    eos: prefill.eos,
+                    stop_on_eos: prefill.stop_on_eos,
+                });
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// 空き枠に待ち行列から詰め、全系列を 1 トークンずつ進める。
+    pub fn step(
+        &mut self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        lm: &TransformerLm,
+    ) -> Result<Vec<BatchEvent>> {
+        let vocab = self.vocab_size;
+        for pending in &mut self.pending {
+            pending.waited = pending.waited.saturating_add(1);
+        }
+        self.admit_pending(lm);
+        self.run_prefills(graph, be, lm)?;
         graph.truncate(self.fixed_len);
         if self.active.is_empty() {
             return Ok(Vec::new());
@@ -1241,6 +1364,54 @@ mod tests {
             .any(|e| matches!(e, BatchEvent::Token { id: 1, .. })));
         let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
         assert_eq!(finals[&3], individual(&[3], 1, 64));
+    }
+
+    #[test]
+    fn batch_runner_chunked_prefill_matches_individual() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_limits(&g, &lm, 1, 0, 2).unwrap();
+        assert_eq!(runner.max_prefill_tokens(), 2);
+        runner.submit(request(1, &[1, 2, 3, 4, 5], 3)).unwrap();
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(runner.active_len(), 0);
+        assert_eq!(runner.prefilling_len(), 1);
+        assert!(!runner.is_idle());
+
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&1], individual(&[1, 2, 3, 4, 5], 3, 64));
+        assert_eq!(g.len(), runner.fixed_len());
+        assert!(runner.is_idle());
+    }
+
+    #[test]
+    fn batch_runner_decodes_while_prefill_is_chunked() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_limits(&g, &lm, 2, 0, 2).unwrap();
+        runner.submit(request(1, &[1], 3)).unwrap();
+        runner.submit(request(2, &[2, 3, 4, 5, 6], 2)).unwrap();
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BatchEvent::Token { id: 1, .. })));
+        assert_eq!(runner.active_len(), 1);
+        assert_eq!(runner.prefilling_len(), 1);
+
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&1], individual(&[1], 3, 64));
+        assert_eq!(finals[&2], individual(&[2, 3, 4, 5, 6], 2, 64));
+    }
+
+    #[test]
+    fn batch_runner_cancels_prefilling_request() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_limits(&g, &lm, 1, 0, 2).unwrap();
+        runner.submit(request(1, &[1, 2, 3, 4], 2)).unwrap();
+        runner.step(&mut g, &be, &lm).unwrap();
+        assert_eq!(runner.prefilling_len(), 1);
+        assert_eq!(runner.cancel(&[1]), 1);
+        assert!(runner.is_idle());
+        assert_eq!(runner.cache_pool().free_len(), 1);
     }
 
     #[test]
