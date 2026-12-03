@@ -176,6 +176,8 @@
 - HIP の行列積ハーネス（`Hip::matmul_hsaco`。A/B/C + m/k/n の契約、
   `kernels/hip/matmul_f32.hip` の参照カーネル、CPU 一致テストとベンチ。
   `NEXYRA_HIP_HSACO` を設定したときだけ実機で実行）
+- VRAM 検出（Vulkan / Level Zero / HIP）と `nexyra gpus` コマンド
+  （GPU 名と VRAM を TSV で表示。ソフトウェア Vulkan は除外）
 - SPIR-V カーネル（`kernels/vulkan/`）
 - CPU バックエンドとの結果一致テスト
 - Kernel Fusion の初期実装

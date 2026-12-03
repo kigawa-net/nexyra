@@ -72,10 +72,13 @@ pub struct DeviceMemoryInfo {
     pub vram_bytes: u64,
 }
 
+const DEVICE_TYPE_CPU: u32 = 4;
+
 /// compute 対応の Vulkan デバイスを列挙し、名前と VRAM を返す。
 ///
 /// バックエンド（パイプライン）は初期化しない。ノード情報の `GpuInfo` を作る
-/// 前段で使う。device-local ヒープを持たないデバイスは `vram_bytes = 0` になる。
+/// 前段で使う。ソフトウェア実装（llvmpipe など、`VK_PHYSICAL_DEVICE_TYPE_CPU`）は
+/// GPU として数えない。device-local ヒープを持たないデバイスは `vram_bytes = 0` になる。
 pub fn detect_devices() -> Result<Vec<DeviceMemoryInfo>> {
     let ctx = Context::new()?;
     let pds = ctx.physical_devices()?;
@@ -97,6 +100,9 @@ pub fn detect_devices() -> Result<Vec<DeviceMemoryInfo>> {
         };
         // SAFETY: pd は有効。props はドライバの書き込み量以上の領域を持つ。
         unsafe { (ctx.fns.get_physical_device_properties)(pd, &mut props) };
+        if props.device_type == DEVICE_TYPE_CPU {
+            continue;
+        }
         let mut mem_props = ffi::PhysicalDeviceMemoryProperties {
             memory_type_count: 0,
             memory_types: [ffi::MemoryType::default(); 32],

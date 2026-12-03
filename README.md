@@ -158,6 +158,9 @@ nexyra/
 ## クイックスタート
 
 ```bash
+# GPU の検出: Vulkan / Level Zero / HIP のデバイス名と VRAM を TSV で表示
+cargo run --release -p nexyra-cli -- gpus
+
 # 学習: BPE・LM・重みを model/ に保存（cosine + 勾配クリップ）
 cargo run --release -p nexyra-cli -- train \
   --corpus corpus.txt --out model --steps 200 \

@@ -1,8 +1,8 @@
 //! # nexyra-cli
 //!
 //! `nexyra` コマンドの実装。`main` は [`run`] を呼ぶだけの薄い入口で、
-//! 学習は [`run_train`]、生成は [`run_generate`]、API 配信は [`run_serve`] /
-//! [`start_server`] としてライブラリから直接呼べる。
+//! 学習は [`run_train`]、生成は [`run_generate`]、GPU 検出は [`run_gpus`]、
+//! API 配信は [`run_serve`] / [`start_server`] としてライブラリから直接呼べる。
 //!
 //! ## モデルディレクトリ
 //!
@@ -40,7 +40,6 @@ use nexyra_train::{LrSchedule, TokenDataset, TrainConfig, Trainer, ValidationCon
 pub use args::{parse_args, Command, GenerateArgs, ScheduleKind, ServeArgs, TrainArgs, USAGE};
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
 pub use serve::{run_serve, start_server, ServeDefaults};
-
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-cli";
 /// モデルディレクトリ内の設定ファイル名。
@@ -86,6 +85,17 @@ pub struct GenerateOutput {
     pub prompt_len: usize,
     /// `tokens` をデコードしたテキスト。
     pub text: String,
+}
+
+/// 検出した GPU 1 台。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedGpu {
+    /// 検出したバックエンド（`vulkan` / `levelzero` / `hip`）。
+    pub backend: &'static str,
+    /// デバイス名。
+    pub name: String,
+    /// VRAM（バイト）。取得できなければ 0。
+    pub vram_bytes: u64,
 }
 
 fn io_err(what: &str, path: &Path, e: &std::io::Error) -> Error {
@@ -380,6 +390,98 @@ pub fn run_generate(args: &GenerateArgs) -> Result<GenerateOutput, CliError> {
     })
 }
 
+/// Vulkan / Level Zero / HIP から GPU と VRAM を検出する。
+///
+/// ドライバが無いバックエンドは黙って飛ばす。それ以外のエラーは返す。
+pub fn detect_gpus() -> Result<Vec<DetectedGpu>, CliError> {
+    let mut gpus = Vec::new();
+
+    match nexyra_backend_vulkan::detect_devices() {
+        Ok(devices) => {
+            for device in devices {
+                gpus.push(DetectedGpu {
+                    backend: "vulkan",
+                    name: device.name,
+                    vram_bytes: device.vram_bytes,
+                });
+            }
+        }
+        Err(Error::Unsupported(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    match nexyra_backend_levelzero::LevelZero::open() {
+        Ok(levelzero) => match levelzero.memory_info() {
+            Ok(devices) => {
+                for device in devices {
+                    let name = if device.name.is_empty() {
+                        "levelzero".to_string()
+                    } else {
+                        device.name
+                    };
+                    gpus.push(DetectedGpu {
+                        backend: "levelzero",
+                        name,
+                        vram_bytes: device.memory_bytes,
+                    });
+                }
+            }
+            Err(Error::Unsupported(_)) => {}
+            Err(e) => return Err(e.into()),
+        },
+        Err(Error::Unsupported(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    match nexyra_backend_hip::Hip::open() {
+        Ok(hip) => match hip.memory_info() {
+            Ok((_free, total)) => gpus.push(DetectedGpu {
+                backend: "hip",
+                name: "hip".to_string(),
+                vram_bytes: total,
+            }),
+            Err(Error::Unsupported(_)) => {}
+            Err(e) => return Err(e.into()),
+        },
+        Err(Error::Unsupported(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    Ok(gpus)
+}
+
+fn format_vram(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else {
+        format!("{:.1} MiB", value / MIB)
+    }
+}
+
+/// 検出した GPU を TSV（backend, name, VRAM）で書く。
+pub fn run_gpus(out: &mut dyn Write) -> Result<(), CliError> {
+    let write_err = |e: std::io::Error| CliError::Runtime(Error::io(format!("stdout: {e}")));
+    let gpus = detect_gpus()?;
+    if gpus.is_empty() {
+        return writeln!(out, "no GPU detected").map_err(write_err);
+    }
+    for gpu in gpus {
+        writeln!(
+            out,
+            "{}\t{}\t{} ({} bytes)",
+            gpu.backend,
+            gpu.name,
+            format_vram(gpu.vram_bytes),
+            gpu.vram_bytes
+        )
+        .map_err(write_err)?;
+    }
+    Ok(())
+}
+
 fn execute(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
     let write_err = |e: std::io::Error| CliError::Runtime(Error::io(format!("stdout: {e}")));
     match parse_args(args)? {
@@ -387,6 +489,7 @@ fn execute(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         Command::Version => {
             writeln!(out, "nexyra {}", env!("CARGO_PKG_VERSION")).map_err(write_err)
         }
+        Command::Gpus => run_gpus(out),
         Command::Train(a) => {
             let s = run_train_logged(&a, out, &mut std::io::stderr())?;
             writeln!(out, "vocab: {}", s.vocab_size).map_err(write_err)?;
@@ -429,6 +532,29 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             // stderr が書けない場合にできることはない。
             let _ = writeln!(err, "{e}");
             e.exit_code()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_is_formatted_in_gib_or_mib() {
+        assert_eq!(format_vram(8 << 30), "8.0 GiB");
+        assert_eq!(format_vram(512 << 20), "512.0 MiB");
+    }
+
+    #[test]
+    fn gpus_output_is_tsv_or_a_message() {
+        let mut out = Vec::new();
+        run_gpus(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        if text != "no GPU detected\n" {
+            for line in text.lines() {
+                assert_eq!(line.split('\t').count(), 3, "{line:?}");
+            }
         }
     }
 }
