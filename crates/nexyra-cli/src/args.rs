@@ -77,6 +77,10 @@ SERVE OPTIONS:
     --max-tokens <N>    max tokens per request    [default: 16]
     --temperature <F>   default temperature       [default: 0.0]
     --seed <N>          base sampling seed        [default: 0]
+    --quantized <S>     quantize weights for inference: i8|i4 [default: off]
+    --backend <S>       execution backend for --quantized: cpu|vulkan
+                                                   [default: cpu]
+                        --backend without --quantized is a usage error.
 
 EXIT CODES:
     0 success, 1 runtime error, 2 usage error
@@ -287,6 +291,10 @@ pub struct ServeArgs {
     pub temperature: f32,
     /// サンプリングの基準シード（リクエストごとに連番を加える）。
     pub seed: u64,
+    /// 量子化推論の精度。`None` で通常の `f32` 推論。
+    pub quantized: Option<QuantizedMode>,
+    /// 量子化推論の実行先。`quantized` が `None` のときは無視される。
+    pub backend: InferenceBackend,
 }
 
 impl ServeArgs {
@@ -298,6 +306,8 @@ impl ServeArgs {
             max_tokens: 16,
             temperature: 0.0,
             seed: 0,
+            quantized: None,
+            backend: InferenceBackend::Cpu,
         }
     }
 }
@@ -530,17 +540,35 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, CliError> {
 }
 
 fn parse_serve(args: &[String]) -> Result<ServeArgs, CliError> {
-    const KEYS: [&str; 5] = ["model", "addr", "max-tokens", "temperature", "seed"];
+    const KEYS: [&str; 7] = [
+        "model",
+        "addr",
+        "max-tokens",
+        "temperature",
+        "seed",
+        "quantized",
+        "backend",
+    ];
     let mut o = Opts::parse(args, &KEYS, &[])?;
     let d = ServeArgs::new("");
     let model = o.required("model")?;
+    let quantized = match o.map.contains_key("quantized") {
+        true => Some(o.value("quantized", QuantizedMode::I8)?),
+        false => None,
+    };
+    let backend_given = o.map.contains_key("backend");
     let a = ServeArgs {
         model: model.into(),
         addr: o.value("addr", d.addr)?,
         max_tokens: o.positive("max-tokens", d.max_tokens)?,
         temperature: o.value("temperature", d.temperature)?,
         seed: o.value("seed", d.seed)?,
+        quantized,
+        backend: o.value("backend", d.backend)?,
     };
+    if backend_given && quantized.is_none() {
+        return Err(usage("--backend requires --quantized"));
+    }
     if a.addr.parse::<std::net::SocketAddr>().is_err() {
         return Err(usage(format!(
             "invalid --addr {:?} (expected <ip>:<port>)",
@@ -862,6 +890,7 @@ mod tests {
             (a.addr.as_str(), a.max_tokens, a.temperature, a.seed),
             ("127.0.0.1:8080", 16, 0.0, 0)
         );
+        assert_eq!((a.quantized, a.backend), (None, InferenceBackend::Cpu));
         let Command::Serve(a) = parse_args(&v(&[
             "serve",
             "--model=m",
@@ -880,6 +909,20 @@ mod tests {
             (a.addr.as_str(), a.max_tokens, a.temperature, a.seed),
             ("0.0.0.0:9000", 4, 0.5, 7)
         );
+        let Command::Serve(a) = parse_args(&v(&[
+            "serve",
+            "--model",
+            "m",
+            "--quantized",
+            "i4",
+            "--backend",
+            "vulkan",
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.quantized, Some(QuantizedMode::I4));
+        assert_eq!(a.backend, InferenceBackend::Vulkan);
         assert_eq!(parse_args(&v(&["serve", "-h"])).unwrap(), Command::Help);
     }
 
@@ -896,6 +939,14 @@ mod tests {
         assert!(is_usage(parse_args(&with(&["--temperature", "NaN"]))));
         assert!(is_usage(parse_args(&with(&["--bogus", "1"]))));
         assert!(is_usage(parse_args(&with(&["--seed", "abc"]))));
+        assert!(is_usage(parse_args(&with(&["--quantized", "i16"]))));
+        assert!(is_usage(parse_args(&with(&["--backend", "vulkan"]))));
+        assert!(is_usage(parse_args(&with(&[
+            "--quantized",
+            "i8",
+            "--backend",
+            "cuda"
+        ]))));
     }
 
     #[test]

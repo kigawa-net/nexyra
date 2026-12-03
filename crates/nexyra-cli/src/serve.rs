@@ -25,14 +25,16 @@ use std::sync::{Mutex, MutexGuard};
 use nexyra_api::{Completer, CompletionRequest, CompletionResponse, RunningServer, Server};
 use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
+use nexyra_backend_vulkan::VulkanBackend;
+use nexyra_compute::QuantizedMatmul;
 use nexyra_core::Error;
 use nexyra_infer::{CachedGenerator, GenerateConfig, Sampler, SamplingConfig};
-use nexyra_lm::TransformerLm;
+use nexyra_lm::{QuantizedTransformerLm, TransformerLm};
 use nexyra_tokenizer::BpeTokenizer;
 
-use crate::args::ServeArgs;
+use crate::args::{InferenceBackend, QuantizedMode, ServeArgs};
 use crate::error::CliError;
-use crate::{load_model, LoadedModel};
+use crate::{generate_quantized_tokens, load_model, LoadedModel};
 
 /// 小さなデモモデルが同じ語句を繰り返すのを抑えるペナルティ。
 const REPETITION_PENALTY: f32 = 1.3;
@@ -68,11 +70,35 @@ impl From<&ServeArgs> for ServeDefaults {
     }
 }
 
+/// `serve` の推論設定（量子化の有無と実行先）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InferenceOptions {
+    /// 量子化推論の精度。`None` で通常の `f32` 推論。
+    pub quantized: Option<QuantizedMode>,
+    /// 量子化推論の実行先。
+    pub backend: InferenceBackend,
+}
+
+impl From<&ServeArgs> for InferenceOptions {
+    fn from(a: &ServeArgs) -> Self {
+        Self {
+            quantized: a.quantized,
+            backend: a.backend,
+        }
+    }
+}
+
+struct QuantizedState {
+    lm: QuantizedTransformerLm,
+    exec: Box<dyn QuantizedMatmul>,
+}
+
 struct State {
     graph: Graph,
     lm: TransformerLm,
     tokenizer: BpeTokenizer,
     fixed_len: usize,
+    quantized: Option<QuantizedState>,
 }
 
 struct ModelCompleter {
@@ -126,19 +152,30 @@ impl Completer for ModelCompleter {
         if prompt.len() > max_seq {
             prompt.drain(..prompt.len() - max_seq);
         }
-        // 前回の中断などで残った中間ノードを捨ててから生成器を作る。
-        st.graph.truncate(st.fixed_len);
-        let mut generator = CachedGenerator::new(&st.graph, &st.lm);
-        let result = generator.generate(
-            &mut st.graph,
-            &CpuBackend::new(),
-            &st.lm,
-            &prompt,
-            &mut sampler,
-            &GenerateConfig::new(max_new),
-        );
-        st.graph.truncate(st.fixed_len);
-        let tokens = result?;
+        let tokens = if let Some(q) = &st.quantized {
+            generate_quantized_tokens(
+                &q.lm,
+                q.exec.as_ref(),
+                &prompt,
+                &mut sampler,
+                max_new,
+                |_| Ok(()),
+            )?
+        } else {
+            // 前回の中断などで残った中間ノードを捨ててから生成器を作る。
+            st.graph.truncate(st.fixed_len);
+            let mut generator = CachedGenerator::new(&st.graph, &st.lm);
+            let result = generator.generate(
+                &mut st.graph,
+                &CpuBackend::new(),
+                &st.lm,
+                &prompt,
+                &mut sampler,
+                &GenerateConfig::new(max_new),
+            );
+            st.graph.truncate(st.fixed_len);
+            result?
+        };
         let text = st.tokenizer.decode(&tokens[prompt.len()..])?;
         Ok(CompletionResponse { text, model })
     }
@@ -175,31 +212,48 @@ impl Completer for ModelCompleter {
             lm,
             tokenizer,
             fixed_len,
+            quantized,
         } = &mut *guard;
         let mut prompt = tokenizer.encode(&req.prompt)?;
         let max_seq = lm.config().max_seq_len;
         if prompt.len() > max_seq {
             prompt.drain(..prompt.len() - max_seq);
         }
-        graph.truncate(*fixed_len);
-        let mut generator = CachedGenerator::new(graph, lm);
         let mut pending: Vec<u8> = Vec::new();
-        let result = generator.generate_stream(
-            graph,
-            &CpuBackend::new(),
-            lm,
-            &prompt,
-            &mut sampler,
-            &GenerateConfig::new(max_new),
-            |token| {
-                if let Some(bytes) = tokenizer.token_bytes(token) {
-                    pending.extend_from_slice(bytes);
-                }
-                flush_utf8(&mut pending, &mut *sink)
-            },
-        );
-        graph.truncate(*fixed_len);
-        result?;
+        if let Some(q) = quantized {
+            generate_quantized_tokens(
+                &q.lm,
+                q.exec.as_ref(),
+                &prompt,
+                &mut sampler,
+                max_new,
+                |token| {
+                    if let Some(bytes) = tokenizer.token_bytes(token) {
+                        pending.extend_from_slice(bytes);
+                    }
+                    flush_utf8(&mut pending, &mut *sink)
+                },
+            )?;
+        } else {
+            graph.truncate(*fixed_len);
+            let mut generator = CachedGenerator::new(graph, lm);
+            let result = generator.generate_stream(
+                graph,
+                &CpuBackend::new(),
+                lm,
+                &prompt,
+                &mut sampler,
+                &GenerateConfig::new(max_new),
+                |token| {
+                    if let Some(bytes) = tokenizer.token_bytes(token) {
+                        pending.extend_from_slice(bytes);
+                    }
+                    flush_utf8(&mut pending, &mut *sink)
+                },
+            );
+            graph.truncate(*fixed_len);
+            result?;
+        }
         if !pending.is_empty() {
             sink(&String::from_utf8_lossy(&pending))?;
         }
@@ -254,6 +308,7 @@ fn start(
     model_dir: &Path,
     addr: &str,
     defaults: &ServeDefaults,
+    options: &InferenceOptions,
 ) -> Result<(RunningServer, ModelInfo), Error> {
     if defaults.max_tokens == 0 {
         return Err(Error::invalid_argument("serve: max_tokens must be > 0"));
@@ -270,6 +325,20 @@ fn start(
         fixed_len,
         num_parameters,
     } = load_model(model_dir)?;
+    let quantized = match options.quantized {
+        Some(mode) => {
+            let model = match mode {
+                QuantizedMode::I8 => lm.quantize(&graph)?,
+                QuantizedMode::I4 => lm.quantize_i4(&graph)?,
+            };
+            let exec: Box<dyn QuantizedMatmul> = match options.backend {
+                InferenceBackend::Cpu => Box::new(CpuBackend::new()),
+                InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
+            };
+            Some(QuantizedState { lm: model, exec })
+        }
+        None => None,
+    };
     let info = ModelInfo {
         vocab_size: tokenizer.vocab_size(),
         num_parameters,
@@ -280,6 +349,7 @@ fn start(
             lm,
             tokenizer,
             fixed_len,
+            quantized,
         }),
         defaults: defaults.clone(),
         counter: AtomicU64::new(0),
@@ -292,7 +362,7 @@ fn start(
 ///
 /// `addr` にポート 0 を指定すると空きポートが割り当てられる
 /// （[`RunningServer::addr`] で取得）。返された [`RunningServer`] を Drop
-/// または `shutdown` するまで待ち受ける。
+/// または `shutdown` するまで待ち受ける。通常の `f32` 推論を使う。
 ///
 /// # Errors
 ///
@@ -302,7 +372,20 @@ pub fn start_server(
     addr: &str,
     defaults: &ServeDefaults,
 ) -> Result<RunningServer, Error> {
-    start(model_dir, addr, defaults).map(|(s, _)| s)
+    start_server_with(model_dir, addr, defaults, &InferenceOptions::default())
+}
+
+/// [`start_server`] と同じだが、量子化の有無と実行バックエンドを指定できる。
+///
+/// `options.quantized` が `Some` のときはモデルをその場で量子化する。
+/// `backend` に Vulkan を指定して利用できなければエラーを返す。
+pub fn start_server_with(
+    model_dir: &Path,
+    addr: &str,
+    defaults: &ServeDefaults,
+    options: &InferenceOptions,
+) -> Result<RunningServer, Error> {
+    start(model_dir, addr, defaults, options).map(|(s, _)| s)
 }
 
 /// [`start_server`] で起動し、概要を 1 行 `out` に書いてから（通常は永久に）待機する。
@@ -313,7 +396,12 @@ pub fn start_server(
 ///
 /// [`start_server`] のエラー、または `out` への書き込み失敗（[`CliError::Runtime`]）。
 pub fn run_serve(args: &ServeArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let (server, info) = start(&args.model, &args.addr, &ServeDefaults::from(args))?;
+    let (server, info) = start(
+        &args.model,
+        &args.addr,
+        &ServeDefaults::from(args),
+        &InferenceOptions::from(args),
+    )?;
     writeln!(
         out,
         "serving vocab: {}, parameters: {}, listening on http://{}",

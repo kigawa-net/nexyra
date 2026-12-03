@@ -525,7 +525,8 @@ VRAM は Vulkan の `detect_devices` / `VulkanBackend::vram_bytes`、Level Zero 
 - 重みは INT8 / INT4、活性は必要に応じて INT8 に量子化する。CPU は INT8 / INT4 を実装済み。
   GPU は Vulkan の INT8 / INT4 行列積（i32 累積、16×16 共有メモリタイル）を実装し、
   `QuantizedMatmul` 経由で量子化線形層の `forward_with` から使える。CLI では
-  `nexyra generate --quantized i8|i4 --backend cpu|vulkan` で選ぶ。量子化生成は
+  `nexyra generate --quantized i8|i4 --backend cpu|vulkan` と
+  `nexyra serve --quantized i8|i4 --backend cpu|vulkan` で選ぶ。量子化生成は
   `QuantizedCache` と `forward_step_with` による増分推論（K/V は `f32` で保持）。
 - KV cache は系列ごとに予算を持ち、上限を超えたら batch を縮小するか cache を退避する。
 - モデルが 1 デバイスに収まらない場合は、層またはモジュール単位で分割し、

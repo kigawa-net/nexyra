@@ -44,7 +44,7 @@ pub use args::{
     TrainArgs, USAGE,
 };
 pub use error::{CliError, EXIT_RUNTIME, EXIT_USAGE};
-pub use serve::{run_serve, start_server, ServeDefaults};
+pub use serve::{run_serve, start_server, start_server_with, InferenceOptions, ServeDefaults};
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-cli";
 /// モデルディレクトリ内の設定ファイル名。
@@ -425,6 +425,26 @@ fn generate_quantized(
         QuantizedMode::I8 => lm.quantize(graph)?,
         QuantizedMode::I4 => lm.quantize_i4(graph)?,
     };
+    let exec: Box<dyn QuantizedMatmul> = match backend {
+        InferenceBackend::Cpu => Box::new(CpuBackend::new()),
+        InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
+    };
+    generate_quantized_tokens(&model, exec.as_ref(), prompt, sampler, max_new, |_| Ok(()))
+}
+
+/// 量子化モデルで自己回帰生成し、生成のたびに `on_token` を呼ぶ。
+///
+/// 最初のプロンプトだけまとめて計算し、以降は KV cache に 1 トークンずつ追記する。
+/// `max_seq_len` に達したら打ち切る。系列長・語彙の検査は通常の生成と同じ。
+/// `on_token` がエラーを返した時点で生成を止め、そのエラーを返す。
+pub(crate) fn generate_quantized_tokens(
+    model: &nexyra_lm::QuantizedTransformerLm,
+    exec: &dyn QuantizedMatmul,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    max_new: usize,
+    mut on_token: impl FnMut(u32) -> Result<(), Error>,
+) -> Result<Vec<u32>, Error> {
     if max_new == 0 {
         return Err(Error::invalid_argument(
             "generate: max_new must be non-zero",
@@ -444,13 +464,9 @@ fn generate_quantized(
             cfg.vocab_size
         )));
     }
-    let exec: Box<dyn QuantizedMatmul> = match backend {
-        InferenceBackend::Cpu => Box::new(CpuBackend::new()),
-        InferenceBackend::Vulkan => Box::new(VulkanBackend::new()?),
-    };
     let vocab = cfg.vocab_size;
     let mut cache = model.new_cache();
-    let mut logits = model.forward_step_with(prompt, &mut cache, exec.as_ref())?;
+    let mut logits = model.forward_step_with(prompt, &mut cache, exec)?;
     let mut tokens = prompt.to_vec();
     sampler.observe(&tokens);
     for step in 0..max_new {
@@ -469,10 +485,11 @@ fn generate_quantized(
             .ok_or_else(|| Error::invalid_argument("logits shape does not match [seq, vocab]"))?;
         let next = sampler.sample(last)?;
         tokens.push(next);
+        on_token(next)?;
         if step + 1 == max_new || tokens.len() >= cfg.max_seq_len {
             break;
         }
-        logits = model.forward_step_with(&[next], &mut cache, exec.as_ref())?;
+        logits = model.forward_step_with(&[next], &mut cache, exec)?;
     }
     Ok(tokens)
 }
