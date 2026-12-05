@@ -407,7 +407,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill は実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。デコード込みの最大バッチトークン・待ち時間上限・明示的なキャンセル API は未対応 | 締切に基づく受付制御とデコード込みのトークン予算 |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。デコード込みの最大バッチトークンと明示的なキャンセル API は未対応 | デコード込みのトークン予算 |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）は実装済み。ブロック単位のページングは未了 | ブロック単位の KV cache プール |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -438,8 +438,9 @@ client
   `cancel` で待機中・実行中の系列を取り消し、cache をプールへ戻せる（実装済み）。
 - `BatchScheduler`: 待ち行列の上限（64 件）によるバックプレッシャ、優先度
   （0..=255）と待ちステップによるエージング（同値は FIFO）、`max_prefill_tokens`
-  による prefill の分割（実装済み）。デコード込みの最大バッチトークンと
-  明示的な待ち時間上限（締切）は未実装。
+  による prefill の分割、`deadline_steps` による待ち切れ（`BatchEvent::Expired`）
+  は実装済み。API の生成ワーカーは 256 ステップで期限切れにする。
+  デコード込みの最大バッチトークンは未実装。
 - `KvCachePool`: 完了系列の層キャッシュを系列単位で空にして再利用する（実装済み）。
 - `PrefixCache`: 完了したプロンプトの KV cache をトークン列で保持し、次の
   リクエストとの最長共通接頭辞（LCP）までを再利用して残りだけを prefill する
@@ -653,10 +654,12 @@ drain のタイムアウトは実行層の責務です。
    `BatchRunner` で複数系列をまとめて進める。量子化推論はワーカー内で直列。
    キューは上限付きで、優先度（0..=255）と待ちステップによるエージングで受付順を
    決め、長いプロンプトは `max_prefill_tokens` で分割して他の系列のデコードを
-   止めない。購読をやめた系列は `BatchRunner::cancel` で除去する。完了したプロンプトは
+   止めない。購読をやめた系列は `BatchRunner::cancel` で除去し、待ち行列で
+   `deadline_steps` を超えた系列は `BatchEvent::Expired` で落とす（API 経由は
+   256 ステップ）。完了したプロンプトは
    `PrefixCache` で保持し、共通 prefix の prefill を省く。`GET /metrics` で
-   リクエスト数・TTFT・キャッシュヒットを公開する。次はデコード込みの
-   最大バッチトークン・待ち時間上限、tokens/sec の専用メトリクス、明示的な
+   リクエスト数・TTFT・キャッシュヒット・期限切れ数を公開する。次はデコード込みの
+   最大バッチトークン、tokens/sec の専用メトリクス、明示的な
    キャンセル API、ブロック単位の KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
