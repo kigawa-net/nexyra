@@ -92,11 +92,17 @@ fn matmul_simd_unchecked(
 mod avx2 {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
 
+    /// レジスタブロックの行数。
+    const MR: usize = 4;
+    /// レジスタブロックの列数（ymm 2 本分）。
+    const NR: usize = 16;
+
     /// 行優先 `out[m×n] = a[m×k] * b[k×n]`。
     ///
-    /// A の 1 行を固定し、各 `p` について `a[i,p]` を放送して B の行 `p` を
-    /// 8 要素ずつ FMA で out の行へ累積する。n の端数はスカラーで処理する。
-    /// 列ごとの加算順は `p` 昇順でスカラー版と同じ（FMA の丸め差のみ）。
+    /// `MR × NR`（4 行 × 16 列）のタイルを ymm 8 本に載せ、B の行を
+    /// 1 回ロードして `MR` 行分の FMA に使い回す。素朴な 1 行ずつの実装より
+    /// B の読み出しが 1/4 になり、batch のように `m` が増えるほど効く。
+    /// タイルに満たない端の行・列は 1 行ずつの FMA で埋める。
     ///
     /// # Safety
     /// CPU が AVX2 と FMA に対応していること、かつ
@@ -118,27 +124,89 @@ mod avx2 {
             out.fill(0.0);
             return;
         }
-        for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
-            out_row.fill(0.0);
-            for (&av, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
-                let va = _mm256_set1_ps(av);
-                let mut ob = out_row.chunks_exact_mut(8);
-                let mut bb = b_row.chunks_exact(8);
-                for (o, bv) in (&mut ob).zip(&mut bb) {
-                    // SAFETY: o・bv はともにちょうど 8 個の f32 を持つ有効なスライスで、
-                    // loadu/storeu はアラインメント不要。
-                    unsafe {
-                        let acc = _mm256_fmadd_ps(
-                            va,
-                            _mm256_loadu_ps(bv.as_ptr()),
-                            _mm256_loadu_ps(o.as_ptr()),
-                        );
-                        _mm256_storeu_ps(o.as_mut_ptr(), acc);
+        let m4 = m / MR * MR;
+        let n16 = n / NR * NR;
+
+        // 本体: 4 行 × 16 列のタイル。
+        for i0 in (0..m4).step_by(MR) {
+            for j0 in (0..n16).step_by(NR) {
+                // 4 行 × 2 ベクトル分の累積。
+                let mut acc = [[_mm256_set1_ps(0.0); 2]; MR];
+                for p in 0..k {
+                    let b_row = p * n + j0;
+                    // SAFETY: j0 + 16 <= n16 <= n なので 16 要素を読める。
+                    let b0 = unsafe { _mm256_loadu_ps(b.as_ptr().add(b_row)) };
+                    let b1 = unsafe { _mm256_loadu_ps(b.as_ptr().add(b_row + 8)) };
+                    for (r, row) in acc.iter_mut().enumerate() {
+                        let av = unsafe { _mm256_set1_ps(*a.get_unchecked((i0 + r) * k + p)) };
+                        row[0] = _mm256_fmadd_ps(av, b0, row[0]);
+                        row[1] = _mm256_fmadd_ps(av, b1, row[1]);
                     }
                 }
-                for (o, &bv) in ob.into_remainder().iter_mut().zip(bb.remainder()) {
-                    *o += av * bv;
+                for (r, row) in acc.iter().enumerate() {
+                    let o = (i0 + r) * n + j0;
+                    // SAFETY: j0 + 16 <= n なので書き込める。
+                    unsafe {
+                        _mm256_storeu_ps(out.as_mut_ptr().add(o), row[0]);
+                        _mm256_storeu_ps(out.as_mut_ptr().add(o + 8), row[1]);
+                    }
                 }
+            }
+        }
+
+        // 端の列（n16..n）は全行に対して 1 行ずつ。
+        if n16 < n {
+            for i in 0..m {
+                // SAFETY: 呼び出し元の前提をそのまま満たす。
+                unsafe { row_remainder(a, b, out, i, k, n, (n16, n)) };
+            }
+        }
+
+        // 端の行（m4..m）は全列に対して 1 行ずつ。
+        for i in m4..m {
+            // SAFETY: 呼び出し元の前提をそのまま満たす。
+            unsafe { row_remainder(a, b, out, i, k, n, (0, n)) };
+        }
+    }
+
+    /// 1 行のうち `cols` の範囲（`j0..j1`）だけを FMA で計算する。
+    ///
+    /// # Safety
+    /// 呼び出し元が AVX2/FMA 対応を確認し、`i < m`、`j1 <= n`、
+    /// 各配列の長さが `m*k` / `k*n` / `m*n` であることを保証すること。
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn row_remainder(
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        i: usize,
+        k: usize,
+        n: usize,
+        cols: (usize, usize),
+    ) {
+        let (j0, j1) = cols;
+        let a_row = &a[i * k..(i + 1) * k];
+        let o_row = &mut out[i * n + j0..i * n + j1];
+        o_row.fill(0.0);
+        for (p, &av) in a_row.iter().enumerate() {
+            let va = _mm256_set1_ps(av);
+            let b_row = &b[p * n + j0..p * n + j1];
+            let mut ob = o_row.chunks_exact_mut(8);
+            let mut bb = b_row.chunks_exact(8);
+            for (o, bv) in (&mut ob).zip(&mut bb) {
+                // SAFETY: o・bv はともにちょうど 8 個の f32 を持つ有効なスライス。
+                unsafe {
+                    let acc = _mm256_fmadd_ps(
+                        va,
+                        _mm256_loadu_ps(bv.as_ptr()),
+                        _mm256_loadu_ps(o.as_ptr()),
+                    );
+                    _mm256_storeu_ps(o.as_mut_ptr(), acc);
+                }
+            }
+            for (o, &bv) in ob.into_remainder().iter_mut().zip(bb.remainder()) {
+                *o += av * bv;
             }
         }
     }
