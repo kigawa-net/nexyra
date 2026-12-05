@@ -56,6 +56,10 @@ const MAX_QUEUED_JOBS: usize = 64;
 /// 完了したプロンプトの KV cache を保持する件数（prefix 共有）。
 const MAX_PREFIX_ENTRIES: usize = 8;
 
+/// prefix キャッシュが保持してよい K/V の合計バイト数。長いプロンプトを
+/// 多く保持してメモリが膨らむのを防ぐ。
+const MAX_PREFIX_BYTES: usize = 64 * 1024 * 1024;
+
 /// 1 ステップで prefill するプロンプトトークン数の上限（長いプロンプトで
 /// 他の系列のデコードを止めないための分割）。
 const MAX_PREFILL_TOKENS: usize = 64;
@@ -159,6 +163,8 @@ struct Metrics {
     prefilling: AtomicU64,
     pending: AtomicU64,
     batch_tokens: AtomicU64,
+    /// prefix キャッシュが保持している K/V のバイト数。
+    prefix_bytes: AtomicU64,
     prefix_hits: AtomicU64,
     prefix_misses: AtomicU64,
     prefix_reused_tokens: AtomicU64,
@@ -188,6 +194,7 @@ impl Default for Metrics {
             prefilling: AtomicU64::new(0),
             pending: AtomicU64::new(0),
             decode_tokens: AtomicU64::new(0),
+            prefix_bytes: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_misses: AtomicU64::new(0),
             prefix_reused_tokens: AtomicU64::new(0),
@@ -270,6 +277,9 @@ nexyra_serve_batch_pending {}
 # HELP nexyra_serve_batch_tokens KV cache tokens held by running and prefilling sequences.
 # TYPE nexyra_serve_batch_tokens gauge
 nexyra_serve_batch_tokens {}
+# HELP nexyra_serve_prefix_bytes K/V bytes held by the prefix cache.
+# TYPE nexyra_serve_prefix_bytes gauge
+nexyra_serve_prefix_bytes {}
 # HELP nexyra_serve_prefix_cache_total Prompt prefix cache lookups.
 # TYPE nexyra_serve_prefix_cache_total counter
 nexyra_serve_prefix_cache_total{{result=\"hit\"}} {}
@@ -307,6 +317,7 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
             v(&self.prefilling),
             v(&self.pending),
             v(&self.batch_tokens),
+            v(&self.prefix_bytes),
             v(&self.prefix_hits),
             v(&self.prefix_misses),
             v(&self.prefix_reused_tokens),
@@ -582,6 +593,7 @@ impl Worker {
             prefilling,
             pending,
             batch_tokens,
+            prefix_bytes,
             prefix_hits,
             prefix_misses,
             prefix_reused,
@@ -593,13 +605,14 @@ impl Worker {
                 runner.prefilling_len() as u64,
                 runner.pending_len() as u64,
                 runner.batch_tokens() as u64,
+                runner.prefix_cache().bytes() as u64,
                 runner.prefix_cache().hits(),
                 runner.prefix_cache().misses(),
                 runner.prefix_cache().reused_tokens(),
                 runner.cache_pool().hits(),
                 runner.cache_pool().misses(),
             ),
-            None => (0, 0, 0, 0, 0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         };
         self.metrics.active.store(active, Ordering::Relaxed);
         self.metrics.prefilling.store(prefilling, Ordering::Relaxed);
@@ -607,6 +620,9 @@ impl Worker {
         self.metrics
             .batch_tokens
             .store(batch_tokens, Ordering::Relaxed);
+        self.metrics
+            .prefix_bytes
+            .store(prefix_bytes, Ordering::Relaxed);
         self.metrics
             .prefix_hits
             .store(prefix_hits, Ordering::Relaxed);
@@ -634,15 +650,17 @@ impl Worker {
         let fixed_len = runner.fixed_len();
         let max_batch = runner.max_batch();
         let max_prefix = runner.prefix_cache().max_entries();
+        let max_prefix_bytes = runner.max_prefix_bytes();
         let max_prefill = runner.max_prefill_tokens();
         let max_tokens = runner.max_batch_tokens();
         self.state.graph.truncate(fixed_len);
         self.runner = Some(
-            BatchRunner::with_budget(
+            BatchRunner::with_prefix_bytes(
                 &self.state.graph,
                 &self.state.lm,
                 max_batch,
                 max_prefix,
+                max_prefix_bytes,
                 max_prefill,
                 max_tokens,
             )
@@ -950,11 +968,12 @@ fn start(
     let runner = if quantized.is_some() {
         None
     } else {
-        Some(BatchRunner::with_budget(
+        Some(BatchRunner::with_prefix_bytes(
             &graph,
             &lm,
             MAX_BATCH,
             MAX_PREFIX_ENTRIES,
+            MAX_PREFIX_BYTES,
             MAX_PREFILL_TOKENS,
             MAX_BATCH_TOKENS,
         )?)

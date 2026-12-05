@@ -660,10 +660,12 @@ drain のタイムアウトは実行層の責務です。
    制限する（API 経由は 4096）。クライアントは `request_id` を付け、
    `DELETE /v1/requests/{id}` で明示的に取り消せる（未受理の分も受理時に落とす）。
    完了したプロンプトは
-   `PrefixCache` で保持し、共通 prefix の prefill を省く。`GET /metrics` で
+   `PrefixCache` で保持し、共通 prefix の prefill を省く。キャッシュは
+   エントリ数に加えて K/V のバイト数でも制限でき（API 経由は 64 MiB）、
+   長いプロンプトでメモリが膨らまない。`GET /metrics` で
    リクエスト数・TTFT・キャッシュヒット・期限切れ数・バッチトークン数・
-   tokens/sec を公開する。次は Attention のバッチ化、ブロック単位の
-   KV cache ページングを進める。
+   保持バイト数・tokens/sec を公開する。次は Attention のバッチ化、
+   ブロック単位の KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
    GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は

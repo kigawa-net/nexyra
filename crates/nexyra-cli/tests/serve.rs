@@ -344,6 +344,8 @@ fn serve_exposes_metrics() {
     assert!(metric_value(&body, "nexyra_serve_prompt_tokens_total") > 0);
     assert!(metric_value(&body, "nexyra_serve_steps_total") > 0);
     assert!(metric_value(&body, "nexyra_serve_prefix_reused_tokens_total") > 0);
+    // 完了したプロンプトの K/V が prefix キャッシュに残っている。
+    assert!(metric_value(&body, "nexyra_serve_prefix_bytes") > 0);
     // 生成が終わっているので稼働中のトークンは 0。
     assert_eq!(metric_value(&body, "nexyra_serve_batch_tokens"), 0);
     // ステップとデコードの経過時間、および tokens/sec が出ている。

@@ -408,6 +408,53 @@ fn prefix_cache_takes_longest_and_evicts() {
 }
 
 #[test]
+fn prefix_cache_evicts_by_byte_budget() {
+    let (mut g, lm) = setup(false);
+    let probe_cache = cache_for(&mut g, &lm, &[1, 2, 3]);
+    // 1 件分のバイト数を測り、その大きさを予算にする。
+    let mut probe = PrefixCache::new(1);
+    assert!(probe.insert(vec![1, 2, 3], probe_cache).is_none());
+    let one = probe.bytes();
+    assert!(one > 0);
+
+    // エントリ数には余裕があっても、バイト予算を超えたら古い順に追い出す。
+    let mut pc = PrefixCache::with_bytes_budget(8, one);
+    assert_eq!(pc.max_bytes(), one);
+    let a = cache_for(&mut g, &lm, &[1, 2, 3]);
+    assert!(pc.insert(vec![1, 2, 3], a).is_none());
+    assert_eq!(pc.len(), 1);
+    assert_eq!(pc.bytes(), one);
+
+    let b = cache_for(&mut g, &lm, &[4, 5, 6]);
+    let evicted = pc
+        .insert(vec![4, 5, 6], b)
+        .expect("oldest evicted by bytes");
+    assert_eq!(evicted.len(), 3);
+    assert_eq!(pc.len(), 1);
+    assert_eq!(pc.bytes(), one);
+    assert!(pc.take_longest(&[1, 2, 3]).is_none());
+    assert!(pc.take_longest(&[4, 5, 6]).is_some());
+    assert_eq!(pc.bytes(), 0);
+
+    // 1 件だけで予算を使い切る長い cache は保存せず、呼び出し側に返す。
+    let mut small = PrefixCache::with_bytes_budget(8, one);
+    let long = cache_for(&mut g, &lm, &[1, 2, 3, 4, 5]);
+    let returned = small
+        .insert(vec![1, 2, 3, 4, 5], long)
+        .expect("too large to store");
+    assert_eq!(returned.len(), 5);
+    assert_eq!(small.len(), 0);
+    assert_eq!(small.bytes(), 0);
+
+    // clear でバイト数も 0 に戻る。
+    let c = cache_for(&mut g, &lm, &[7, 8, 9]);
+    assert!(pc.insert(vec![7, 8, 9], c).is_none());
+    assert!(pc.bytes() > 0);
+    pc.clear();
+    assert_eq!(pc.bytes(), 0);
+}
+
+#[test]
 fn prefix_cache_reuses_common_prefix_after_divergence() {
     let (mut g, lm) = setup(false);
     let mut pc = PrefixCache::new(2);

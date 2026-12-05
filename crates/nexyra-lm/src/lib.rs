@@ -148,16 +148,30 @@ impl LmCache {
 ///
 /// 新しいプロンプトと保存済みのトークン列の**共通 prefix**（最長共通接頭辞）を
 /// 見つけ、その分の cache を再利用して残りだけを prefill する。プロンプト全体が
-/// 一致しなくても、先頭が同じなら部分的に再利用できる。容量はエントリ数で制限し、
-/// あふれた分は古い順に追い出す。長い prefix ほどメモリを食うので、既定では
-/// `BatchRunner` 側で必要なときだけ有効にする。
+/// 一致しなくても、先頭が同じなら部分的に再利用できる。容量はエントリ数と
+/// バイト数の両方で制限でき、あふれた分は古い順に追い出す。長い prefix ほど
+/// メモリを食うので、既定では `BatchRunner` 側で必要なときだけ有効にする。
 #[derive(Debug, Default)]
 pub struct PrefixCache {
     entries: Vec<PrefixEntry>,
     max_entries: usize,
+    /// K/V の保持バイト数の上限。0 はバイト数では制限しない。
+    max_bytes: usize,
+    /// 現在の保持バイト数。
+    bytes: usize,
     hits: u64,
     misses: u64,
     reused_tokens: u64,
+}
+
+/// 1 系列分の KV cache が保持するバイト数（K/V の f32 要素数 × 4）。
+fn cache_bytes(cache: &LmCache) -> usize {
+    cache
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.heads)
+        .map(|head| (head.k.len() + head.v.len()) * std::mem::size_of::<f32>())
+        .sum()
 }
 
 #[derive(Debug)]
@@ -177,9 +191,22 @@ impl PrefixCache {
         Self {
             entries: Vec::new(),
             max_entries,
+            max_bytes: 0,
+            bytes: 0,
             hits: 0,
             misses: 0,
             reused_tokens: 0,
+        }
+    }
+
+    /// エントリ数に加えて、K/V の合計バイト数も `max_bytes` までに制限する。
+    ///
+    /// 0 はバイト数では制限しない。長いプロンプトを多く保持してメモリが膨らむ
+    /// のを防ぐにはこちらを使う。
+    pub fn with_bytes_budget(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..Self::new(max_entries)
         }
     }
 
@@ -196,6 +223,16 @@ impl PrefixCache {
     /// 保持できるエントリ数の上限。
     pub fn max_entries(&self) -> usize {
         self.max_entries
+    }
+
+    /// K/V の保持バイト数の上限（0 は無制限）。
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// 現在保持している K/V のバイト数。
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// prefix を再利用できた回数。
@@ -231,6 +268,7 @@ impl PrefixCache {
             return None;
         };
         let entry = self.entries.remove(i);
+        self.bytes = self.bytes.saturating_sub(cache_bytes(&entry.cache));
         let mut cache = entry.cache;
         cache.truncate(lcp);
         self.hits += 1;
@@ -247,22 +285,41 @@ impl PrefixCache {
             return Some(cache);
         }
         cache.truncate(key.len());
+        let bytes = cache_bytes(&cache);
+        if self.max_bytes != 0 && bytes > self.max_bytes {
+            // 1 件で予算を使い切るような長い cache は保存しない。
+            return Some(cache);
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             let old = self.entries.remove(pos);
+            self.bytes = self.bytes.saturating_sub(cache_bytes(&old.cache));
+            self.bytes += bytes;
             self.entries.push(PrefixEntry { key, cache });
             return Some(old.cache);
         }
         self.entries.push(PrefixEntry { key, cache });
-        if self.entries.len() > self.max_entries {
-            Some(self.entries.remove(0).cache)
-        } else {
-            None
+        self.bytes += bytes;
+        // エントリ数とバイト数の両方が収まるまで、古い順に追い出す。
+        let mut evicted = None;
+        while self.entries.len() > self.max_entries
+            || (self.max_bytes != 0 && self.bytes > self.max_bytes)
+        {
+            if self.entries.is_empty() {
+                break;
+            }
+            let old = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(cache_bytes(&old.cache));
+            if evicted.is_none() {
+                evicted = Some(old.cache);
+            }
         }
+        evicted
     }
 
     /// すべてのエントリを捨てる。
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.bytes = 0;
     }
 }
 

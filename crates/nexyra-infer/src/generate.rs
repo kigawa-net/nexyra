@@ -606,6 +606,32 @@ impl BatchRunner {
         self.max_batch_tokens
     }
 
+    /// prefix キャッシュに加えて、K/V のバイト上限も指定して作る。
+    ///
+    /// `max_prefix_bytes` は prefix キャッシュが保持する K/V の合計バイト数の上限。
+    /// 0 ならバイト数では制限しない。長いプロンプトを多く保持してメモリが膨らむ
+    /// のを防ぐにはこれを指定する。
+    pub fn with_prefix_bytes(
+        graph: &Graph,
+        lm: &TransformerLm,
+        max_batch: usize,
+        max_prefix_entries: usize,
+        max_prefix_bytes: usize,
+        max_prefill_tokens: usize,
+        max_batch_tokens: usize,
+    ) -> Result<Self> {
+        let mut runner = Self::with_budget(
+            graph,
+            lm,
+            max_batch,
+            max_prefix_entries,
+            max_prefill_tokens,
+            max_batch_tokens,
+        )?;
+        runner.prefix = PrefixCache::with_bytes_budget(max_prefix_entries, max_prefix_bytes);
+        Ok(runner)
+    }
+
     /// 実行中・prefill 中の系列が保持する KV cache トークン数の合計。
     pub fn batch_tokens(&self) -> usize {
         let active: usize = self
@@ -635,6 +661,11 @@ impl BatchRunner {
     /// プロンプトの prefix を再利用するキャッシュ。
     pub fn prefix_cache(&self) -> &PrefixCache {
         &self.prefix
+    }
+
+    /// prefix キャッシュが保持してよいバイト数の上限（0 は無制限）。
+    pub fn max_prefix_bytes(&self) -> usize {
+        self.prefix.max_bytes()
     }
 
     /// 指定した ID の待機中・実行中のリクエストを取り消し、取り消した数を返す。
@@ -1537,6 +1568,26 @@ mod tests {
         assert_eq!(runner.prefix_cache().reused_tokens(), 2);
         assert_eq!(second[&2], individual(&[1, 2, 3], 2, 64));
         assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_applies_prefix_byte_budget() {
+        let (mut g, be, lm, _) = setup(64);
+        let budget = 8 * 1024 * 1024;
+        let mut runner = BatchRunner::with_prefix_bytes(&g, &lm, 1, 4, budget, 0, 0).unwrap();
+        assert_eq!(runner.max_prefix_bytes(), budget);
+        assert_eq!(runner.prefix_cache().max_bytes(), budget);
+        runner.submit(request(1, &[1, 2, 3], 1)).unwrap();
+        let _ = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert!(runner.prefix_cache().bytes() > 0);
+        assert!(runner.prefix_cache().bytes() <= budget);
+
+        // 1 件も入らない予算では保持しない。
+        let mut tiny = BatchRunner::with_prefix_bytes(&g, &lm, 1, 4, 1, 0, 0).unwrap();
+        tiny.submit(request(2, &[1, 2, 3], 1)).unwrap();
+        let _ = drive(&mut tiny, &mut g, &be, &lm, |_| {});
+        assert_eq!(tiny.prefix_cache().bytes(), 0);
+        assert_eq!(tiny.prefix_cache().len(), 0);
     }
 
     #[test]
