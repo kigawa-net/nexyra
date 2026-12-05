@@ -39,7 +39,7 @@
 | --- | --- | --- | --- |
 | `nexyra-train` | 学習ループ・検証・分散学習・チェックポイント連携 | core, tensor, graph, neural, optimizer, checkpoint, collective, lm, tokenizer, autograd, compute, storage | 3 / 5 |
 | `nexyra-infer` | 自己回帰生成・KV cache 生成・バッチ生成（`CachedBatchGenerator`）・簡易 continuous batching（`BatchRunner`、キャンセル・prefix 再利用・優先度とエージング・分割 prefill）・サンプリング | core, tensor, graph, neural, router, lm, memory, tokenizer, compute, autograd | 3 |
-| `nexyra-api` | OpenAI 互換 API（HTTP/1.1・JSON・SSE を自前実装、`priority` 拡張、`/metrics`） | core, infer, lm, tokenizer | 8（前倒し実装済み） |
+| `nexyra-api` | OpenAI 互換 API（HTTP/1.1・JSON・SSE を自前実装、`priority`・`request_id` 拡張、`/metrics`、`DELETE /v1/requests/{id}`） | core, infer, lm, tokenizer | 8（前倒し実装済み） |
 
 ## 分散
 

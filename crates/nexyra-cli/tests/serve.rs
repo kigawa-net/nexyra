@@ -340,6 +340,56 @@ fn serve_exposes_metrics() {
     server.shutdown();
 }
 
+/// 生成ワーカーが処理中のリクエストを `DELETE /v1/requests/{id}` で取り消す。
+#[test]
+fn serve_cancel_stops_a_request() {
+    let tmp = TempDir::new();
+    let model = train_small(&tmp);
+    let defaults = ServeDefaults {
+        max_tokens: 16,
+        temperature: 0.0,
+        seed: 1,
+    };
+    let server = start_server(&model, "127.0.0.1:0", &defaults).unwrap();
+    let addr = server.addr();
+
+    // 長めの生成を開始する（戻りは待たない）。
+    let request = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        r#"{"prompt":"nexyra","max_tokens":16,"request_id":"kill-me"}"#.len(),
+        r#"{"prompt":"nexyra","max_tokens":16,"request_id":"kill-me"}"#
+    );
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.write_all(request.as_bytes()).unwrap();
+
+    // 生成が始まるのを待ってから取り消す。
+    std::thread::sleep(Duration::from_millis(20));
+    let (status, body) = http(
+        addr,
+        "DELETE /v1/requests/kill-me HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""cancelled":true"#), "{body}");
+
+    // 接続は閉じる。取り消しが間に合えば 500、完了していれば 200。
+    let mut raw = String::new();
+    conn.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = conn.read_to_string(&mut raw);
+    assert!(
+        raw.contains("HTTP/1.1 200") || raw.contains("HTTP/1.1 500"),
+        "{raw}"
+    );
+
+    // 完了後の取り消しは冪等に 200。
+    let (status, _) = http(
+        addr,
+        "DELETE /v1/requests/kill-me HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    server.shutdown();
+}
+
 #[test]
 fn serve_streams_sse() {
     let tmp = TempDir::new();

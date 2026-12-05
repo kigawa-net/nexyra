@@ -66,6 +66,12 @@ const MAX_QUEUE_STEPS: u32 = 256;
 /// 実行中の系列が保持してよい KV cache トークン数の合計上限（バッチトークン予算）。
 const MAX_BATCH_TOKENS: usize = 4096;
 
+/// 受理前の取り消し要求を保持する上限（無限に溜めないため）。
+const MAX_PENDING_CANCELLATIONS: usize = 1024;
+
+/// アイドル時に新しい依頼と取り消し要求を待つ時間。
+const IDLE_POLL: Duration = Duration::from_millis(20);
+
 /// TTFT ヒストグラムの上限（秒）。Prometheus の `histogram_quantile` で
 /// p50 / p95 を出せるようにする。
 const TTFT_BUCKETS: [f64; 11] = [
@@ -282,8 +288,19 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
     }
 }
 
+/// リクエストから生成に必要な部品を作ったもの。
+struct Prepared {
+    max_new: usize,
+    prompt: Vec<u32>,
+    sampler: Sampler,
+    priority: u8,
+    request_id: Option<String>,
+}
+
 /// 生成ワーカーへの依頼。
 struct Job {
+    /// クライアント指定の ID（あれば取り消しに使う）。
+    request_id: Option<String>,
     prompt: Vec<u32>,
     sampler: Sampler,
     max_new: usize,
@@ -306,11 +323,33 @@ struct Worker {
     jobs: HashMap<u64, mpsc::Sender<Reply>>,
     next_id: u64,
     metrics: Arc<Metrics>,
+    registry: Arc<Mutex<Registry>>,
+}
+
+/// クライアント指定 ID と内部 ID の対応、および取り消し要求。
+///
+/// HTTP スレッド（[`ModelCompleter::cancel`]）と生成ワーカーの間で共有する。
+#[derive(Debug, Default)]
+struct Registry {
+    /// 外部 `request_id` → 内部 ID。
+    ids: HashMap<String, u64>,
+    /// 取り消し要求された外部 `request_id`。
+    cancelled: Vec<String>,
+}
+
+impl Registry {
+    fn lock(mutex: &Mutex<Registry>) -> std::sync::MutexGuard<'_, Registry> {
+        // パニックで poison されても中身は壊れていない（単なる対応表）。
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Worker {
     fn submit(&mut self, job: Job) {
         let Job {
+            request_id,
             prompt,
             sampler,
             max_new,
@@ -323,6 +362,20 @@ impl Worker {
         }
         let id = self.next_id;
         self.next_id += 1;
+        if let Some(name) = &request_id {
+            let mut registry = Registry::lock(&self.registry);
+            if let Some(pos) = registry.cancelled.iter().position(|s| s == name) {
+                // `DELETE` が先に来ていた（または同じ ID の取り消し待ち）。
+                registry.cancelled.remove(pos);
+                registry.ids.remove(name);
+                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                let _ = reply.send(Reply::Done(Err(Error::invalid_argument(
+                    "serve: request was cancelled",
+                ))));
+                return;
+            }
+            registry.ids.insert(name.clone(), id);
+        }
         let request = BatchRequest {
             id,
             prompt,
@@ -339,9 +392,62 @@ impl Worker {
                 self.jobs.insert(id, reply);
             }
             Err(e) => {
+                if let Some(name) = &request_id {
+                    Registry::lock(&self.registry).ids.remove(name);
+                }
                 self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                 let _ = reply.send(Reply::Done(Err(e)));
             }
+        }
+    }
+
+    /// 外部 `request_id` の取り消し要求を runner に反映し、該当ジョブを失敗させる。
+    fn apply_cancellations(&mut self) {
+        let ids = {
+            let mut registry = Registry::lock(&self.registry);
+            if registry.cancelled.is_empty() {
+                return;
+            }
+            let mut ids = Vec::new();
+            let mut remaining = Vec::new();
+            for name in std::mem::take(&mut registry.cancelled) {
+                match registry.ids.remove(&name) {
+                    Some(id) => ids.push(id),
+                    // まだ受理されていない。submit 側で落とすので覚えておく。
+                    None => remaining.push(name),
+                }
+            }
+            registry.cancelled = remaining;
+            ids
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(runner) = self.runner.as_mut() {
+            let n = runner.cancel(&ids);
+            self.metrics
+                .cancelled
+                .fetch_add(n as u64, Ordering::Relaxed);
+        }
+        for id in ids {
+            if let Some(reply) = self.jobs.remove(&id) {
+                let _ = reply.send(Reply::Done(Err(Error::invalid_argument(
+                    "serve: request was cancelled",
+                ))));
+            }
+        }
+    }
+
+    /// 完了・失敗した内部 ID の外部対応を消す。
+    fn forget(&self, id: u64) {
+        let mut registry = Registry::lock(&self.registry);
+        if let Some(name) = registry
+            .ids
+            .iter()
+            .find(|(_, v)| **v == id)
+            .map(|(k, _)| k.clone())
+        {
+            registry.ids.remove(&name);
         }
     }
 
@@ -410,12 +516,14 @@ impl Worker {
                 }
                 BatchEvent::Finished { id, .. } => {
                     self.metrics.completed.fetch_add(1, Ordering::Relaxed);
+                    self.forget(id);
                     if let Some(reply) = self.jobs.remove(&id) {
                         let _ = reply.send(Reply::Done(Ok(())));
                     }
                 }
                 BatchEvent::Expired { id, waited } => {
                     self.metrics.expired.fetch_add(1, Ordering::Relaxed);
+                    self.forget(id);
                     if let Some(reply) = self.jobs.remove(&id) {
                         let _ = reply.send(Reply::Done(Err(Error::invalid_argument(format!(
                             "serve: request expired after {waited} steps"
@@ -426,6 +534,7 @@ impl Worker {
         }
         if !cancelled.is_empty() {
             for id in &cancelled {
+                self.forget(*id);
                 self.jobs.remove(id);
             }
             if let Some(runner) = self.runner.as_mut() {
@@ -489,6 +598,7 @@ impl Worker {
         for (_, reply) in self.jobs.drain() {
             let _ = reply.send(Reply::Done(Err(error.clone())));
         }
+        Registry::lock(&self.registry).ids.clear();
         let Some(runner) = self.runner.as_ref() else {
             return;
         };
@@ -521,18 +631,25 @@ impl Worker {
                 }
             }
             self.publish();
+            self.apply_cancellations();
             let idle = match self.runner.as_ref() {
                 Some(runner) => runner.is_idle(),
                 None => true,
             };
             if idle {
-                match jobs.recv() {
+                // 取り消し要求だけで起きられるよう、短いタイムアウトで待つ。
+                match jobs.recv_timeout(IDLE_POLL) {
                     Ok(job) => {
                         self.submit(job);
                         self.publish();
                         continue;
                     }
-                    Err(_) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.apply_cancellations();
+                        self.publish();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
             if self.runner.is_some() {
@@ -554,11 +671,12 @@ struct ModelCompleter {
     defaults: ServeDefaults,
     counter: AtomicU64,
     metrics: Arc<Metrics>,
+    registry: Arc<Mutex<Registry>>,
 }
 
 impl ModelCompleter {
     /// リクエストから生成に必要な部品を作る（プロンプトは末尾 `max_seq_len` に切る）。
-    fn prepare(&self, req: &CompletionRequest) -> Result<(usize, Vec<u32>, Sampler, u8), Error> {
+    fn prepare(&self, req: &CompletionRequest) -> Result<Prepared, Error> {
         let max_new = req.max_tokens.min(self.defaults.max_tokens);
         let temperature = if req.temperature > 0.0 {
             req.temperature
@@ -580,10 +698,31 @@ impl ModelCompleter {
         if prompt.len() > self.max_seq_len {
             prompt.drain(..prompt.len() - self.max_seq_len);
         }
-        Ok((max_new, prompt, sampler, req.priority))
+        Ok(Prepared {
+            max_new,
+            prompt,
+            sampler,
+            priority: req.priority,
+            request_id: req.request_id.clone(),
+        })
     }
 
-    fn enqueue(&self, job: Job) -> Result<(), Error> {
+    fn enqueue(&self, prepared: Prepared, reply: mpsc::Sender<Reply>) -> Result<(), Error> {
+        let Prepared {
+            max_new,
+            prompt,
+            sampler,
+            priority,
+            request_id,
+        } = prepared;
+        let job = Job {
+            request_id,
+            prompt,
+            sampler,
+            max_new,
+            priority,
+            reply,
+        };
         let prompt_tokens = job.prompt.len() as u64;
         let tx = self
             .jobs
@@ -603,9 +742,9 @@ impl ModelCompleter {
 
 impl Completer for ModelCompleter {
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, Error> {
-        let (max_new, prompt, sampler, priority) = self.prepare(req)?;
+        let prepared = self.prepare(req)?;
         let model = nexyra_api::MODEL_ID.to_string();
-        if max_new == 0 {
+        if prepared.max_new == 0 {
             return Ok(CompletionResponse {
                 text: String::new(),
                 model,
@@ -613,13 +752,7 @@ impl Completer for ModelCompleter {
         }
         let started = Instant::now();
         let (tx, rx) = mpsc::channel();
-        self.enqueue(Job {
-            prompt,
-            sampler,
-            max_new,
-            priority,
-            reply: tx,
-        })?;
+        self.enqueue(prepared, tx)?;
         let mut tokens = Vec::new();
         loop {
             match rx.recv() {
@@ -643,19 +776,13 @@ impl Completer for ModelCompleter {
         req: &CompletionRequest,
         sink: &mut dyn FnMut(&str) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let (max_new, prompt, sampler, priority) = self.prepare(req)?;
-        if max_new == 0 {
+        let prepared = self.prepare(req)?;
+        if prepared.max_new == 0 {
             return Ok(());
         }
         let started = Instant::now();
         let (tx, rx) = mpsc::channel();
-        self.enqueue(Job {
-            prompt,
-            sampler,
-            max_new,
-            priority,
-            reply: tx,
-        })?;
+        self.enqueue(prepared, tx)?;
         let mut pending: Vec<u8> = Vec::new();
         let mut first = true;
         loop {
@@ -683,6 +810,18 @@ impl Completer for ModelCompleter {
 
     fn metrics(&self) -> Option<String> {
         Some(self.metrics.render())
+    }
+
+    fn cancel(&self, request_id: &str) -> Result<(), Error> {
+        let mut registry = Registry::lock(&self.registry);
+        // 受理前の取り消しも覚えておく（`submit` 側で落とす）。既に完了した ID は
+        // 対応が消えているので何もしないが、冪等に成功させる。
+        if !registry.cancelled.iter().any(|s| s == request_id)
+            && registry.cancelled.len() < MAX_PENDING_CANCELLATIONS
+        {
+            registry.cancelled.push(request_id.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -776,6 +915,7 @@ fn start(
         )?)
     };
     let metrics = Arc::new(Metrics::default());
+    let registry = Arc::new(Mutex::new(Registry::default()));
     let worker = Worker {
         state: State {
             graph,
@@ -787,6 +927,7 @@ fn start(
         jobs: HashMap::new(),
         next_id: 0,
         metrics: Arc::clone(&metrics),
+        registry: Arc::clone(&registry),
     };
     let (jobs_tx, jobs_rx) = mpsc::sync_channel(MAX_QUEUED_JOBS);
     std::thread::Builder::new()
@@ -800,6 +941,7 @@ fn start(
         defaults: defaults.clone(),
         counter: AtomicU64::new(0),
         metrics,
+        registry,
     };
     let server = Server::bind(addr, completer)?;
     Ok((server, info))

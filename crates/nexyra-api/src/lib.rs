@@ -5,7 +5,9 @@
 //! モデルの読み込みや LM との接続はこのクレートでは行わず、[`Completer`] トレイトで抽象化する。
 //! 実装は CLI 側などで提供する。
 //!
-//! 対応エンドポイント: `GET /v1/models`、`POST /v1/completions`、`GET /health`。
+//! 対応エンドポイント: `GET /v1/models`、`POST /v1/completions`、
+//! `POST /v1/chat/completions`、`DELETE /v1/requests/{id}`（取り消し）、
+//! `GET /health`、`GET /metrics`（実装があれば）。
 //! 設計上の位置づけはリポジトリ直下の `docs/architecture.md` を参照。
 
 #![forbid(unsafe_code)]
@@ -50,6 +52,11 @@ pub struct CompletionRequest {
     ///
     /// OpenAI 互換 API の拡張。バッチ推論の待ち行列で同じ実効優先度なら古い順。
     pub priority: u8,
+    /// クライアントが付ける識別子。省略時は `None`。
+    ///
+    /// `DELETE /v1/requests/{id}` で実行中のリクエストを取り消すときに使う。
+    /// 1..=128 バイト。
+    pub request_id: Option<String>,
 }
 
 /// テキスト補完レスポンス。
@@ -115,8 +122,17 @@ pub trait Completer: Send + Sync {
         Ok(())
     }
 
-    /// Prometheus テキスト形式のメトリクスを返す。
+    /// `request_id` のリクエストの取り消しを要求する。
     ///
+    /// 実行中・待機中なら次のステップで止まり、`complete` / `complete_stream` は
+    /// [`Error::invalid_argument`] を返す。存在しない・既に完了した ID は `Ok(())`
+    /// （冪等）。既定実装は取り消しに非対応で、常に `Ok(())` を返す。
+    fn cancel(&self, request_id: &str) -> Result<()> {
+        let _ = request_id;
+        Ok(())
+    }
+
+    /// Prometheus テキスト形式のメトリクスを返す。    ///
     /// 既定は `None` で、`GET /metrics` は 404 になる。実装が `Some` を返すと
     /// `text/plain` でそのまま配信する。認証が有効なサーバーでは `/metrics` も
     /// Bearer 認証の対象になる。
@@ -361,6 +377,7 @@ fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
         "/v1/models" | "/health" | "/metrics" => "GET",
         "/v1/completions" => "POST",
         "/v1/chat/completions" => "POST",
+        p if p.starts_with("/v1/requests/") => "DELETE",
         _ => return bad(404, "not found"),
     };
     if req.method != allow {
@@ -378,6 +395,7 @@ fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
             ),
         ),
         "/health" => (200, Vec::new(), "{\"status\":\"ok\"}".to_string()),
+        p if p.starts_with("/v1/requests/") => cancellations(req, completer),
         "/metrics" => match completer.metrics() {
             Some(body) => (
                 200,
@@ -387,6 +405,23 @@ fn route(req: &http::Request, completer: &dyn Completer) -> Reply {
             None => bad(404, "metrics are not available"),
         },
         _ => completions(req, completer),
+    }
+}
+
+fn cancellations(req: &http::Request, completer: &dyn Completer) -> Reply {
+    let Some(id) = req.path.strip_prefix("/v1/requests/") else {
+        return bad(404, "not found");
+    };
+    if id.is_empty() {
+        return bad(400, "'id' is required");
+    }
+    match completer.cancel(id) {
+        Ok(()) => (
+            200,
+            Vec::new(),
+            format!("{{\"id\":{},\"cancelled\":true}}", escape(id)),
+        ),
+        Err(e) => bad(500, &format!("cancel failed: {e}")),
     }
 }
 
@@ -400,6 +435,15 @@ fn parse_priority(json: &Json) -> std::result::Result<u8, String> {
             Ok(*n as u8)
         }
         Some(_) => Err("'priority' must be a number".into()),
+    }
+}
+
+fn parse_request_id(json: &Json) -> std::result::Result<Option<String>, String> {
+    match json.get("request_id") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(s)) if (1..=128).contains(&s.len()) => Ok(Some(s.clone())),
+        Some(Json::String(_)) => Err("'request_id' must be 1..=128 bytes".into()),
+        Some(_) => Err("'request_id' must be a string".into()),
     }
 }
 
@@ -449,6 +493,7 @@ fn parse_completion_request(req: &http::Request) -> std::result::Result<Completi
         temperature,
         stream,
         priority: parse_priority(&json)?,
+        request_id: parse_request_id(&json)?,
     })
 }
 
@@ -521,6 +566,7 @@ fn chat_request(req: &http::Request) -> std::result::Result<CompletionRequest, S
         temperature,
         stream,
         priority: parse_priority(&json)?,
+        request_id: parse_request_id(&json)?,
     })
 }
 
