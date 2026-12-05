@@ -17,6 +17,9 @@ benchmarks/
 ```bash
 ./scripts/bench.sh            # CPU の f32 matmul と INT8 カーネル
 ./scripts/bench.sh --vulkan   # Vulkan の matmul / add / add_batch も実行
+
+# モデル規模のバッチ推論スループット（結果は benchmarks/models/ に残す）
+cargo test --release -p nexyra-infer --test batch_bench -- --ignored --nocapture
 ```
 
 `--release` でビルドされる。Vulkan はドライバとデバイスが必要で、
