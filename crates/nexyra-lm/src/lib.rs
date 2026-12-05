@@ -146,22 +146,29 @@ impl LmCache {
 
 /// 完了したプロンプトの KV cache を、トークン列をキーに保持する prefix キャッシュ。
 ///
-/// 新しいプロンプトが保存済みのトークン列で始まるとき、その cache を再利用して
-/// 残りのトークンだけを prefill する。容量はエントリ数で制限し、あふれた分は
-/// 古い順に追い出す。長い prefix ほどメモリを食うので、既定では `BatchRunner`
-/// 側で必要なときだけ有効にする。
+/// 新しいプロンプトと保存済みのトークン列の**共通 prefix**（最長共通接頭辞）を
+/// 見つけ、その分の cache を再利用して残りだけを prefill する。プロンプト全体が
+/// 一致しなくても、先頭が同じなら部分的に再利用できる。容量はエントリ数で制限し、
+/// あふれた分は古い順に追い出す。長い prefix ほどメモリを食うので、既定では
+/// `BatchRunner` 側で必要なときだけ有効にする。
 #[derive(Debug, Default)]
 pub struct PrefixCache {
     entries: Vec<PrefixEntry>,
     max_entries: usize,
     hits: u64,
     misses: u64,
+    reused_tokens: u64,
 }
 
 #[derive(Debug)]
 struct PrefixEntry {
     key: Vec<u32>,
     cache: LmCache,
+}
+
+/// 2 つのトークン列の最長共通接頭辞の長さ。
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 impl PrefixCache {
@@ -172,6 +179,7 @@ impl PrefixCache {
             max_entries,
             hits: 0,
             misses: 0,
+            reused_tokens: 0,
         }
     }
 
@@ -200,27 +208,33 @@ impl PrefixCache {
         self.misses
     }
 
-    /// `prompt` の prefix に一致する最長の cache を取り出す。
+    /// 一致したプロンプトトークン数の合計（prefix キャッシュで覆われた分）。
+    pub fn reused_tokens(&self) -> u64 {
+        self.reused_tokens
+    }
+
+    /// `prompt` と最長の共通 prefix を持つ cache を取り出す。
     ///
-    /// 取り出した cache はエントリから削除される。返る cache の長さは一致した
-    /// トークン数（`prompt` より短い）。見つからなければ `None`。
+    /// 保存済みのトークン列と先頭から一致する長さ（最長共通接頭辞）まで cache を
+    /// 切り詰めて返す。プロンプト全体が一致していなくても、共通部分があれば
+    /// 再利用する。取り出したエントリは削除される。共通部分が無ければ `None`。
     pub fn take_longest(&mut self, prompt: &[u32]) -> Option<LmCache> {
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, usize)> = None;
         for (i, entry) in self.entries.iter().enumerate() {
-            if prompt.starts_with(&entry.key)
-                && best.map_or(true, |b| entry.key.len() > self.entries[b].key.len())
-            {
-                best = Some(i);
+            let lcp = common_prefix_len(prompt, &entry.key);
+            if lcp > 0 && best.map_or(true, |(_, best_lcp)| lcp > best_lcp) {
+                best = Some((i, lcp));
             }
         }
-        let Some(i) = best else {
+        let Some((i, lcp)) = best else {
             self.misses += 1;
             return None;
         };
         let entry = self.entries.remove(i);
         let mut cache = entry.cache;
-        cache.truncate(entry.key.len());
+        cache.truncate(lcp);
         self.hits += 1;
+        self.reused_tokens = self.reused_tokens.saturating_add(lcp as u64);
         Some(cache)
     }
 

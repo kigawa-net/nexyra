@@ -311,27 +311,30 @@ fn serve_exposes_metrics() {
     };
     let server = start_server(&model, "127.0.0.1:0", &defaults).unwrap();
     let addr = server.addr();
-    let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
-    assert_eq!(st, 200, "{body}");
+    for _ in 0..2 {
+        let (st, body) = post(addr, r#"{"prompt":"nexyra","max_tokens":2}"#);
+        assert_eq!(st, 200, "{body}");
+    }
 
     let (st, body) = http(
         addr,
         "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(st, 200, "{body}");
-    assert_eq!(metric_value(&body, "nexyra_serve_requests_total"), 1);
+    assert_eq!(metric_value(&body, "nexyra_serve_requests_total"), 2);
     assert_eq!(
         metric_value(&body, "nexyra_serve_responses_total{result=\"ok\"}"),
-        1
+        2
     );
-    assert_eq!(metric_value(&body, "nexyra_serve_tokens_total"), 2);
-    assert_eq!(metric_value(&body, "nexyra_serve_ttft_seconds_count"), 1);
+    assert_eq!(metric_value(&body, "nexyra_serve_tokens_total"), 4);
+    assert_eq!(metric_value(&body, "nexyra_serve_ttft_seconds_count"), 2);
     assert_eq!(
         metric_value(&body, "nexyra_serve_ttft_seconds_bucket{le=\"+Inf\"}"),
-        1
+        2
     );
     assert!(metric_value(&body, "nexyra_serve_prompt_tokens_total") > 0);
     assert!(metric_value(&body, "nexyra_serve_steps_total") > 0);
+    assert!(metric_value(&body, "nexyra_serve_prefix_reused_tokens_total") > 0);
     server.shutdown();
 }
 

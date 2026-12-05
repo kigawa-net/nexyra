@@ -141,6 +141,7 @@ struct Metrics {
     pending: AtomicU64,
     prefix_hits: AtomicU64,
     prefix_misses: AtomicU64,
+    prefix_reused_tokens: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
 }
@@ -164,6 +165,7 @@ impl Default for Metrics {
             pending: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_misses: AtomicU64::new(0),
+            prefix_reused_tokens: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
         }
@@ -234,6 +236,9 @@ nexyra_serve_batch_pending {}
 # TYPE nexyra_serve_prefix_cache_total counter
 nexyra_serve_prefix_cache_total{{result=\"hit\"}} {}
 nexyra_serve_prefix_cache_total{{result=\"miss\"}} {}
+# HELP nexyra_serve_prefix_reused_tokens_total Prompt tokens matched in the prefix cache.
+# TYPE nexyra_serve_prefix_reused_tokens_total counter
+nexyra_serve_prefix_reused_tokens_total {}
 # HELP nexyra_serve_kv_cache_total KV cache pool lookups.
 # TYPE nexyra_serve_kv_cache_total counter
 nexyra_serve_kv_cache_total{{result=\"hit\"}} {}
@@ -254,6 +259,7 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
             v(&self.pending),
             v(&self.prefix_hits),
             v(&self.prefix_misses),
+            v(&self.prefix_reused_tokens),
             v(&self.cache_hits),
             v(&self.cache_misses),
         )
@@ -408,19 +414,28 @@ impl Worker {
 
     /// runner の現在値をゲージとキャッシュ統計に反映する。
     fn publish(&self) {
-        let (active, prefilling, pending, prefix_hits, prefix_misses, cache_hits, cache_misses) =
-            match self.runner.as_ref() {
-                Some(runner) => (
-                    runner.active_len() as u64,
-                    runner.prefilling_len() as u64,
-                    runner.pending_len() as u64,
-                    runner.prefix_cache().hits(),
-                    runner.prefix_cache().misses(),
-                    runner.cache_pool().hits(),
-                    runner.cache_pool().misses(),
-                ),
-                None => (0, 0, 0, 0, 0, 0, 0),
-            };
+        let (
+            active,
+            prefilling,
+            pending,
+            prefix_hits,
+            prefix_misses,
+            prefix_reused,
+            cache_hits,
+            cache_misses,
+        ) = match self.runner.as_ref() {
+            Some(runner) => (
+                runner.active_len() as u64,
+                runner.prefilling_len() as u64,
+                runner.pending_len() as u64,
+                runner.prefix_cache().hits(),
+                runner.prefix_cache().misses(),
+                runner.prefix_cache().reused_tokens(),
+                runner.cache_pool().hits(),
+                runner.cache_pool().misses(),
+            ),
+            None => (0, 0, 0, 0, 0, 0, 0, 0),
+        };
         self.metrics.active.store(active, Ordering::Relaxed);
         self.metrics.prefilling.store(prefilling, Ordering::Relaxed);
         self.metrics.pending.store(pending, Ordering::Relaxed);
@@ -430,6 +445,9 @@ impl Worker {
         self.metrics
             .prefix_misses
             .store(prefix_misses, Ordering::Relaxed);
+        self.metrics
+            .prefix_reused_tokens
+            .store(prefix_reused, Ordering::Relaxed);
         self.metrics.cache_hits.store(cache_hits, Ordering::Relaxed);
         self.metrics
             .cache_misses
