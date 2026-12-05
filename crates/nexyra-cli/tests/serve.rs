@@ -300,6 +300,15 @@ fn metric_value(body: &str, key: &str) -> u64 {
         .unwrap()
 }
 
+/// Prometheus テキストから `key value` 行の浮動小数点値を取り出す。
+fn metric_float(body: &str, key: &str) -> f64 {
+    body.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("metric {key} not found in {body}"))
+        .parse()
+        .unwrap()
+}
+
 #[test]
 fn serve_exposes_metrics() {
     let tmp = TempDir::new();
@@ -337,6 +346,10 @@ fn serve_exposes_metrics() {
     assert!(metric_value(&body, "nexyra_serve_prefix_reused_tokens_total") > 0);
     // 生成が終わっているので稼働中のトークンは 0。
     assert_eq!(metric_value(&body, "nexyra_serve_batch_tokens"), 0);
+    // ステップとデコードの経過時間、および tokens/sec が出ている。
+    assert!(metric_float(&body, "nexyra_serve_step_seconds_total") > 0.0);
+    assert!(metric_float(&body, "nexyra_serve_decode_seconds_total") > 0.0);
+    assert!(metric_float(&body, "nexyra_serve_tokens_per_second") > 0.0);
     server.shutdown();
 }
 
