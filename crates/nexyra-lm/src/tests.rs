@@ -386,6 +386,7 @@ fn prefix_cache_takes_longest_and_evicts() {
     let taken = pc.take_longest(&[1, 2, 3, 4]).expect("prefix hit");
     assert_eq!(taken.len(), 3);
     assert_eq!(pc.hits(), 1);
+    assert_eq!(pc.reused_tokens(), 3);
     assert_eq!(pc.len(), 0);
     assert!(pc.take_longest(&[9]).is_none());
     assert_eq!(pc.misses(), 1);
@@ -404,6 +405,26 @@ fn prefix_cache_takes_longest_and_evicts() {
     let replaced = pc.insert(vec![1, 2], d).expect("replaced");
     assert_eq!(replaced.len(), 2);
     assert_eq!(pc.len(), 2);
+}
+
+#[test]
+fn prefix_cache_reuses_common_prefix_after_divergence() {
+    let (mut g, lm) = setup(false);
+    let mut pc = PrefixCache::new(2);
+    let c = cache_for(&mut g, &lm, &[1, 2, 6, 6]);
+    assert!(pc.insert(vec![1, 2, 6, 6], c).is_none());
+
+    // 先頭 2 トークンだけ共通するプロンプトでも、その分は再利用できる。
+    let taken = pc.take_longest(&[1, 2, 3]).expect("shared prefix");
+    assert_eq!(taken.len(), 2);
+    assert_eq!(pc.hits(), 1);
+    assert_eq!(pc.reused_tokens(), 2);
+
+    // 共通部分が無ければミス。
+    let c = cache_for(&mut g, &lm, &[1, 2, 3]);
+    assert!(pc.insert(vec![1, 2, 3], c).is_none());
+    assert!(pc.take_longest(&[4, 5]).is_none());
+    assert_eq!(pc.misses(), 1);
 }
 
 #[test]

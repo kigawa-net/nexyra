@@ -1415,6 +1415,20 @@ mod tests {
     }
 
     #[test]
+    fn batch_runner_reuses_shared_prefix_after_divergence() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_prefix_cache(&g, &lm, 1, 4).unwrap();
+        runner.submit(request(1, &[1, 2, 6, 6], 2)).unwrap();
+        let _ = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        runner.submit(request(2, &[1, 2, 3], 2)).unwrap();
+        let second = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(runner.prefix_cache().hits(), 1);
+        assert_eq!(runner.prefix_cache().reused_tokens(), 2);
+        assert_eq!(second[&2], individual(&[1, 2, 3], 2, 64));
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
     fn batch_runner_reuses_prompt_prefix() {
         let (mut g, be, lm, _) = setup(64);
         let mut runner = BatchRunner::with_prefix_cache(&g, &lm, 1, 4).unwrap();
