@@ -43,6 +43,8 @@
 | 優先度 | `BatchRunner` の待ち行列 | 低優先度を先に積み、後から高優先度を積んで受付順を比べる | 高優先度が先に受付され、最終結果はどちらも個別生成と一致する |
 | エージング | `BatchRunner` の待ち行列 | 待った低優先度と後着の同優先度を比べる | 待った方が先に受付され、飢えない |
 | 待ち切れ | `BatchRequest::with_deadline_steps` | 期限付きの低優先度を積み、`max_batch` を埋めて待たせる | 期限を超えたステップで `BatchEvent::Expired` が 1 回だけ返り、他の系列は最後まで生成される |
+| トークン予算 | `BatchRunner::with_budget` | 予算 15 にプロンプト 5・生成 5 の 3 本を積む | 2 本だけ受付され、3 本目は完了後に受付されて全系列が個別生成と一致する |
+| 予算超過の単独要求 | `BatchRunner::with_budget` | 予算を超える 1 本だけを積む | 実行が空なら 1 本は通り、最後まで生成される（飢えない） |
 | 分割 prefill | `BatchRunner::with_limits` | 5 トークンのプロンプトを 1 ステップ 2 トークンで prefill する | 途中では active に入らず、完了後の生成が個別生成と一致する |
 | prefill とデコードの併走 | `BatchRunner::with_limits` | 短い系列の生成中に長いプロンプトを分割 prefill する | 同じステップで短い系列のトークンが出て、最終結果も一致する |
 | prefill キャンセル | `BatchRunner::cancel` | prefill 途中の系列を取り消す | prefill から消えて cache がプールへ戻り、idle になる |
