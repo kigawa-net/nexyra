@@ -407,7 +407,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算は実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。明示的なキャンセル API は未対応 | キャンセル API とバッチ稼働率の改善 |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。残りはバッチ稼働率の改善 | バッチ稼働率の改善（Attention のバッチ化） |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）は実装済み。ブロック単位のページングは未了 | ブロック単位の KV cache プール |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -657,10 +657,12 @@ drain のタイムアウトは実行層の責務です。
    止めない。購読をやめた系列は `BatchRunner::cancel` で除去し、待ち行列で
    `deadline_steps` を超えた系列は `BatchEvent::Expired` で落とす（API 経由は
    256 ステップ）。`max_batch_tokens` で実行中の KV cache トークン数の合計を
-   制限する（API 経由は 4096）。完了したプロンプトは
+   制限する（API 経由は 4096）。クライアントは `request_id` を付け、
+   `DELETE /v1/requests/{id}` で明示的に取り消せる（未受理の分も受理時に落とす）。
+   完了したプロンプトは
    `PrefixCache` で保持し、共通 prefix の prefill を省く。`GET /metrics` で
    リクエスト数・TTFT・キャッシュヒット・期限切れ数・バッチトークン数を公開する。
-   次は tokens/sec の専用メトリクス、明示的なキャンセル API、ブロック単位の
+   次は tokens/sec の専用メトリクス、Attention のバッチ化、ブロック単位の
    KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の

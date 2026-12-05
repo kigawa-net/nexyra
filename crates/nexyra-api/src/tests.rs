@@ -52,8 +52,12 @@ impl Completer for Inspect {
     fn complete(&self, r: &CompletionRequest) -> Result<CompletionResponse> {
         Ok(CompletionResponse {
             text: format!(
-                "{}|{}|{}|{}",
-                r.prompt, r.max_tokens, r.temperature, r.priority
+                "{}|{}|{}|{}|{}",
+                r.prompt,
+                r.max_tokens,
+                r.temperature,
+                r.priority,
+                r.request_id.as_deref().unwrap_or("-")
             ),
             model: "x".into(),
         })
@@ -102,6 +106,32 @@ fn get(addr: SocketAddr, path: &str) -> Resp {
         addr,
         format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
     )
+}
+
+fn delete(addr: SocketAddr, path: &str) -> Resp {
+    raw(
+        addr,
+        format!("DELETE {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+    )
+}
+
+/// `cancel` された ID を記録する Completer。
+struct Cancellable;
+
+impl Completer for Cancellable {
+    fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
+        Ok(CompletionResponse {
+            text: req.request_id.clone().unwrap_or_default(),
+            model: "x".into(),
+        })
+    }
+
+    fn cancel(&self, request_id: &str) -> Result<()> {
+        if request_id == "boom" {
+            return Err(Error::invalid_argument("cannot cancel"));
+        }
+        Ok(())
+    }
 }
 
 fn start(c: impl Completer + 'static) -> RunningServer {
@@ -268,7 +298,7 @@ fn request_defaults_and_unicode_prompt() {
     };
     assert_eq!(
         c[0].get("text").and_then(Json::as_str),
-        Some("日😀\"q\"\n|16|0|0")
+        Some("日😀\"q\"\n|16|0|0|-")
     );
     // 生の UTF-8 と null のデフォルト扱い。
     let r = post(
@@ -276,7 +306,7 @@ fn request_defaults_and_unicode_prompt() {
         "/v1/completions",
         r#"{"prompt":"絵😀","max_tokens":null,"temperature":1.5}"#,
     );
-    assert!(r.body.contains("絵😀|16|1.5"), "{}", r.body);
+    assert!(r.body.contains("絵😀|16|1.5|0|-"), "{}", r.body);
 }
 
 #[test]
@@ -288,7 +318,7 @@ fn priority_is_parsed_and_validated() {
         r#"{"prompt":"a","priority":7}"#,
     );
     assert_eq!(r.status, 200);
-    assert!(r.body.contains("|16|0|7"), "{}", r.body);
+    assert!(r.body.contains("|16|0|7|-"), "{}", r.body);
 
     let r = post(
         s.addr(),
@@ -296,13 +326,56 @@ fn priority_is_parsed_and_validated() {
         r#"{"messages":[{"role":"user","content":"hi"}],"priority":9}"#,
     );
     assert_eq!(r.status, 200);
-    assert!(r.body.contains("|16|0|9"), "{}", r.body);
+    assert!(r.body.contains("|16|0|9|-"), "{}", r.body);
 
     for body in [
         r#"{"prompt":"a","priority":-1}"#,
         r#"{"prompt":"a","priority":256}"#,
         r#"{"prompt":"a","priority":1.5}"#,
         r#"{"prompt":"a","priority":"high"}"#,
+    ] {
+        let r = post(s.addr(), "/v1/completions", body);
+        assert_eq!(r.status, 400, "body {body}");
+        is_error_json(&r);
+    }
+}
+
+#[test]
+fn cancel_endpoint_calls_the_completer() {
+    let s = start(Cancellable);
+    let r = delete(s.addr(), "/v1/requests/abc");
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains(r#""id":"abc""#), "{}", r.body);
+    assert!(r.body.contains(r#""cancelled":true"#), "{}", r.body);
+
+    // Completer が返したエラーは 500。
+    let r = delete(s.addr(), "/v1/requests/boom");
+    assert_eq!(r.status, 500);
+    is_error_json(&r);
+
+    // 空 ID は 400、GET は 405。
+    let r = delete(s.addr(), "/v1/requests/");
+    assert_eq!(r.status, 400);
+    let r = get(s.addr(), "/v1/requests/abc");
+    assert_eq!(r.status, 405);
+    assert!(r.head.contains("Allow: DELETE"), "{}", r.head);
+}
+
+#[test]
+fn request_id_is_validated_and_passed_through() {
+    let s = start(Cancellable);
+    let r = post(
+        s.addr(),
+        "/v1/completions",
+        r#"{"prompt":"a","request_id":"req-1"}"#,
+    );
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("req-1"), "{}", r.body);
+
+    for body in [
+        r#"{"prompt":"a","request_id":""}"#,
+        r#"{"prompt":"a","request_id":123}"#,
+        r#"{"prompt":"a","request_id":"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"}"#,
     ] {
         let r = post(s.addr(), "/v1/completions", body);
         assert_eq!(r.status, 400, "body {body}");
@@ -643,7 +716,7 @@ fn chat_completion_maps_messages_to_completion() {
     );
     assert!(r.body.contains(r#""role":"assistant""#), "{}", r.body);
     assert!(r.body.contains("be nice\\nhi"), "{}", r.body);
-    assert!(r.body.contains("|5|0"), "{}", r.body);
+    assert!(r.body.contains("|5|0|0|-"), "{}", r.body);
 }
 
 #[test]
