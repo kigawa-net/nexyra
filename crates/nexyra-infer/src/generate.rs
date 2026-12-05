@@ -371,6 +371,11 @@ pub struct BatchRequest {
     pub stop_on_eos: bool,
     /// 受付の優先度（大きいほど先に受付。既定 0）。
     pub priority: u8,
+    /// 待ち行列で待てるステップ数の上限（既定 `None` は無制限）。
+    ///
+    /// `step` を呼ぶたびに待ち行列の年齢が増え、超えたリクエストは
+    /// [`BatchEvent::Expired`] で落とす。キューがあふれたときの早めの失敗に使う。
+    pub deadline_steps: Option<u32>,
 }
 
 impl BatchRequest {
@@ -384,12 +389,19 @@ impl BatchRequest {
             eos_token: None,
             stop_on_eos: true,
             priority: 0,
+            deadline_steps: None,
         }
     }
 
     /// 受け付けの優先度を設定する。
     pub fn with_priority(mut self, priority: u8) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// 待ち行列で待てるステップ数の上限を設定する。
+    pub fn with_deadline_steps(mut self, steps: u32) -> Self {
+        self.deadline_steps = Some(steps);
         self
     }
 }
@@ -410,6 +422,13 @@ pub enum BatchEvent {
         id: u64,
         /// プロンプトを含む全トークン。
         tokens: Vec<u32>,
+    },
+    /// 系列 `id` が待ち行列で期限切れになり、生成せずに落ちた。
+    Expired {
+        /// リクエスト ID。
+        id: u64,
+        /// 待ったステップ数。
+        waited: u32,
     },
 }
 
@@ -678,6 +697,30 @@ impl BatchRunner {
 
     /// 空き枠（active + prefill 中 < `max_batch`）に待ち行列から詰める。
     ///
+    /// 待ち行列の年齢を進め、期限を超えたリクエストを落とす。
+    ///
+    /// 落としたものは [`BatchEvent::Expired`] として返す。期限切れの分だけ cache を
+    /// 確保していないので、ここでは何も返却しない。
+    fn expire_pending(&mut self) -> Vec<BatchEvent> {
+        let mut expired = Vec::new();
+        let mut kept = Vec::with_capacity(self.pending.len());
+        for pending in self.pending.drain(..) {
+            let waited = pending.waited.saturating_add(1);
+            match pending.request.deadline_steps {
+                Some(limit) if waited > limit => expired.push(BatchEvent::Expired {
+                    id: pending.request.id,
+                    waited,
+                }),
+                _ => kept.push(Pending {
+                    request: pending.request,
+                    waited,
+                }),
+            }
+        }
+        self.pending = kept.into();
+        expired
+    }
+
     /// cache の確保と prefix の取り出しだけを行い、prefill は [`Self::run_prefills`]
     /// で進める。
     fn admit_pending(&mut self, lm: &TransformerLm) {
@@ -794,17 +837,13 @@ impl BatchRunner {
         lm: &TransformerLm,
     ) -> Result<Vec<BatchEvent>> {
         let vocab = self.vocab_size;
-        for pending in &mut self.pending {
-            pending.waited = pending.waited.saturating_add(1);
-        }
+        let mut events = self.expire_pending();
         self.admit_pending(lm);
         self.run_prefills(graph, be, lm)?;
         graph.truncate(self.fixed_len);
         if self.active.is_empty() {
-            return Ok(Vec::new());
+            return Ok(events);
         }
-
-        let mut events = Vec::new();
         let mut finished = Vec::new();
         let mut keep = Vec::new();
         let mut step_tokens = Vec::new();
@@ -1426,6 +1465,64 @@ mod tests {
         assert_eq!(runner.prefix_cache().reused_tokens(), 2);
         assert_eq!(second[&2], individual(&[1, 2, 3], 2, 64));
         assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_expires_stale_pending_requests() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 1).unwrap();
+        runner.submit(request(1, &[1], 4)).unwrap();
+        runner
+            .submit(request(2, &[2], 2).with_deadline_steps(2))
+            .unwrap();
+        runner.submit(request(3, &[3], 2)).unwrap();
+
+        // 1 ステップ目で 1 が受付され、2 と 3 は待つ（2 の年齢は 1）。
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BatchEvent::Token { id: 1, .. })));
+        assert_eq!(runner.pending_len(), 2);
+
+        // 2 ステップ目で 2 の年齢が 2 になり、期限（2）を超えない。
+        runner.step(&mut g, &be, &lm).unwrap();
+        assert_eq!(runner.pending_len(), 2);
+
+        // 3 ステップ目で 2 の年齢が 3 になり、期限切れで落ちる。
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        let expired: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                BatchEvent::Expired { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expired, vec![2]);
+        assert_eq!(runner.pending_len(), 1);
+
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals.len(), 2);
+        assert_eq!(finals[&1], individual(&[1], 4, 64));
+        assert_eq!(finals[&3], individual(&[3], 2, 64));
+        assert!(!finals.contains_key(&2));
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_expiry_does_not_leak_events_on_idle() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::new(&g, &lm, 4).unwrap();
+        runner
+            .submit(request(1, &[1], 1).with_deadline_steps(0))
+            .unwrap();
+        // 1 ステップ目の時点で年齢 1 > 0 なので、受付前に落ちる。
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            BatchEvent::Expired { id: 1, waited: 1 }
+        ));
+        assert!(runner.is_idle());
     }
 
     #[test]

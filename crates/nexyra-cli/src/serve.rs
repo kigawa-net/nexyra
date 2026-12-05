@@ -60,6 +60,9 @@ const MAX_PREFIX_ENTRIES: usize = 8;
 /// 他の系列のデコードを止めないための分割）。
 const MAX_PREFILL_TOKENS: usize = 64;
 
+/// 待ち行列で待てるステップ数の上限。キューがあふれたときの早めの失敗に使う。
+const MAX_QUEUE_STEPS: u32 = 256;
+
 /// TTFT ヒストグラムの上限（秒）。Prometheus の `histogram_quantile` で
 /// p50 / p95 を出せるようにする。
 const TTFT_BUCKETS: [f64; 11] = [
@@ -129,6 +132,7 @@ struct Metrics {
     completed: AtomicU64,
     failed: AtomicU64,
     cancelled: AtomicU64,
+    expired: AtomicU64,
     prompt_tokens: AtomicU64,
     tokens: AtomicU64,
     steps: AtomicU64,
@@ -154,6 +158,7 @@ impl Default for Metrics {
             completed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             tokens: AtomicU64::new(0),
             steps: AtomicU64::new(0),
@@ -209,6 +214,7 @@ nexyra_serve_requests_total {}
 nexyra_serve_responses_total{{result=\"ok\"}} {}
 nexyra_serve_responses_total{{result=\"error\"}} {}
 nexyra_serve_responses_total{{result=\"cancelled\"}} {}
+nexyra_serve_responses_total{{result=\"expired\"}} {}
 # HELP nexyra_serve_tokens_total Generated tokens.
 # TYPE nexyra_serve_tokens_total counter
 nexyra_serve_tokens_total {}
@@ -248,6 +254,7 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
             v(&self.completed),
             v(&self.failed),
             v(&self.cancelled),
+            v(&self.expired),
             v(&self.tokens),
             v(&self.prompt_tokens),
             v(&self.steps),
@@ -315,6 +322,7 @@ impl Worker {
             eos_token: None,
             stop_on_eos: true,
             priority,
+            deadline_steps: Some(MAX_QUEUE_STEPS),
         };
         let runner = self.runner.as_mut().expect("checked above");
         match runner.submit(request) {
@@ -395,6 +403,14 @@ impl Worker {
                     self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                     if let Some(reply) = self.jobs.remove(&id) {
                         let _ = reply.send(Reply::Done(Ok(())));
+                    }
+                }
+                BatchEvent::Expired { id, waited } => {
+                    self.metrics.expired.fetch_add(1, Ordering::Relaxed);
+                    if let Some(reply) = self.jobs.remove(&id) {
+                        let _ = reply.send(Reply::Done(Err(Error::invalid_argument(format!(
+                            "serve: request expired after {waited} steps"
+                        )))));
                     }
                 }
             }
