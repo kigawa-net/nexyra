@@ -447,9 +447,10 @@ client
 - API の非同期化: `Completer` をキュー経由にし、生成ワーカーと HTTP スレッドを分離する（実装済み）。
   購読をやめた系列（切断・sink エラー）は次のステップで取り消す。
 - 計測: `GET /metrics` で Prometheus テキストを公開（実装済み）。リクエスト数、
-  応答結果、生成トークン数、プロンプトトークン数、ステップ数、TTFT の count/sum/max、
-  バッチの active/prefilling/pending、KV/prefix キャッシュのヒット数を含む。
-  TTFT の p50/p95 ヒストグラムと tokens/sec の専用メトリクスは未実装。
+  応答結果、生成トークン数、プロンプトトークン数、ステップ数、TTFT のヒストグラム
+  （`histogram_quantile` で p50/p95 を算出可能）、バッチの active/prefilling/pending、
+  KV/prefix キャッシュのヒット数を含む。tokens/sec の専用メトリクスは未実装
+  （トークン数と時間から算出する）。
 
 現状は `forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`（キャンセル付き）・
 `KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）・
@@ -652,7 +653,7 @@ drain のタイムアウトは実行層の責務です。
    止めない。購読をやめた系列は `BatchRunner::cancel` で除去する。完了したプロンプトは
    `PrefixCache` で保持し、同じ prefix の prefill を省く。`GET /metrics` で
    リクエスト数・TTFT・キャッシュヒットを公開する。次はデコード込みの
-   最大バッチトークン・待ち時間上限、TTFT の p50/p95 ヒストグラム、明示的な
+   最大バッチトークン・待ち時間上限、tokens/sec の専用メトリクス、明示的な
    キャンセル API、ブロック単位の KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の

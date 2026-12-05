@@ -326,6 +326,10 @@ fn serve_exposes_metrics() {
     );
     assert_eq!(metric_value(&body, "nexyra_serve_tokens_total"), 2);
     assert_eq!(metric_value(&body, "nexyra_serve_ttft_seconds_count"), 1);
+    assert_eq!(
+        metric_value(&body, "nexyra_serve_ttft_seconds_bucket{le=\"+Inf\"}"),
+        1
+    );
     assert!(metric_value(&body, "nexyra_serve_prompt_tokens_total") > 0);
     assert!(metric_value(&body, "nexyra_serve_steps_total") > 0);
     server.shutdown();

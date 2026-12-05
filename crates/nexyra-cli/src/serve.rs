@@ -60,6 +60,12 @@ const MAX_PREFIX_ENTRIES: usize = 8;
 /// 他の系列のデコードを止めないための分割）。
 const MAX_PREFILL_TOKENS: usize = 64;
 
+/// TTFT ヒストグラムの上限（秒）。Prometheus の `histogram_quantile` で
+/// p50 / p95 を出せるようにする。
+const TTFT_BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
 /// サーバー側の既定値。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServeDefaults {
@@ -117,7 +123,7 @@ struct State {
 }
 
 /// サーブ中の生成メトリクス。ワーカーが更新し、`/metrics` で公開する。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Metrics {
     requests: AtomicU64,
     completed: AtomicU64,
@@ -128,7 +134,8 @@ struct Metrics {
     steps: AtomicU64,
     ttft_count: AtomicU64,
     ttft_micros_sum: AtomicU64,
-    ttft_micros_max: AtomicU64,
+    /// `TTFT_BUCKETS` に対応する累積カウント。
+    ttft_buckets: Vec<AtomicU64>,
     active: AtomicU64,
     prefilling: AtomicU64,
     pending: AtomicU64,
@@ -138,18 +145,58 @@ struct Metrics {
     cache_misses: AtomicU64,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        let buckets = (0..TTFT_BUCKETS.len()).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            requests: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            prompt_tokens: AtomicU64::new(0),
+            tokens: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
+            ttft_count: AtomicU64::new(0),
+            ttft_micros_sum: AtomicU64::new(0),
+            ttft_buckets: buckets,
+            active: AtomicU64::new(0),
+            prefilling: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            prefix_hits: AtomicU64::new(0),
+            prefix_misses: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+        }
+    }
+}
+
 impl Metrics {
     fn record_ttft(&self, elapsed: Duration) {
         let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        let seconds = micros as f64 / 1_000_000.0;
         self.ttft_count.fetch_add(1, Ordering::Relaxed);
         self.ttft_micros_sum.fetch_add(micros, Ordering::Relaxed);
-        self.ttft_micros_max.fetch_max(micros, Ordering::Relaxed);
+        for (slot, upper) in self.ttft_buckets.iter().zip(TTFT_BUCKETS.iter()) {
+            if seconds <= *upper {
+                slot.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn render(&self) -> String {
         let v = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let ttft_sum = v(&self.ttft_micros_sum) as f64 / 1_000_000.0;
-        let ttft_max = v(&self.ttft_micros_max) as f64 / 1_000_000.0;
+        let mut buckets = String::new();
+        for (slot, upper) in self.ttft_buckets.iter().zip(TTFT_BUCKETS.iter()) {
+            buckets.push_str(&format!(
+                "nexyra_serve_ttft_seconds_bucket{{le=\"{upper}\"}} {}\n",
+                slot.load(Ordering::Relaxed)
+            ));
+        }
+        buckets.push_str(&format!(
+            "nexyra_serve_ttft_seconds_bucket{{le=\"+Inf\"}} {}\n",
+            v(&self.ttft_count)
+        ));
         format!(
             "\
 # HELP nexyra_serve_requests_total Accepted completion requests.
@@ -170,10 +217,10 @@ nexyra_serve_prompt_tokens_total {}
 # TYPE nexyra_serve_steps_total counter
 nexyra_serve_steps_total {}
 # HELP nexyra_serve_ttft_seconds Time to first token.
-# TYPE nexyra_serve_ttft_seconds summary
-nexyra_serve_ttft_seconds_count {}
+# TYPE nexyra_serve_ttft_seconds histogram
+{}
 nexyra_serve_ttft_seconds_sum {:.6}
-nexyra_serve_ttft_seconds_max {:.6}
+nexyra_serve_ttft_seconds_count {}
 # HELP nexyra_serve_batch_active Active sequences.
 # TYPE nexyra_serve_batch_active gauge
 nexyra_serve_batch_active {}
@@ -199,9 +246,9 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
             v(&self.tokens),
             v(&self.prompt_tokens),
             v(&self.steps),
-            v(&self.ttft_count),
+            buckets,
             ttft_sum,
-            ttft_max,
+            v(&self.ttft_count),
             v(&self.active),
             v(&self.prefilling),
             v(&self.pending),
