@@ -335,6 +335,8 @@ fn serve_exposes_metrics() {
     assert!(metric_value(&body, "nexyra_serve_prompt_tokens_total") > 0);
     assert!(metric_value(&body, "nexyra_serve_steps_total") > 0);
     assert!(metric_value(&body, "nexyra_serve_prefix_reused_tokens_total") > 0);
+    // 生成が終わっているので稼働中のトークンは 0。
+    assert_eq!(metric_value(&body, "nexyra_serve_batch_tokens"), 0);
     server.shutdown();
 }
 

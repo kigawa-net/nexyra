@@ -63,6 +63,9 @@ const MAX_PREFILL_TOKENS: usize = 64;
 /// 待ち行列で待てるステップ数の上限。キューがあふれたときの早めの失敗に使う。
 const MAX_QUEUE_STEPS: u32 = 256;
 
+/// 実行中の系列が保持してよい KV cache トークン数の合計上限（バッチトークン予算）。
+const MAX_BATCH_TOKENS: usize = 4096;
+
 /// TTFT ヒストグラムの上限（秒）。Prometheus の `histogram_quantile` で
 /// p50 / p95 を出せるようにする。
 const TTFT_BUCKETS: [f64; 11] = [
@@ -143,6 +146,7 @@ struct Metrics {
     active: AtomicU64,
     prefilling: AtomicU64,
     pending: AtomicU64,
+    batch_tokens: AtomicU64,
     prefix_hits: AtomicU64,
     prefix_misses: AtomicU64,
     prefix_reused_tokens: AtomicU64,
@@ -168,6 +172,7 @@ impl Default for Metrics {
             active: AtomicU64::new(0),
             prefilling: AtomicU64::new(0),
             pending: AtomicU64::new(0),
+            batch_tokens: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_misses: AtomicU64::new(0),
             prefix_reused_tokens: AtomicU64::new(0),
@@ -238,6 +243,9 @@ nexyra_serve_batch_prefilling {}
 # HELP nexyra_serve_batch_pending Queued requests.
 # TYPE nexyra_serve_batch_pending gauge
 nexyra_serve_batch_pending {}
+# HELP nexyra_serve_batch_tokens KV cache tokens held by running and prefilling sequences.
+# TYPE nexyra_serve_batch_tokens gauge
+nexyra_serve_batch_tokens {}
 # HELP nexyra_serve_prefix_cache_total Prompt prefix cache lookups.
 # TYPE nexyra_serve_prefix_cache_total counter
 nexyra_serve_prefix_cache_total{{result=\"hit\"}} {}
@@ -264,6 +272,7 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
             v(&self.active),
             v(&self.prefilling),
             v(&self.pending),
+            v(&self.batch_tokens),
             v(&self.prefix_hits),
             v(&self.prefix_misses),
             v(&self.prefix_reused_tokens),
@@ -434,6 +443,7 @@ impl Worker {
             active,
             prefilling,
             pending,
+            batch_tokens,
             prefix_hits,
             prefix_misses,
             prefix_reused,
@@ -444,17 +454,21 @@ impl Worker {
                 runner.active_len() as u64,
                 runner.prefilling_len() as u64,
                 runner.pending_len() as u64,
+                runner.batch_tokens() as u64,
                 runner.prefix_cache().hits(),
                 runner.prefix_cache().misses(),
                 runner.prefix_cache().reused_tokens(),
                 runner.cache_pool().hits(),
                 runner.cache_pool().misses(),
             ),
-            None => (0, 0, 0, 0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, 0, 0, 0),
         };
         self.metrics.active.store(active, Ordering::Relaxed);
         self.metrics.prefilling.store(prefilling, Ordering::Relaxed);
         self.metrics.pending.store(pending, Ordering::Relaxed);
+        self.metrics
+            .batch_tokens
+            .store(batch_tokens, Ordering::Relaxed);
         self.metrics
             .prefix_hits
             .store(prefix_hits, Ordering::Relaxed);
@@ -482,14 +496,16 @@ impl Worker {
         let max_batch = runner.max_batch();
         let max_prefix = runner.prefix_cache().max_entries();
         let max_prefill = runner.max_prefill_tokens();
+        let max_tokens = runner.max_batch_tokens();
         self.state.graph.truncate(fixed_len);
         self.runner = Some(
-            BatchRunner::with_limits(
+            BatchRunner::with_budget(
                 &self.state.graph,
                 &self.state.lm,
                 max_batch,
                 max_prefix,
                 max_prefill,
+                max_tokens,
             )
             .expect("max_batch is positive"),
         );
@@ -750,12 +766,13 @@ fn start(
     let runner = if quantized.is_some() {
         None
     } else {
-        Some(BatchRunner::with_limits(
+        Some(BatchRunner::with_budget(
             &graph,
             &lm,
             MAX_BATCH,
             MAX_PREFIX_ENTRIES,
             MAX_PREFILL_TOKENS,
+            MAX_BATCH_TOKENS,
         )?)
     };
     let metrics = Arc::new(Metrics::default());

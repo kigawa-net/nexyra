@@ -492,6 +492,9 @@ pub struct BatchRunner {
     prefix: PrefixCache,
     /// 1 ステップで prefill するトークン数の上限。0 は無制限。
     max_prefill_tokens: usize,
+    /// active + prefill 中の系列が保持する KV cache トークン数の合計上限。
+    /// 0 は無制限。受付時に見積もり、超えるリクエストは次のステップへ回す。
+    max_batch_tokens: usize,
 }
 
 impl BatchRunner {
@@ -519,12 +522,37 @@ impl BatchRunner {
     /// `max_prefill_tokens` は 1 ステップで処理するプロンプトトークン数の上限。
     /// 0 なら無制限（プロンプトを 1 ステップで prefill する）。長いプロンプトで
     /// 他の系列のデコードを止めないようにするには小さめの値を指定する。
+    /// バッチトークンの上限は無制限。制限するには [`BatchRunner::with_budget`] を使う。
     pub fn with_limits(
         graph: &Graph,
         lm: &TransformerLm,
         max_batch: usize,
         max_prefix_entries: usize,
         max_prefill_tokens: usize,
+    ) -> Result<Self> {
+        Self::with_budget(
+            graph,
+            lm,
+            max_batch,
+            max_prefix_entries,
+            max_prefill_tokens,
+            0,
+        )
+    }
+
+    /// prefix キャッシュ・prefill の分割・バッチトークンの上限を指定して作る。
+    ///
+    /// `max_batch_tokens` は実行中の系列が保持してよい KV cache トークン数の合計。
+    /// 受付時に「現在の合計 + プロンプト長 + `max_new_tokens`」で見積もり、超える
+    /// リクエストは待ち行列に残す。0 なら無制限。prefill 中にプロンプトが伸びても
+    /// 実際の使用量は上限を超えうるが、受付を絞ることで急増を防ぐ。
+    pub fn with_budget(
+        graph: &Graph,
+        lm: &TransformerLm,
+        max_batch: usize,
+        max_prefix_entries: usize,
+        max_prefill_tokens: usize,
+        max_batch_tokens: usize,
     ) -> Result<Self> {
         if max_batch == 0 {
             return Err(Error::invalid_argument(
@@ -544,6 +572,7 @@ impl BatchRunner {
             pool: KvCachePool::new(max_batch),
             prefix: PrefixCache::new(max_prefix_entries),
             max_prefill_tokens,
+            max_batch_tokens,
         })
     }
 
@@ -570,6 +599,22 @@ impl BatchRunner {
     /// 1 ステップで prefill するトークン数の上限（0 は無制限）。
     pub fn max_prefill_tokens(&self) -> usize {
         self.max_prefill_tokens
+    }
+
+    /// バッチ全体で保持してよい KV cache トークン数の上限（0 は無制限）。
+    pub fn max_batch_tokens(&self) -> usize {
+        self.max_batch_tokens
+    }
+
+    /// 実行中・prefill 中の系列が保持する KV cache トークン数の合計。
+    pub fn batch_tokens(&self) -> usize {
+        let active: usize = self
+            .active
+            .iter()
+            .map(|sequence| sequence.prompt.len() + sequence.generated)
+            .sum();
+        let prefilling: usize = self.prefilling.iter().map(|p| p.prompt.len()).sum();
+        active + prefilling
     }
 
     /// 待ち行列の長さ。
@@ -667,6 +712,30 @@ impl BatchRunner {
             .map(|(i, _)| i)
     }
 
+    /// トークン予算に収まる待機リクエストのうち、最も優先度が高いものの位置。
+    ///
+    /// `allow_oversize` が真なら予算を無視する（何も実行していないときに 1 本だけ
+    /// 通し、大きなリクエストが永久に待たされるのを防ぐ）。
+    fn next_fitting_pending(&self, allow_oversize: bool) -> Option<usize> {
+        if self.max_batch_tokens == 0 || allow_oversize {
+            return self.next_pending();
+        }
+        let used = self.batch_tokens();
+        self.pending
+            .iter()
+            .enumerate()
+            .filter(|(_, pending)| {
+                used + pending.request.prompt.len() + pending.request.max_new_tokens
+                    <= self.max_batch_tokens
+            })
+            .max_by(|(ia, a), (ib, b)| {
+                a.effective_priority()
+                    .cmp(&b.effective_priority())
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(i, _)| i)
+    }
+
     /// リクエストを待ち行列に積む。入力の妥当性はここで検査する。
     pub fn submit(&mut self, request: BatchRequest) -> Result<()> {
         if request.prompt.is_empty() || request.prompt.len() > self.max_seq_len {
@@ -725,8 +794,11 @@ impl BatchRunner {
     /// で進める。
     fn admit_pending(&mut self, lm: &TransformerLm) {
         while self.active.len() + self.prefilling.len() < self.max_batch {
-            let Some(pos) = self.next_pending() else {
-                break;
+            let pos = match self
+                .next_fitting_pending(self.active.is_empty() && self.prefilling.is_empty())
+            {
+                Some(pos) => pos,
+                None => break,
             };
             let Some(Pending { request, .. }) = self.pending.remove(pos) else {
                 break;
@@ -1523,6 +1595,55 @@ mod tests {
             BatchEvent::Expired { id: 1, waited: 1 }
         ));
         assert!(runner.is_idle());
+    }
+
+    #[test]
+    fn batch_runner_respects_the_token_budget() {
+        let (mut g, be, lm, _) = setup(32);
+        // 1 系列あたり最大 10 トークン（プロンプト 5 + 生成 5）が 2 本まで。
+        let mut runner = BatchRunner::with_budget(&g, &lm, 4, 0, 0, 15).unwrap();
+        assert_eq!(runner.max_batch_tokens(), 15);
+        runner.submit(request(1, &[1, 2, 3, 4, 5], 5)).unwrap();
+        runner.submit(request(2, &[1, 2, 3, 4, 6], 5)).unwrap();
+        runner.submit(request(3, &[1, 2, 3, 4, 7], 5)).unwrap();
+
+        let events = runner.step(&mut g, &be, &lm).unwrap();
+        let admitted = events
+            .iter()
+            .filter(|e| matches!(e, BatchEvent::Token { .. }))
+            .count();
+        assert_eq!(admitted, 2);
+        // 受付後に 1 トークン生成済み（見積もりはプロンプト + max_new）。
+        assert_eq!(runner.batch_tokens(), 12);
+        assert_eq!(runner.pending_len(), 1);
+
+        // 予算に収まらない 3 本目は、完了後に余裕ができれば受付される。
+        let mut all = events;
+        let mut steps = 0;
+        while !runner.is_idle() {
+            all.extend(runner.step(&mut g, &be, &lm).unwrap());
+            steps += 1;
+            assert!(steps < 10_000);
+        }
+        let finished: Vec<u64> = all
+            .iter()
+            .filter_map(|e| match e {
+                BatchEvent::Finished { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 3);
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_token_budget_does_not_starve_a_large_request() {
+        let (mut g, be, lm, _) = setup(32);
+        // 上限 10 に対し、プロンプト 5 + 生成 10 = 15 の 1 本だけを積む。
+        let mut runner = BatchRunner::with_budget(&g, &lm, 4, 0, 0, 10).unwrap();
+        runner.submit(request(1, &[1, 2, 3, 4, 5], 10)).unwrap();
+        let finals = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(finals[&1], individual(&[1, 2, 3, 4, 5], 10, 32));
     }
 
     #[test]
