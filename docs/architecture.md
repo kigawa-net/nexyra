@@ -451,8 +451,8 @@ client
 - 計測: `GET /metrics` で Prometheus テキストを公開（実装済み）。リクエスト数、
   応答結果、生成トークン数、プロンプトトークン数、ステップ数、TTFT のヒストグラム
   （`histogram_quantile` で p50/p95 を算出可能）、バッチの active/prefilling/pending、
-  KV/prefix キャッシュのヒット数を含む。tokens/sec の専用メトリクスは未実装
-  （トークン数と時間から算出する）。
+  KV/prefix キャッシュのヒット数、ステップ時間とデコード時間の合計、
+  デコード時間あたりの tokens/sec（`nexyra_serve_tokens_per_second`）を含む。
 
 現状は `forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`（キャンセル付き）・
 `KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）・
@@ -661,8 +661,8 @@ drain のタイムアウトは実行層の責務です。
    `DELETE /v1/requests/{id}` で明示的に取り消せる（未受理の分も受理時に落とす）。
    完了したプロンプトは
    `PrefixCache` で保持し、共通 prefix の prefill を省く。`GET /metrics` で
-   リクエスト数・TTFT・キャッシュヒット・期限切れ数・バッチトークン数を公開する。
-   次は tokens/sec の専用メトリクス、Attention のバッチ化、ブロック単位の
+   リクエスト数・TTFT・キャッシュヒット・期限切れ数・バッチトークン数・
+   tokens/sec を公開する。次は Attention のバッチ化、ブロック単位の
    KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の

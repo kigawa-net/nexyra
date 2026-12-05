@@ -362,7 +362,7 @@
 - `/v1/chat/completions`（messages を本文に連結して completion に変換。非ストリーミングと
   SSE の `chat.completion.chunk` に対応）
 - `GET /metrics`（Prometheus テキスト。リクエスト数・応答結果・トークン数・TTFT・
-  バッチ稼働率・KV/prefix キャッシュのヒット）
+  バッチ稼働率・KV/prefix キャッシュのヒット・tokens/sec）
 - `DELETE /v1/requests/{id}` による実行中リクエストの取り消し（`request_id` 指定）
 
 **成果物**

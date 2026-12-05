@@ -145,6 +145,12 @@ struct Metrics {
     prompt_tokens: AtomicU64,
     tokens: AtomicU64,
     steps: AtomicU64,
+    /// バッチステップの実行時間の合計（マイクロ秒）。
+    step_micros: AtomicU64,
+    /// デコード対象の系列が 1 本以上あったステップの実行時間の合計（マイクロ秒）。
+    decode_micros: AtomicU64,
+    /// バッチ推論で生成したトークン数（量子化経路は含まない）。
+    decode_tokens: AtomicU64,
     ttft_count: AtomicU64,
     ttft_micros_sum: AtomicU64,
     /// `TTFT_BUCKETS` に対応する累積カウント。
@@ -172,13 +178,16 @@ impl Default for Metrics {
             prompt_tokens: AtomicU64::new(0),
             tokens: AtomicU64::new(0),
             steps: AtomicU64::new(0),
+            step_micros: AtomicU64::new(0),
+            decode_micros: AtomicU64::new(0),
+            batch_tokens: AtomicU64::new(0),
             ttft_count: AtomicU64::new(0),
             ttft_micros_sum: AtomicU64::new(0),
             ttft_buckets: buckets,
             active: AtomicU64::new(0),
             prefilling: AtomicU64::new(0),
             pending: AtomicU64::new(0),
-            batch_tokens: AtomicU64::new(0),
+            decode_tokens: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_misses: AtomicU64::new(0),
             prefix_reused_tokens: AtomicU64::new(0),
@@ -235,6 +244,15 @@ nexyra_serve_prompt_tokens_total {}
 # HELP nexyra_serve_steps_total Batched inference steps.
 # TYPE nexyra_serve_steps_total counter
 nexyra_serve_steps_total {}
+# HELP nexyra_serve_step_seconds_total Wall time spent in batched inference steps.
+# TYPE nexyra_serve_step_seconds_total counter
+nexyra_serve_step_seconds_total {:.6}
+# HELP nexyra_serve_decode_seconds_total Wall time spent in steps that decoded tokens.
+# TYPE nexyra_serve_decode_seconds_total counter
+nexyra_serve_decode_seconds_total {:.6}
+# HELP nexyra_serve_tokens_per_second Lifetime average tokens per decode second.
+# TYPE nexyra_serve_tokens_per_second gauge
+nexyra_serve_tokens_per_second {:.3}
 # HELP nexyra_serve_ttft_seconds Time to first token.
 # TYPE nexyra_serve_ttft_seconds histogram
 {}
@@ -272,6 +290,16 @@ nexyra_serve_kv_cache_total{{result=\"miss\"}} {}
             v(&self.tokens),
             v(&self.prompt_tokens),
             v(&self.steps),
+            v(&self.step_micros) as f64 / 1_000_000.0,
+            v(&self.decode_micros) as f64 / 1_000_000.0,
+            {
+                let secs = v(&self.decode_micros) as f64 / 1_000_000.0;
+                if secs > 0.0 {
+                    v(&self.decode_tokens) as f64 / secs
+                } else {
+                    0.0
+                }
+            },
             buckets,
             ttft_sum,
             v(&self.ttft_count),
@@ -507,6 +535,7 @@ impl Worker {
             match event {
                 BatchEvent::Token { id, token } => {
                     self.metrics.tokens.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.decode_tokens.fetch_add(1, Ordering::Relaxed);
                     if let Some(reply) = self.jobs.get(&id) {
                         if reply.send(Reply::Token(token)).is_err() {
                             // 呼び出し側が購読をやめた（切断・sink エラー）。
@@ -652,10 +681,26 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
+            let decoding = match self.runner.as_ref() {
+                Some(runner) => runner.active_len() > 0,
+                None => false,
+            };
             if self.runner.is_some() {
                 self.metrics.steps.fetch_add(1, Ordering::Relaxed);
             }
-            match self.step() {
+            let started = Instant::now();
+            let result = self.step();
+            let elapsed = started.elapsed();
+            let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+            self.metrics
+                .step_micros
+                .fetch_add(micros, Ordering::Relaxed);
+            if decoding {
+                self.metrics
+                    .decode_micros
+                    .fetch_add(micros, Ordering::Relaxed);
+            }
+            match result {
                 Ok(events) => self.dispatch(events),
                 Err(e) => self.fail_all(e),
             }
