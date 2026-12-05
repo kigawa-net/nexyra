@@ -11,7 +11,8 @@
 | モデル精度 | ベンチマーク | タスク別の正答率 | 同規模の参照実装と比較して妥当な範囲 |
 | 学習性能 | Tokens/sec | 学習ループ内で計測 | フェーズごとに基準値を更新する |
 | 学習性能 | 収束速度 | 目標 loss までのステップ数 | 参照実装と同等以上 |
-| 推論性能 | Tokens/sec（batch 別） | batch 1 / 8 / 32 の生成スループット | バックエンド・バッチごとに記録し、batch 8 で batch 1 の 3 倍以上（暫定）。CPU 実測は約 1.9 倍（`benchmarks/models/batch_throughput.md`） |
+| 推論性能 | Tokens/sec（batch 別） | batch 1 / 8 / 32 の生成スループット | バックエンド・バッチごとに記録し、batch 8 で batch 1 の 3 倍以上（暫定）。CPU の AVX2 タイル化後は small 2.2 倍・medium 2.1 倍（`benchmarks/models/matmul_kernel.md`） |
+| 行列積カーネル | AVX2 タイルと参照実装 | `kernel_bench` で 1〜64 行の形状を同一プロセス内で交互に計測 | 4 行以上で 3 倍前後（8×256×256 で 3.87 倍）、`m = 1` は横ばいで値が一致する |
 | 推論性能 | TTFT p50 / p95 | 最初のトークンまでの時間 | バッチサイズ・系列長別に記録する |
 | 推論性能 | バッチ稼働率 / KV cache 使用率 | scheduler と cache pool のメトリクス | 稼働率を記録し、ボトルネックを特定できる |
 | 分散性能 | スケーリング効率 | 2 / 4 / 8 ランクの単機比スループット | 4 ランクで 70% 以上（暫定） |
@@ -70,8 +71,8 @@
 
 ## 3. ベンチマークの置き場所
 
-- マイクロベンチマーク: `benchmarks/`
-- モデル規模のベンチマーク: `benchmarks/models/`（バッチ推論は実装済み）
+- マイクロベンチマーク: `benchmarks/micro/`（行列積は `benchmarks/models/matmul_kernel.md`）
+- モデル規模のベンチマーク: `benchmarks/models/`（バッチ推論・デコード 1 ステップ・行列積）
 - 分散ベンチマーク: `benchmarks/distributed/`（Phase 5 以降）
 
 測定条件（CPU・GPU・メモリ・OS・コミット）を必ず記録します。

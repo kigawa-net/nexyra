@@ -43,6 +43,9 @@ cargo test --release -p nexyra-infer --test batch_bench -- --ignored --nocapture
 
 ## 所見
 
+> 2026-12-06 追記: AVX2 matmul を 4×16 タイルにした後の再測定は
+> [`matmul_kernel.md`](matmul_kernel.md) を参照。下表は変更前の記録。
+
 - batch 8 は batch 1 の約 1.9 倍。ADR 0005 の暫定目標（batch 8 で 3 倍）には
   届いていない。
 - linear 層は `[batch, hidden]` でまとめて計算しているが、Attention のスコアと

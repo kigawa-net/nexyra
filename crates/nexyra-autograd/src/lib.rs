@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nexyra_compute::Backend;
@@ -147,8 +148,19 @@ fn require_same(what: &str, a: &Tensor, b: &Tensor) -> Result<()> {
     }
 }
 
+/// 連続テンソルはコピーせず借用し、非連続のときだけ詰め直す。
+///
+/// 重みのような大きな連続テンソルを毎回 `to_vec()` で複製すると、batch 推論の
+/// ように同じ重みを使い回す場面で無視できないコピー費用になる。
+fn as_slice(t: &Tensor) -> Cow<'_, [f32]> {
+    match t.data() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(t.to_vec()),
+    }
+}
+
 fn binary(be: &impl Backend, op: Op, a: &Tensor, b: &Tensor) -> Result<Tensor> {
-    let (x, y) = (a.to_vec(), b.to_vec());
+    let (x, y) = (as_slice(a), as_slice(b));
     let mut out = vec![0.0; x.len()];
     match op {
         Op::Add => be.add(&x, &y, &mut out)?,
@@ -178,14 +190,14 @@ fn t_matmul(be: &impl Backend, a: &Tensor, b: &Tensor) -> Result<Tensor> {
         )));
     }
     let mut out = vec![0.0; m * n];
-    be.matmul(&a.to_vec(), &b.to_vec(), &mut out, m, k, n)?;
+    be.matmul(&as_slice(a), &as_slice(b), &mut out, m, k, n)?;
     make(&[m, n], out)
 }
 
 fn t_transpose(be: &impl Backend, a: &Tensor) -> Result<Tensor> {
     let (r, c) = require_rank2("transpose", a)?;
     let mut out = vec![0.0; r * c];
-    be.transpose(&a.to_vec(), &mut out, r, c)?;
+    be.transpose(&as_slice(a), &mut out, r, c)?;
     make(&[c, r], out)
 }
 

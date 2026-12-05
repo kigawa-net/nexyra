@@ -5,7 +5,7 @@
 ```text
 benchmarks/
 ├── micro/          演算単位のマイクロベンチマーク（Phase 1）
-├── models/         モデル規模のスループット（Phase 3）
+├── models/         モデル規模のスループット（Phase 3）と行列積カーネル
 └── distributed/    分散時のスケーリング効率（Phase 5）
 ```
 
@@ -20,6 +20,12 @@ benchmarks/
 
 # モデル規模のバッチ推論スループット（結果は benchmarks/models/ に残す）
 cargo test --release -p nexyra-infer --test batch_bench -- --ignored --nocapture
+
+# デコード 1 ステップの時間（系列長 64、最小値）
+cargo test --release -p nexyra-infer --test decode_bench -- --ignored --nocapture
+
+# AVX2 matmul のタイル vs 参照実装（同一プロセス内で交互に計測）
+cargo test --release -p nexyra-backend-cpu --test kernel_bench -- --ignored --nocapture
 ```
 
 `--release` でビルドされる。Vulkan はドライバとデバイスが必要で、

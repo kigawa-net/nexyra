@@ -407,7 +407,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。残りはバッチ稼働率の改善 | バッチ稼働率の改善（Attention のバッチ化） |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。バッチ時に効くよう AVX2 matmul を 4×16 タイル化した | Attention のスコア計算と KV cache 追記の系列ループをバッチ化する |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）は実装済み。ブロック単位のページングは未了 | ブロック単位の KV cache プール |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -458,10 +458,11 @@ client
 `KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）・
 API の生成ワーカー（上限付きキュー、優先度とエージング、分割 prefill）・
 `/metrics`（Prometheus）まで実装済み。`f32` 推論は複数リクエストをバッチし、
-量子化推論はワーカー内で直列に処理する。CPU の実測では batch 8 のスループットは
-batch 1 の約 1.9 倍で、3 倍目標には届いていない
-（`benchmarks/models/batch_throughput.md`）。残りはデコード込みの最大バッチトークン・
-待ち時間上限と、Attention のバッチ化・ブロック単位の KV cache ページングである。
+量子化推論はワーカー内で直列に処理する。CPU の AVX2 matmul を 4 行 × 16 列の
+タイルにしてから行列積は 3 倍前後になり（`benchmarks/models/matmul_kernel.md`）、
+バッチ推論でも small は batch 8 が batch 1 の 2.2 倍、medium は 2.1 倍まで来た。
+行列積より Attention の系列ループと KV cache のコピーが相対的に重くなっている。
+残りは Attention のバッチ化とブロック単位の KV cache ページングである。
 
 ### 7.3 学習スループット（◐ 一部）
 
