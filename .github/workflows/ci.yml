@@ -16,13 +16,25 @@ jobs:
       - name: Checkout
         run: |
           git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          server="${GITHUB_SERVER_URL:-https://github.com}"
+          git remote add origin "$server/${GITHUB_REPOSITORY}.git"
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             git fetch --depth 1 origin "refs/pull/${GITHUB_REF_NAME%%/*}/merge"
           else
             git fetch --depth 1 origin "${GITHUB_REF_NAME}"
           fi
           git checkout --detach FETCH_HEAD
+
+      - name: Install Rust toolchain
+        # GitHub の ubuntu-latest には rustup が入っているが、Forgejo の act
+        # イメージには入っていない。どちらでも動くように自分で導入する。
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
 
       - name: Rust components
         run: rustup component add rustfmt clippy
