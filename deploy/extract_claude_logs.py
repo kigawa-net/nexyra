@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Claude のセッションログから、学習用の日本語散文を抽出する。
 
-`~/.claude/projects/**/*.jsonl` の assistant メッセージから text ブロックだけを読み、
+`~/.claude/projects/**/*.jsonl` の assistant / user メッセージから text ブロックだけを読み、
 コードブロック・URL・パス・UUID・トークン等を落として 1 つのテキストにする。
-出力は `---` 区切りのブロック。
+`--role` で assistant（既定）/ user / both を選ぶ。出力は `---` 区切りのブロック。
+user には指示文が多く、assistant より短く口語的になる。
 
 使い方:
     python3 deploy/extract_claude_logs.py --out /tmp/claude-clean.txt
+    python3 deploy/extract_claude_logs.py --role user --out /tmp/claude-user-clean.txt
+    python3 deploy/extract_claude_logs.py --role both --out /tmp/claude-both-clean.txt
 """
 import argparse
 import hashlib
@@ -65,6 +68,7 @@ def clean_lines(text: str) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
+    parser.add_argument("--role", choices=["assistant", "user", "both"], default="assistant")
     args = parser.parse_args()
 
     blocks, global_lines = [], set()
@@ -75,14 +79,18 @@ def main() -> None:
             continue
         with handle:
             for line in handle:
-                if '"assistant"' not in line:
+                if '"assistant"' not in line and '"user"' not in line:
                     continue
                 try:
                     data = json.loads(line)
                 except Exception:
                     continue
                 message = data.get("message") or {}
-                if message.get("role") != "assistant":
+                role = message.get("role")
+                if args.role == "both":
+                    if role not in ("assistant", "user"):
+                        continue
+                elif role != args.role:
                     continue
                 texts = [
                     block.get("text") or ""

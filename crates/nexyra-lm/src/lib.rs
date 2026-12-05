@@ -265,6 +265,55 @@ impl TransformerLm {
         }
     }
 
+    /// 学習用の batch forward。`forward_batch` と同じ検証・形状で、各ブロックの
+    /// Attention / FFN 出力に dropout を掛ける。`seed` からステップごとのマスクを作る。
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_train(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        tokens: &[u32],
+        batch: usize,
+        seq: usize,
+        dropout_p: f32,
+        seed: u64,
+    ) -> Result<NodeId> {
+        if batch == 0 || seq == 0 || seq > self.config.max_seq_len {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: batch {batch} must be > 0 and seq {seq} in 1..={}",
+                self.config.max_seq_len
+            )));
+        }
+        if tokens.len() != batch * seq {
+            return Err(Error::invalid_argument(format!(
+                "TransformerLm: {} tokens for batch {batch} x seq {seq}",
+                tokens.len()
+            )));
+        }
+        if let Some(&t) = tokens
+            .iter()
+            .find(|&&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: self.config.vocab_size,
+            });
+        }
+        let mut rng = Lcg::new(seed);
+        let mut x = self.embedding.forward(graph, be, tokens)?;
+        for b in &self.blocks {
+            x = b.forward_batched_train(graph, be, x, batch, seq, dropout_p, &mut rng)?;
+        }
+        let x = graph.rms_norm(be, x, self.final_norm, self.config.rms_eps)?;
+        match &self.head {
+            Some(head) => head.forward(graph, be, x),
+            None => {
+                let wt = graph.transpose(be, self.embedding_table())?;
+                graph.matmul(be, x, wt)
+            }
+        }
+    }
+
     /// 系列ごとの長さが異なるバッチ forward。
     ///
     /// 各系列を最長に合わせて 0 でパディングし、logits `[batch * max_len, vocab]` を

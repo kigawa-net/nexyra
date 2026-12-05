@@ -62,6 +62,34 @@ fn sub_seed(seed: u64, k: u64) -> u64 {
     Lcg::new(seed ^ k.wrapping_mul(0xD6E8_FEB8_6659_FD93)).state
 }
 
+/// 学習時の dropout。`x` と同じ形のマスクを掛ける。
+///
+/// `p` は `[0, 1)`。`p == 0` なら `x` をそのまま返す。推論では呼ばない。
+/// マスクは `1/(1-p)` でスケールする（inverted dropout）。
+pub fn dropout(
+    graph: &mut Graph,
+    be: &impl Backend,
+    x: NodeId,
+    p: f32,
+    rng: &mut Lcg,
+) -> Result<NodeId> {
+    if !(0.0..1.0).contains(&p) {
+        return Err(Error::invalid_argument("dropout p must be in [0, 1)"));
+    }
+    if p == 0.0 {
+        return Ok(x);
+    }
+    let shape = graph.value(x)?.shape().clone();
+    let scale = 1.0 / (1.0 - p);
+    let mut data = Vec::with_capacity(shape.numel());
+    for _ in 0..shape.numel() {
+        let r = (rng.next_f32() + 1.0) * 0.5;
+        data.push(if r < p { 0.0 } else { scale });
+    }
+    let mask = graph.leaf(Tensor::from_vec(shape, data)?, false);
+    graph.mul(be, x, mask)
+}
+
 fn tensor(dims: &[usize], data: Vec<f32>) -> Result<Tensor> {
     Tensor::from_vec(Shape::new(dims.to_vec())?, data)
 }
@@ -754,6 +782,28 @@ impl TransformerBlock {
         let x = graph.add(be, x, a)?;
         let n2 = self.norm2.forward(graph, be, x)?;
         let f = self.ff.forward(graph, be, n2)?;
+        graph.add(be, x, f)
+    }
+
+    /// 学習用の batch forward。Attention と FFN の出力に dropout を掛ける。
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batched_train(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        batch: usize,
+        seq: usize,
+        p: f32,
+        rng: &mut Lcg,
+    ) -> Result<NodeId> {
+        let n1 = self.norm1.forward(graph, be, x)?;
+        let a = self.attn.forward_batched(graph, be, n1, batch, seq)?;
+        let a = dropout(graph, be, a, p, rng)?;
+        let x = graph.add(be, x, a)?;
+        let n2 = self.norm2.forward(graph, be, x)?;
+        let f = self.ff.forward(graph, be, n2)?;
+        let f = dropout(graph, be, f, p, rng)?;
         graph.add(be, x, f)
     }
 

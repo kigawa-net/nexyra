@@ -239,6 +239,12 @@ pub fn run_train_logged(
         schedule: lr_schedule(args),
         max_grad_norm: args.max_grad_norm,
     })?;
+    if let Ok(value) = std::env::var("NEXYRA_DROPOUT") {
+        let p = value
+            .parse::<f32>()
+            .map_err(|_| Error::invalid_argument("NEXYRA_DROPOUT must be a number"))?;
+        trainer = trainer.with_dropout(p)?;
+    }
     let val_dataset = match &val_text {
         Some(t) => Some(TokenDataset::from_text(&tokenizer, t)?),
         None => None,
