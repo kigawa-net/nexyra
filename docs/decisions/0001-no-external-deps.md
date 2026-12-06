@@ -28,6 +28,24 @@ Nexyra は演算基盤そのものをスクラッチで実装することを目�
 
 暗号は独自設計せず、標準仕様と検証済みの OS 機能を利用します。
 
+## 例外: rayon（2026-12-06）
+
+`rayon = "1.11"` を `nexyra-neural` のみに追加した（[0005](0005-throughput-first.md)
+のスループット優先、Attention スコア計算の並列化）。
+
+- 理由: スコア計算はヘッド × 系列ごとに独立で、rayon のデータ並列が最も
+  合う。batch ≥ 2 のときだけ使う（batch 1 は並列化しない）
+- 検討した代替案:
+  - `std::thread` + 自作スレッドプール: 手書きのプールは同步のバグの温床で、
+    保守コストが上回る。却下
+  - `std::thread::scope` で毎ステップスレッドを張る: ステップごとの作成費用が
+    大きく、実測で batch 1 と同程度のスコア計算が 20% 悪化する。却下
+  - 並列化しない: batch 8 のデコードが small 1.65 倍・medium 1.33 倍の改善を
+    失う（[0005](0005-throughput-first.md) の目標に届かない）。却下
+- 依存の閉包は `rayon` / `rayon-core` / `crossbeam-{deque,epoch,utils}` /
+  `either` の 6 件だけで、いずれも MIT / Unlicense。`scripts/check-no-external-deps.sh`
+  はこの 6 件だけを例外として許可する（それ以外の `source =` は失敗させる）
+
 ## 帰結
 
 - `Cargo.lock` に `source =` が現れたら CI で失敗させる
