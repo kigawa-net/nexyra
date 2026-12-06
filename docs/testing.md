@@ -42,7 +42,9 @@
 | キャンセル | `BatchRunner::cancel` | 実行中と待機中の系列を取り消し、残りを最後まで生成する | 取り消した数が正しく、cache が詰められてプールへ戻り、残りの結果が個別生成と一致する |
 | prefix 再利用 | `PrefixCache` / `BatchRunner::with_prefix_cache` | 同じ prefix を持つプロンプトを続けて生成し、個別生成と比較 | ヒットし、残りだけの prefill でもトークン列が個別生成と一致する |
 | prefix バイト予算 | `PrefixCache::with_bytes_budget` | 1 件分のバイト数を予算にして 2 件目を挿入し、予算超過の長い cache も試す | 古い方だけが追い出され、予算内の合計バイト数が保たれ、1 件で超える cache は保存されない |
-| 共通 prefix | `PrefixCache::take_longest` | 先頭だけ共通するプロンプト（`1,2,6,6` と `1,2,3`）で再利用する | LCP の長さだけ cache が返り、共通部分が無ければミスする |
+| 共通 prefix | `PrefixCache::clone_longest` | 先頭だけ共通するプロンプト（`1,2,6,6` と `1,2,3`）で再利用する | LCP の長さだけ cache が返り、共通部分が無ければミスする |
+| prefix の同時共有 | `batch_runner_shares_prefix_between_concurrent_requests` と `prefix_cache_shares_entry_across_concurrent_users` | 完了した後、同じ prefix を持つ 2 本を同時に投げる | 2 本とも prefix をヒットさせ、結果が個別生成と一致する（取り出しが破壊的だと 2 本目がミスする） |
+| KV cache の表現 | `kv_cost` で連続 `Vec` と `KvColumn` を同一プロセス内で交互に計測（順番をラウンドごとに回転して最小値） | スコア計算・追記・共有中の複製を比べる | スコア計算は 1.0 倍。ブロック走査は 1.36〜1.65 倍遅いので採用しない（`benchmarks/models/kv_column.md`） |
 | prefix 切り詰め | `LmCache::truncate` | 途中まで prefill した cache を切り詰めて続きを計算 | フルで計算した logits と 1e-5 以内で一致し、長さ以上では変化しない |
 | 優先度 | `BatchRunner` の待ち行列 | 低優先度を先に積み、後から高優先度を積んで受付順を比べる | 高優先度が先に受付され、最終結果はどちらも個別生成と一致する |
 | エージング | `BatchRunner` の待ち行列 | 待った低優先度と後着の同優先度を比べる | 待った方が先に受付され、飢えない |

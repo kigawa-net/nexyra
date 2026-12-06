@@ -386,7 +386,7 @@ Phase 7 / 8 の完了条件とは別に、スループットを主指標とし�
 | 順 | 作業 | 完了条件 |
 | --- | --- | --- |
 | 1 | API の直列化解除と continuous batching | batch 8 の tokens/sec が batch 1 の 3 倍以上（単機）。生成ワーカー・上限付きキュー・購読解除時のキャンセル・優先度とエージング・分割 prefill・待ち切れ（`deadline_steps`）・デコード込みのトークン予算（`max_batch_tokens`）・明示的なキャンセル API（`DELETE /v1/requests/{id}`）は実装済みで、残りは性能改善。実測は行列積のタイル化後、small で batch 8 が batch 1 の 2.2 倍、medium で 2.1 倍（`benchmarks/models/matmul_kernel.md`） |
-| 2 | `forward_step_batch` と KV cache プール | 複数系列の生成が個別生成と一致し、バッチ稼働率を計測できる。途中追加の `BatchRunner`、完了系列の cache 再利用（`KvCachePool`）、プロンプト prefix の再利用（`PrefixCache`、エントリ数とバイト数の上限）も動く（`forward_step_batch`・`LmBatchCache`・`CachedBatchGenerator`・`BatchRunner`・`KvCachePool`・`PrefixCache` は実装済み、ブロック単位のページングは未了） |
+| 2 | `forward_step_batch` と KV cache プール | 複数系列の生成が個別生成と一致し、バッチ稼働率を計測できる。途中追加の `BatchRunner`、完了系列の cache 再利用（`KvCachePool`）、プロンプト prefix の再利用（`PrefixCache`、エントリ数とバイト数の上限）と、同じ prefix の同時リクエストでの共有（`clone_longest` と `KvColumn`、ADR 0010）も動く（`forward_step_batch`・`LmBatchCache`・`CachedBatchGenerator`・`BatchRunner`・`KvCachePool`・`PrefixCache` は実装済み。ブロック単位のページングは読み出しが 1.36〜1.65 倍遅くなるため採用しない（ADR 0010）） |
 | 3 | Vulkan の `Backend` 接続（Level Zero と選択可能に） | CLI / API からバックエンドを選択でき、CPU と数値一致 |
 | 4 | VRAM 検出（Vulkan / Level Zero / HIP 実装済み。`mesh` / `protocol` v2 伝達と `runtime` の増減も実装済み） | 4 GB GPU で GPU/CPU に分割して起動でき、OOM 時に縮小再試行できる |
 | 5 | 勾配バケットと AllReduce オーバーラップ | 4 ランクでスケーリング効率 70% 以上 |

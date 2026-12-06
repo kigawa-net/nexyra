@@ -843,7 +843,7 @@ impl BatchRunner {
                 stop_on_eos,
                 ..
             } = request;
-            let (cache, start) = match self.prefix.take_longest(&prompt) {
+            let (cache, start) = match self.prefix.clone_longest(&prompt) {
                 Some(mut cached) => {
                     let matched = cached.len();
                     // logits を得るために最後の 1 トークンは必ず prefill する。
@@ -1712,6 +1712,27 @@ mod tests {
         let second = drive(&mut runner, &mut g, &be, &lm, |_| {});
         assert_eq!(runner.prefix_cache().hits(), 1);
         assert_eq!(second[&2], individual(&[1, 2, 3, 4], 2, 64));
+        assert_eq!(g.len(), runner.fixed_len());
+    }
+
+    #[test]
+    fn batch_runner_shares_prefix_between_concurrent_requests() {
+        let (mut g, be, lm, _) = setup(64);
+        let mut runner = BatchRunner::with_prefix_cache(&g, &lm, 2, 4).unwrap();
+        runner.submit(request(1, &[1, 2, 3], 2)).unwrap();
+        let first = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(first[&1], individual(&[1, 2, 3], 2, 64));
+        assert_eq!(runner.prefix_cache().len(), 1);
+
+        // 同じ prefix を持つ 2 本を同時に投げても、どちらも prefix を再利用する。
+        // 取り出しが破壊的だと 2 本目がミスする。
+        runner.submit(request(2, &[1, 2, 3, 4], 2)).unwrap();
+        runner.submit(request(3, &[1, 2, 3, 5], 2)).unwrap();
+        let both = drive(&mut runner, &mut g, &be, &lm, |_| {});
+        assert_eq!(runner.prefix_cache().hits(), 2);
+        assert_eq!(runner.prefix_cache().reused_tokens(), 6);
+        assert_eq!(both[&2], individual(&[1, 2, 3, 4], 2, 64));
+        assert_eq!(both[&3], individual(&[1, 2, 3, 5], 2, 64));
         assert_eq!(g.len(), runner.fixed_len());
     }
 

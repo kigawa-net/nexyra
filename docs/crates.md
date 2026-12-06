@@ -28,9 +28,9 @@
 
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
-| `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention（スコア計算は rayon で並列）・TransformerBlock・量子化線形層（`forward_with`） | core, tensor, graph, memory, compute, autograd, rayon | 3 |
+| `nexyra-neural` | Embedding・Linear・RMSNorm・FeedForward・Attention（スコア計算は rayon で並列）・TransformerBlock・KV cache の保持と共有（`KvColumn`、列単位の Arc COW）・量子化線形層（`forward_with`） | core, tensor, graph, memory, compute, autograd, rayon | 3 |
 | `nexyra-router` | Router・MoE・計算深度・Expert 配置とトークン転送・整合性損失 | core, neural, graph, compute, tensor, protocol | 6 |
-| `nexyra-lm` | backbone と LM head、KV cache、batch forward、バッチ KV cache（`forward_step_batch`）、完了系列の再利用（`KvCachePool`）、最長共通 prefix の再利用（`PrefixCache`、エントリ数とバイト数の上限）、量子化 Transformer（`forward_with` / `forward_step_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
+| `nexyra-lm` | backbone と LM head、KV cache、batch forward、バッチ KV cache（`forward_step_batch`）、完了系列の再利用（`KvCachePool`）、最長共通 prefix の再利用（`PrefixCache`、エントリ数とバイト数の上限、エントリを消さない `clone_longest`）、量子化 Transformer（`forward_with` / `forward_step_with`） | core, tensor, neural, tokenizer, compute, autograd | 3 |
 | `nexyra-optimizer` | SGD・AdamW・勾配クリップ・学習率スケジュール | core, tensor, autograd | 2 |
 
 ## 学習と推論
