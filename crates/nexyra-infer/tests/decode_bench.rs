@@ -1,7 +1,8 @@
 //! デコード 1 ステップの時間を測る（手動実行）。
 //!
-//! 系列長 64 を埋めた状態の 1 ステップを繰り返し計り、最小値を採る。最小値は
-//! 他のプロセスの負荷に強く、行列積カーネルの改善を比較するのに使える。
+//! 系列長 `len` まで埋めた状態の 1 ステップを繰り返し計り、最小値を採る。
+//! 最小値は他のプロセスの負荷に強く、実装の比較に使える。cache の clone
+//! （系列長に比例するコピー）はしない。
 //!
 //! ```text
 //! cargo test --release -p nexyra-infer --test decode_bench -- --ignored --nocapture
@@ -13,6 +14,9 @@ use nexyra_autograd::Graph;
 use nexyra_backend_cpu::CpuBackend;
 use nexyra_lm::{LmConfig, TransformerLm};
 
+/// 系列長。長いほど Attention の割合が増える。
+const LEN: usize = 100;
+
 fn configs() -> Vec<(&'static str, LmConfig)> {
     vec![
         (
@@ -22,7 +26,7 @@ fn configs() -> Vec<(&'static str, LmConfig)> {
                 hidden_size: 128,
                 num_layers: 4,
                 num_heads: 8,
-                max_seq_len: 128,
+                max_seq_len: 256,
                 rms_eps: 1e-5,
                 tie_embeddings: false,
             },
@@ -34,7 +38,7 @@ fn configs() -> Vec<(&'static str, LmConfig)> {
                 hidden_size: 256,
                 num_layers: 6,
                 num_heads: 8,
-                max_seq_len: 128,
+                max_seq_len: 256,
                 rms_eps: 1e-5,
                 tie_embeddings: false,
             },
@@ -42,17 +46,18 @@ fn configs() -> Vec<(&'static str, LmConfig)> {
     ]
 }
 
-/// 系列長 64 まで埋めた状態の 1 ステップの最小時間（µs）。
+/// 系列長 `len` まで埋めた状態の 1 ステップの最小時間（µs）。
 fn decode_us(
     g: &mut Graph,
     lm: &TransformerLm,
     be: &CpuBackend,
     vocab: usize,
     batch: usize,
+    len: usize,
 ) -> f64 {
     let fixed = g.len();
     let mut cache = lm.new_batch_cache(batch);
-    for pos in 0..64 {
+    for pos in 0..len {
         let tokens: Vec<u32> = (0..batch)
             .map(|i| ((i * 31 + pos * 7 + 1) % vocab) as u32)
             .collect();
@@ -80,8 +85,8 @@ fn decode_step() {
         let lm = TransformerLm::init(&mut g, cfg, 7).unwrap();
         let be = CpuBackend::new();
         let mut base = 0.0;
-        for batch in [1usize, 2, 4, 8] {
-            let us = decode_us(&mut g, &lm, &be, vocab, batch);
+        for batch in [1usize, 8] {
+            let us = decode_us(&mut g, &lm, &be, vocab, batch, LEN);
             if batch == 1 {
                 base = us;
             }

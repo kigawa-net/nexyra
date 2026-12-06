@@ -20,7 +20,7 @@
 | クレート | 責務 | 依存 | 実装フェーズ |
 | --- | --- | --- | --- |
 | `nexyra-tensor` | shape・stride・dtype・基本演算・量子化・分割/結合 | core, memory, compute | 1 |
-| `nexyra-autograd` | 逆方向自動微分・勾配 | core, tensor, compute | 2 |
+| `nexyra-autograd` | 逆方向自動微分・勾配（推論の演算は連続テンソルを借用） | core, tensor, compute | 2 |
 | `nexyra-graph` | 動的計算グラフ・実行計画 | core, tensor, autograd | 2 |
 | `nexyra-tokenizer` | 独自 BPE（学習・encode/decode・保存） | core | 3 |
 
