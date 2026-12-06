@@ -199,7 +199,7 @@ fn block_forward_step_matches_full_forward() {
     let x2 = input(&mut g, 2, 8, |i| f(i + 24));
     let o2 = blk.forward_step(&mut g, &be, x2, &mut cache, 3).unwrap();
     assert_eq!(
-        (cache.len, cache.heads[0].len, cache.heads[1].k.len()),
+        (cache.len, cache.heads[0].len, cache.heads[1].k.floats()),
         (5, 5, 5 * 4)
     );
     let mut got = vals(&g, o1);

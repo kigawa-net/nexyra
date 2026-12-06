@@ -383,13 +383,21 @@ fn prefix_cache_takes_longest_and_evicts() {
     assert!(pc.insert(vec![1, 2, 3], c).is_none());
     assert_eq!(pc.len(), 1);
 
-    let taken = pc.take_longest(&[1, 2, 3, 4]).expect("prefix hit");
+    let bytes_before = pc.bytes();
+    let taken = pc.clone_longest(&[1, 2, 3, 4]).expect("prefix hit");
     assert_eq!(taken.len(), 3);
     assert_eq!(pc.hits(), 1);
     assert_eq!(pc.reused_tokens(), 3);
-    assert_eq!(pc.len(), 0);
-    assert!(pc.take_longest(&[9]).is_none());
+    // エントリは残る（同時リクエストが共有するため）。バイト会計も変わらない。
+    assert_eq!(pc.len(), 1);
+    assert_eq!(pc.bytes(), bytes_before);
+    assert!(bytes_before > 0);
+    assert!(pc.clone_longest(&[9]).is_none());
     assert_eq!(pc.misses(), 1);
+    // 2 回目も同じ cache が返る。
+    assert_eq!(pc.clone_longest(&[1, 2, 3, 4]).unwrap().len(), 3);
+    assert_eq!(pc.len(), 1);
+    pc.clear();
 
     let a = cache_for(&mut g, &lm, &[1, 2]);
     let b = cache_for(&mut g, &lm, &[3, 4]);
@@ -432,9 +440,10 @@ fn prefix_cache_evicts_by_byte_budget() {
     assert_eq!(evicted.len(), 3);
     assert_eq!(pc.len(), 1);
     assert_eq!(pc.bytes(), one);
-    assert!(pc.take_longest(&[1, 2, 3]).is_none());
-    assert!(pc.take_longest(&[4, 5, 6]).is_some());
-    assert_eq!(pc.bytes(), 0);
+    assert!(pc.clone_longest(&[1, 2, 3]).is_none());
+    assert!(pc.clone_longest(&[4, 5, 6]).is_some());
+    // 取り出しはエントリを消さないので、バイト数もそのまま。
+    assert_eq!(pc.bytes(), one);
 
     // 1 件だけで予算を使い切る長い cache は保存せず、呼び出し側に返す。
     let mut small = PrefixCache::with_bytes_budget(8, one);
@@ -447,6 +456,7 @@ fn prefix_cache_evicts_by_byte_budget() {
     assert_eq!(small.bytes(), 0);
 
     // clear でバイト数も 0 に戻る。
+    pc.clear();
     let c = cache_for(&mut g, &lm, &[7, 8, 9]);
     assert!(pc.insert(vec![7, 8, 9], c).is_none());
     assert!(pc.bytes() > 0);
@@ -462,7 +472,7 @@ fn prefix_cache_reuses_common_prefix_after_divergence() {
     assert!(pc.insert(vec![1, 2, 6, 6], c).is_none());
 
     // 先頭 2 トークンだけ共通するプロンプトでも、その分は再利用できる。
-    let taken = pc.take_longest(&[1, 2, 3]).expect("shared prefix");
+    let taken = pc.clone_longest(&[1, 2, 3]).expect("shared prefix");
     assert_eq!(taken.len(), 2);
     assert_eq!(pc.hits(), 1);
     assert_eq!(pc.reused_tokens(), 2);
@@ -470,8 +480,35 @@ fn prefix_cache_reuses_common_prefix_after_divergence() {
     // 共通部分が無ければミス。
     let c = cache_for(&mut g, &lm, &[1, 2, 3]);
     assert!(pc.insert(vec![1, 2, 3], c).is_none());
-    assert!(pc.take_longest(&[4, 5]).is_none());
+    assert!(pc.clone_longest(&[4, 5]).is_none());
     assert_eq!(pc.misses(), 1);
+}
+
+#[test]
+fn prefix_cache_shares_entry_across_concurrent_users() {
+    let (mut g, lm) = setup(false);
+    let be = CpuBackend::new();
+    let mut pc = PrefixCache::new(4);
+    let c = cache_for(&mut g, &lm, &[1, 2, 3]);
+    assert!(pc.insert(vec![1, 2, 3], c).is_none());
+
+    // 取り出した cache に追記しても、エントリの cache は変わらない。
+    let mut shared = pc.clone_longest(&[1, 2, 3, 4]).expect("hit");
+    lm.forward_step(&mut g, &be, &[4], &mut shared).unwrap();
+    assert_eq!(shared.len(), 4);
+    let again = pc.clone_longest(&[1, 2, 3]).expect("entry intact");
+    assert_eq!(again.len(), 3);
+
+    // 同じ prefix を同時に 2 本取り出しても、どちらも独立に進む。
+    let mut a = pc.clone_longest(&[1, 2, 3, 5]).expect("hit");
+    let mut b = pc.clone_longest(&[1, 2, 3, 6]).expect("hit");
+    lm.forward_step(&mut g, &be, &[5], &mut a).unwrap();
+    lm.forward_step(&mut g, &be, &[6], &mut b).unwrap();
+    assert_eq!((a.len(), b.len()), (4, 4));
+    assert_eq!(pc.len(), 1);
+    // 追記の影響がエントリに漏れていない。
+    let check = pc.clone_longest(&[1, 2, 3]).expect("entry intact");
+    assert_eq!(check.len(), 3);
 }
 
 #[test]

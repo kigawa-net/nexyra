@@ -17,8 +17,10 @@ use nexyra_core::{Error, Result};
 use nexyra_tensor::{Shape, Tensor};
 use rayon::prelude::*;
 
+pub mod kv;
 pub mod quant;
 
+pub use kv::KvColumn;
 pub use quant::QuantizedLinear;
 
 /// クレート名。
@@ -305,13 +307,13 @@ impl Head {
     }
 }
 
-/// 1 ヘッド分の KV cache。`k`/`v` は行優先の `[len, head_dim]`（f32 のまま保持）。
+/// 1 ヘッド分の KV cache。`k`/`v` は [`KvColumn`]（共有できる連続領域）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadCache {
-    /// 過去のキー `[len, head_dim]`。
-    pub k: Vec<f32>,
-    /// 過去のバリュー `[len, head_dim]`。
-    pub v: Vec<f32>,
+    /// 過去のキー。
+    pub k: KvColumn,
+    /// 過去のバリュー。
+    pub v: KvColumn,
     /// キャッシュ済みトークン数。
     pub len: usize,
 }
@@ -571,8 +573,8 @@ impl Attention {
         LayerCache {
             heads: (0..self.num_heads)
                 .map(|_| HeadCache {
-                    k: Vec::new(),
-                    v: Vec::new(),
+                    k: KvColumn::new(self.head_dim),
+                    v: KvColumn::new(self.head_dim),
                     len: 0,
                 })
                 .collect(),
@@ -629,7 +631,7 @@ impl Attention {
         let mut acc: Option<NodeId> = None;
         let mut appended: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(self.num_heads);
         for (head, hc) in self.heads.iter().zip(&cache.heads) {
-            if hc.len != start_pos || hc.k.len() != start_pos * hd || hc.v.len() != start_pos * hd {
+            if hc.len != start_pos || hc.k.len() != start_pos || hc.v.len() != start_pos {
                 return Err(Error::invalid_argument(
                     "Attention: inconsistent head cache",
                 ));
@@ -639,9 +641,10 @@ impl Attention {
             let v = head.wv.forward(graph, be, x_new)?;
             let k_new = graph.value(k)?.to_vec();
             let v_new = graph.value(v)?.to_vec();
-            let mut k_all = hc.k.clone();
+            // グラフの葉は所有権を取るので、列全体を複製して渡す。
+            let mut k_all = hc.k.gather();
             k_all.extend_from_slice(&k_new);
-            let mut v_all = hc.v.clone();
+            let mut v_all = hc.v.gather();
             v_all.extend_from_slice(&v_new);
             let k_all = graph.leaf(tensor(&[total, hd], k_all)?, false);
             let v_all = graph.leaf(tensor(&[total, hd], v_all)?, false);
@@ -736,8 +739,8 @@ impl Attention {
                     let start = start_positions[s];
                     let head_cache = &mut caches[s].heads[head_index];
                     if head_cache.len != start
-                        || head_cache.k.len() != start * hd
-                        || head_cache.v.len() != start * hd
+                        || head_cache.k.len() != start
+                        || head_cache.v.len() != start
                     {
                         return Err(Error::invalid_argument(
                             "Attention: inconsistent head cache",
@@ -758,9 +761,12 @@ impl Attention {
                 let qv = &qs[head_index][s * hd..(s + 1) * hd];
                 let mut probs = vec![0.0f32; total];
                 let mut max = f32::NEG_INFINITY;
+                // 読み出しは連続領域（`as_slice`）をインデックスでなめる。
+                // 行を取り出すイテレータを経由すると最適化が止まる。
+                let k_all = head_cache.k.as_slice();
                 for (j, prob) in probs.iter_mut().enumerate() {
+                    let row = &k_all[j * hd..(j + 1) * hd];
                     let mut dot = 0.0f32;
-                    let row = &head_cache.k[j * hd..(j + 1) * hd];
                     for (qv_d, k_d) in qv.iter().zip(row) {
                         dot += qv_d * k_d;
                     }
@@ -780,10 +786,11 @@ impl Attention {
                         *p /= sum;
                     }
                 }
+                let v_all = head_cache.v.as_slice();
                 for (d, slot) in out.iter_mut().enumerate() {
                     let mut value = 0.0f32;
                     for (j, &prob) in probs.iter().enumerate() {
-                        value += prob * head_cache.v[j * hd + d];
+                        value += prob * v_all[j * hd + d];
                     }
                     *slot = value;
                 }

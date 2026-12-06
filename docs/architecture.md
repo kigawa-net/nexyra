@@ -34,8 +34,8 @@ tokens/sec ≈ 1 ステップのトークン数 / (計算時間 + 露出した�
 `露出した通信時間` を 0 に近づけるのが分散設計の仕事です。バッチを大きくしても計算時間が
 増えすぎる場合や、KV cache がメモリに収まらない場合は、レプリカや Pipeline で分割します。
 
-現状のボトルネックは、上から順に「API のバックプレッシャとスケジューラ → KV cache の
-ブロック単位ページング → GPU バックエンド未接続 → 通信のオーバーラップなし → WAN 帯域」です。
+現状のボトルネックは、上から順に「API のバックプレッシャとスケジューラ（残るは射影・
+出力投影の直列処理）→ GPU バックエンド未接続 → 通信のオーバーラップなし → WAN 帯域」です。
 個別の設計は 7 章にまとめます。
 
 ## 1. レイヤー構成
@@ -255,9 +255,10 @@ text
 `ModelCompleter` 経由で、モデルを所有する単一の生成ワーカーへリクエストを積みます。
 `f32` 推論では `BatchRunner`（`forward_step_batch`・`LmBatchCache`・`KvCachePool`・
 `PrefixCache`）が複数系列をまとめて 1 トークンずつ進め、量子化推論はワーカー内で
-1 系列ずつ実行します。優先度と分割 prefill を持つスケジューラは実装済みです。
-デコード込みのトークン予算・待ち時間上限とブロック単位の KV cache ページングは
-まだありません（7.2）。観測は `GET /metrics`（Prometheus テキスト）で行えます。
+1 系列ずつ実行します。優先度と分割 prefill を持つスケジューラ、デコード込みの
+トークン予算（`max_batch_tokens`）、待ち時間上限（`deadline_steps`）は実装済みです。
+prefix は非破壊に共有でき（`KvColumn`、ADR 0010）、同じプロンプトで同時に走る
+リクエストが再 prefill を避けられます。観測は `GET /metrics`（Prometheus テキスト）で行えます。
 
 ### 3.2 動的ニューラル経路（◐ 部品のみ）
 
@@ -408,7 +409,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
 | 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。AVX2 matmul の 4×16 タイル化、グラフ行演算の借用化（`to_vec()` 除去）、Attention スコア計算の並列化（rayon、batch ≥ 2 のみ）も実装済み | 残るは射影・出力投影（グラフ演算なので直列）の費用削減 |
-| 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）は実装済み。ブロック単位のページングは未了 | ブロック単位の KV cache プール |
+| 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（prefix の非破壊な共有。K/V は `KvColumn`、列単位の Arc COW、ADR 0010）は実装済み。ブロック単位のページングは読み出しが 1.36〜1.65 倍遅くなるため採用しない | KV cache がメモリに収まらない場合のオフロード |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
 | 5 | 転送量 | 圧縮・量子化フラグは定義のみ | 活性化量子化・潜在圧縮 |
@@ -444,8 +445,11 @@ client
 - `KvCachePool`: 完了系列の層キャッシュを系列単位で空にして再利用する（実装済み）。
 - `PrefixCache`: 完了したプロンプトの KV cache をトークン列で保持し、次の
   リクエストとの最長共通接頭辞（LCP）までを再利用して残りだけを prefill する
-  （実装済み、連続領域ベース）。プロンプト全体が一致しなくても共通部分を使える。
-  ブロック単位の確保・解放と、途中に共通部分があるケースの共有は未実装。
+  （実装済み）。プロンプト全体が一致しなくても共通部分を使える。
+  `clone_longest` はエントリを消さず cache を返すので、同じ prefix を持つ
+  同時リクエストが何本あっても prefill は 1 回で足りる。cache の K/V は
+  `KvColumn`（連続 `Vec` を `Arc` で包んだ列単位 COW）で、共有中の最初の
+  1 回だけ列全体を複製する（ADR 0010）。
 - API の非同期化: `Completer` をキュー経由にし、生成ワーカーと HTTP スレッドを分離する（実装済み）。
   購読をやめた系列（切断・sink エラー）は次のステップで取り消す。
 - 計測: `GET /metrics` で Prometheus テキストを公開（実装済み）。リクエスト数、
@@ -468,7 +472,11 @@ Attention の系列ループを連結行列積に置き換える試みは、他�
 しまうため効果がなく、採用していない。代わりにスコア計算を rayon で
 ヘッド × 系列ごとに並列化し、batch 8 のデコードが small 1.65 倍・medium 1.33 倍
 になった（`benchmarks/models/attention_parallel.md`）。batch 1 は並列化せず、
-並列の手間が費用を上回るため。残りはブロック単位の KV cache ページングである。
+並列の手間が費用を上回るため。prefix の共有は `KvColumn`（列単位の Arc COW）で
+実装し、デコード性能は同等のまま同じ prefix の同時リクエストが再 prefill を
+避けられるようになった（`benchmarks/models/kv_column.md`）。ブロック単位の
+ページングは読み出しが 1.36〜1.65 倍遅くなるため採用しない（ADR 0010）。
+残りは射影・出力投影（グラフ演算なので直列）の費用削減である。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -495,7 +503,7 @@ Attention の系列ループを連結行列積に置き換える試みは、他�
 | 順 | 作業 | 効果 | 主な変更先 |
 | --- | --- | --- | --- |
 | 1 | API の直列化解除と continuous batching | 最大 | `nexyra-infer`, `nexyra-api`, `nexyra-cli`（生成ワーカー・`BatchRunner`・優先度付きスケジューラ・分割 prefill は実装済み） |
-| 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer`（`forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`・`KvCachePool`・`PrefixCache` は実装済み） |
+| 2 | `forward_step_batch` と KV cache プール | 大 | `nexyra-lm`, `nexyra-infer`（`forward_step_batch`・`CachedBatchGenerator`・`BatchRunner`・`KvCachePool`・`PrefixCache` は実装済み。prefix の非破壊な共有（`KvColumn`）まで実装、ブロックページングは不採用（ADR 0010）） |
 | 3 | Vulkan を `Backend` に接続し、CLI / API から選択可能にする | 大 | `nexyra-backend-vulkan`, `nexyra-cli` |
 | 4 | VRAM 検出とデバイス情報の `mesh` / `protocol` 接続（Vulkan / Level Zero / HIP 実装済み） | 大 | `nexyra-mesh`, `nexyra-protocol`, `nexyra-scheduler`, `nexyra-runtime` |
 | 5 | 勾配バケットと AllReduce のオーバーラップ | 大 | `nexyra-train`, `nexyra-collective` |
@@ -672,8 +680,9 @@ drain のタイムアウトは実行層の責務です。
    長いプロンプトでメモリが膨らまない。`GET /metrics` で
    リクエスト数・TTFT・キャッシュヒット・期限切れ数・バッチトークン数・
    保持バイト数・tokens/sec を公開する。Attention のスコア計算は
-   ヘッド × 系列で並列化済み（batch ≥ 2 のときだけ）。次はブロック単位の
-   KV cache ページングを進める。
+   ヘッド × 系列で並列化済み（batch ≥ 2 のときだけ）。prefix は `KvColumn`
+   （列単位の Arc COW）で非破壊に共有済み（ADR 0010）。次は射影・出力投影の
+   費用削減を進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
    GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は
@@ -703,3 +712,4 @@ drain のタイムアウトは実行層の責務です。
 - [0007 実行中に GPU を増減する](decisions/0007-hot-gpu.md)
 - [0008 GPU 台帳をプロトコル v2 で伝達する](decisions/0008-gpu-protocol.md)
 - [0009 GPU の INT8 行列積を i32 累積で実装する](decisions/0009-gpu-int8.md)
+- [0010 KV cache の共有は列単位の Arc COW にする](decisions/0010-kv-column-cow.md)

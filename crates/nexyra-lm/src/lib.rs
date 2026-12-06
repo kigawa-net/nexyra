@@ -131,12 +131,10 @@ impl LmCache {
         let new = len.min(self.len);
         for layer in &mut self.layers {
             for head in &mut layer.heads {
-                if let Some(head_dim) = head.k.len().checked_div(head.len) {
-                    let keep = new.min(head.len);
-                    head.k.truncate(keep * head_dim);
-                    head.v.truncate(keep * head_dim);
-                    head.len = keep;
-                }
+                let keep = new.min(head.len);
+                head.k.truncate(keep);
+                head.v.truncate(keep);
+                head.len = keep;
             }
             layer.len = new;
         }
@@ -170,7 +168,7 @@ fn cache_bytes(cache: &LmCache) -> usize {
         .layers
         .iter()
         .flat_map(|layer| &layer.heads)
-        .map(|head| (head.k.len() + head.v.len()) * std::mem::size_of::<f32>())
+        .map(|head| (head.k.floats() + head.v.floats()) * std::mem::size_of::<f32>())
         .sum()
 }
 
@@ -250,12 +248,17 @@ impl PrefixCache {
         self.reused_tokens
     }
 
-    /// `prompt` と最長の共通 prefix を持つ cache を取り出す。
+    /// `prompt` と最長の共通 prefix を持つ cache の共有を返す。
     ///
     /// 保存済みのトークン列と先頭から一致する長さ（最長共通接頭辞）まで cache を
     /// 切り詰めて返す。プロンプト全体が一致していなくても、共通部分があれば
-    /// 再利用する。取り出したエントリは削除される。共通部分が無ければ `None`。
-    pub fn take_longest(&mut self, prompt: &[u32]) -> Option<LmCache> {
+    /// 再利用する。共通部分が無ければ `None`。
+    ///
+    /// **エントリは残す**。返す cache は [`LmCache`] の clone だが、K/V は
+    /// [`nexyra_neural::KvColumn`]（`Arc` で包んだ連続領域）なので実質浅い。
+    /// 共有中の最初の 1 回の追記だけが列全体を複製する（コピーオンライト）ため、
+    /// 同じ prefix を持つ同時リクエストが何本あっても prefill は 1 回で足りる。
+    pub fn clone_longest(&mut self, prompt: &[u32]) -> Option<LmCache> {
         let mut best: Option<(usize, usize)> = None;
         for (i, entry) in self.entries.iter().enumerate() {
             let lcp = common_prefix_len(prompt, &entry.key);
@@ -267,9 +270,7 @@ impl PrefixCache {
             self.misses += 1;
             return None;
         };
-        let entry = self.entries.remove(i);
-        self.bytes = self.bytes.saturating_sub(cache_bytes(&entry.cache));
-        let mut cache = entry.cache;
+        let mut cache = self.entries[i].cache.clone();
         cache.truncate(lcp);
         self.hits += 1;
         self.reused_tokens = self.reused_tokens.saturating_add(lcp as u64);
