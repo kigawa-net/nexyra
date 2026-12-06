@@ -407,7 +407,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。AVX2 matmul の 4×16 タイル化と、グラフ行演算の借用化（`to_vec()` 除去）も実装済み | Attention のスコア計算の並列化（連結行列積は他系列の列を計算するため不採用） |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。AVX2 matmul の 4×16 タイル化、グラフ行演算の借用化（`to_vec()` 除去）、Attention スコア計算の並列化（rayon、batch ≥ 2 のみ）も実装済み | 残るは射影・出力投影（グラフ演算なので直列）の費用削減 |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（プロンプト prefix の再利用）は実装済み。ブロック単位のページングは未了 | ブロック単位の KV cache プール |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -465,8 +465,10 @@ API の生成ワーカー（上限付きキュー、優先度とエージング�
 毎回複製していたのを借用に変え、medium のデコード 1 ステップが 1.14〜1.20 倍
 になった（`benchmarks/models/ops_borrow.md`）。
 Attention の系列ループを連結行列積に置き換える試みは、他系列の列まで計算して
-しまうため効果がなく、採用していない。残りは Attention のスコア計算の並列化と
-ブロック単位の KV cache ページングである。
+しまうため効果がなく、採用していない。代わりにスコア計算を rayon で
+ヘッド × 系列ごとに並列化し、batch 8 のデコードが small 1.65 倍・medium 1.33 倍
+になった（`benchmarks/models/attention_parallel.md`）。batch 1 は並列化せず、
+並列の手間が費用を上回るため。残りはブロック単位の KV cache ページングである。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -669,8 +671,9 @@ drain のタイムアウトは実行層の責務です。
    エントリ数に加えて K/V のバイト数でも制限でき（API 経由は 64 MiB）、
    長いプロンプトでメモリが膨らまない。`GET /metrics` で
    リクエスト数・TTFT・キャッシュヒット・期限切れ数・バッチトークン数・
-   保持バイト数・tokens/sec を公開する。次は Attention のバッチ化、
-   ブロック単位の KV cache ページングを進める。
+   保持バイト数・tokens/sec を公開する。Attention のスコア計算は
+   ヘッド × 系列で並列化済み（batch ≥ 2 のときだけ）。次はブロック単位の
+   KV cache ページングを進める。
 8. **GPU バックエンドの接続**: Vulkan は `Backend` を実装し、CLI / API の f32 生成・配信
    から `--backend vulkan` で選べる。add / matmul は GPU。softmax / RMSNorm の
    GPU カーネルも実装したが、ホスト転送込みでは CPU より遅いため `Backend` 経路は

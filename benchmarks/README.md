@@ -5,7 +5,7 @@
 ```text
 benchmarks/
 ├── micro/          演算単位のマイクロベンチマーク（Phase 1）
-├── models/         モデル規模のスループット（Phase 3）と行列積・グラフ演算のカーネル
+├── models/         モデル規模のスループット（Phase 3）と行列積・グラフ演算・Attention のカーネル
 └── distributed/    分散時のスケーリング効率（Phase 5）
 ```
 
@@ -29,6 +29,9 @@ cargo test --release -p nexyra-backend-cpu --test kernel_bench -- --ignored --no
 
 # グラフ演算の費用（借用版の効果は変更前後の worktree で交互に）
 cargo test --release -p nexyra-infer --test ops_bench -- --ignored --nocapture
+
+# Attention のスコアループ単体の費用
+cargo test --release -p nexyra-infer --test attn_cost -- --ignored --nocapture
 ```
 
 `--release` でビルドされる。Vulkan はドライバとデバイスが必要で、

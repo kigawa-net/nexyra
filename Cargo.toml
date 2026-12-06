@@ -68,6 +68,7 @@ nexyra-backend-cuda = { path = "crates/nexyra-backend-cuda" }
 nexyra-backend-levelzero = { path = "crates/nexyra-backend-levelzero" }
 nexyra-backend-hip = { path = "crates/nexyra-backend-hip" }
 nexyra-cli = { path = "crates/nexyra-cli" }
+rayon = "1.11"
 
 [workspace.lints.rust]
 missing_docs = "warn"

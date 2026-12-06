@@ -15,6 +15,7 @@ use nexyra_autograd::{Graph, NodeId};
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_tensor::{Shape, Tensor};
+use rayon::prelude::*;
 
 pub mod quant;
 
@@ -721,7 +722,9 @@ impl Attention {
             })
             .collect();
         let result = (|| -> Result<NodeId> {
-            let mut acc: Option<NodeId> = None;
+            // 1. 射影と KV cache への追記（グラフ演算なので直列）。
+            let num_heads = self.heads.len();
+            let mut qs = Vec::with_capacity(num_heads);
             for (head_index, head) in self.heads.iter().enumerate() {
                 let q = head.wq.forward(graph, be, x_new)?;
                 let k = head.wk.forward(graph, be, x_new)?;
@@ -729,7 +732,6 @@ impl Attention {
                 let qv = graph.value(q)?.to_vec();
                 let kv = graph.value(k)?.to_vec();
                 let vv = graph.value(v)?.to_vec();
-                let mut ctx = vec![0.0f32; batch * hd];
                 for s in 0..batch {
                     let start = start_positions[s];
                     let head_cache = &mut caches[s].heads[head_index];
@@ -744,39 +746,64 @@ impl Attention {
                     head_cache.k.extend_from_slice(&kv[s * hd..(s + 1) * hd]);
                     head_cache.v.extend_from_slice(&vv[s * hd..(s + 1) * hd]);
                     head_cache.len += 1;
-                    let total = start + 1;
-                    let mut probs = vec![0.0f32; total];
-                    let mut max = f32::NEG_INFINITY;
-                    for (j, prob) in probs.iter_mut().enumerate() {
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += qv[s * hd + d] * head_cache.k[j * hd + d];
-                        }
-                        let score = dot * inv_sqrt;
-                        *prob = score;
-                        if score > max {
-                            max = score;
-                        }
+                }
+                qs.push(qv);
+            }
+
+            // 2. スコアと注意（ヘッド × 系列で独立）。系列が 2 つ以上ある
+            //    ときだけ並列にする。batch 1 では並列化の手間が費用を上回る。
+            let score_one = |head_index: usize, s: usize, out: &mut [f32]| {
+                let head_cache = &caches[s].heads[head_index];
+                let total = head_cache.len;
+                let qv = &qs[head_index][s * hd..(s + 1) * hd];
+                let mut probs = vec![0.0f32; total];
+                let mut max = f32::NEG_INFINITY;
+                for (j, prob) in probs.iter_mut().enumerate() {
+                    let mut dot = 0.0f32;
+                    let row = &head_cache.k[j * hd..(j + 1) * hd];
+                    for (qv_d, k_d) in qv.iter().zip(row) {
+                        dot += qv_d * k_d;
                     }
-                    let mut sum = 0.0f32;
-                    for p in &mut probs {
-                        *p = (*p - max).exp();
-                        sum += *p;
-                    }
-                    if sum > 0.0 {
-                        for p in &mut probs {
-                            *p /= sum;
-                        }
-                    }
-                    for d in 0..hd {
-                        let mut value = 0.0f32;
-                        for (j, &prob) in probs.iter().enumerate() {
-                            value += prob * head_cache.v[j * hd + d];
-                        }
-                        ctx[s * hd + d] = value;
+                    let score = dot * inv_sqrt;
+                    *prob = score;
+                    if score > max {
+                        max = score;
                     }
                 }
-                let ctx_node = graph.leaf(tensor(&[batch, hd], ctx)?, false);
+                let mut sum = 0.0f32;
+                for p in &mut probs {
+                    *p = (*p - max).exp();
+                    sum += *p;
+                }
+                if sum > 0.0 {
+                    for p in &mut probs {
+                        *p /= sum;
+                    }
+                }
+                for (d, slot) in out.iter_mut().enumerate() {
+                    let mut value = 0.0f32;
+                    for (j, &prob) in probs.iter().enumerate() {
+                        value += prob * head_cache.v[j * hd + d];
+                    }
+                    *slot = value;
+                }
+            };
+            let mut ctx = vec![0.0f32; num_heads * batch * hd];
+            if batch > 1 {
+                ctx.par_chunks_mut(hd)
+                    .enumerate()
+                    .for_each(|(index, out)| score_one(index / batch, index % batch, out));
+            } else {
+                for (index, out) in ctx.chunks_mut(hd).enumerate() {
+                    score_one(index / batch, index % batch, out);
+                }
+            }
+
+            // 3. 出力投影とヘッドの合算（グラフ演算なので直列）。
+            let mut acc: Option<NodeId> = None;
+            for (head_index, head) in self.heads.iter().enumerate() {
+                let rows = ctx[head_index * batch * hd..(head_index + 1) * batch * hd].to_vec();
+                let ctx_node = graph.leaf(tensor(&[batch, hd], rows)?, false);
                 let out = head.wo.forward(graph, be, ctx_node)?;
                 acc = Some(match acc {
                     None => out,
