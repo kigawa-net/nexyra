@@ -22,7 +22,7 @@ mod matmul;
 mod norm;
 mod reduce;
 
-use nexyra_compute::{Backend, CpuQuantizedMatmul, Device, QuantizedMatmul};
+use nexyra_compute::{Backend, Device, QuantizedMatmul};
 use nexyra_core::{Error, Result};
 
 /// クレート名。
@@ -154,9 +154,11 @@ impl Backend for CpuBackend {
     }
 }
 
+/// 量子化行列積の CPU 実装。AVX2 の `dot` を使う（[`nexyra_compute::CpuQuantizedMatmul`] は
+/// ポータブルな参照実装）。
 impl QuantizedMatmul for CpuBackend {
     fn matmul_i8(&self, x: &[i8], w: &[i8], m: usize, k: usize, n: usize) -> Result<Vec<i32>> {
-        CpuQuantizedMatmul.matmul_i8(x, w, m, k, n)
+        int8::matmul_nk(x, w, m, k, n)
     }
 
     fn matmul_i4_packed(
@@ -167,7 +169,7 @@ impl QuantizedMatmul for CpuBackend {
         k: usize,
         n: usize,
     ) -> Result<Vec<i32>> {
-        CpuQuantizedMatmul.matmul_i4_packed(x, w, m, k, n)
+        int8::matmul_i4_nk(x, w, m, k, n)
     }
 }
 
