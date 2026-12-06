@@ -34,8 +34,9 @@ tokens/sec ≈ 1 ステップのトークン数 / (計算時間 + 露出した�
 `露出した通信時間` を 0 に近づけるのが分散設計の仕事です。バッチを大きくしても計算時間が
 増えすぎる場合や、KV cache がメモリに収まらない場合は、レプリカや Pipeline で分割します。
 
-現状のボトルネックは、上から順に「API のバックプレッシャとスケジューラ（残るは射影・
-出力投影の直列処理）→ GPU バックエンド未接続 → 通信のオーバーラップなし → WAN 帯域」です。
+現状のボトルネックは、上から順に「API のバックプレッシャとスケジューラ → 重み読み出しの
+帯域（f32 は帯域律速の疑い、量子化は CPU で AVX2 化済み）→ GPU バックエンド未接続 →
+通信のオーバーラップなし → WAN 帯域」です。
 個別の設計は 7 章にまとめます。
 
 ## 1. レイヤー構成
@@ -408,7 +409,7 @@ UDP、NAT 越え、ノード探索（DHT / Gossip）、圧縮方式、後方互�
 
 | 順 | ボトルネック | 現状 | 対策 |
 | --- | --- | --- | --- |
-| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。AVX2 matmul の 4×16 タイル化、グラフ行演算の借用化（`to_vec()` 除去）、Attention スコア計算の並列化（rayon、batch ≥ 2 のみ）も実装済み | 残るは射影・出力投影（グラフ演算なので直列）の費用削減 |
+| 1 | API のバックプレッシャとスケジューラ | 生成ワーカー＋上限付きキュー（64 件）、購読解除時の `cancel`、優先度とエージング、`max_prefill_tokens` による分割 prefill、`deadline_steps` による待ち切れ、`max_batch_tokens` によるデコード込みのトークン予算、`DELETE /v1/requests/{id}` による明示的なキャンセルは実装済み（`f32` は `BatchRunner` でバッチ、量子化は直列）。AVX2 matmul の 4×16 タイル化、グラフ行演算の借用化（`to_vec()` 除去）、Attention スコア計算の並列化（rayon、batch ≥ 2 のみ）も実装済み | 射影・出力投影のグラフ演算は直列だが、融合しても 1 ステップの 2〜8%（`step_breakdown`）。重み読み出しと量子化経路を優先する |
 | 2 | 推論バッチ未対応 | `forward_step_batch`・バッチ KV cache・`CachedBatchGenerator`・`BatchRunner`（簡易 continuous batching）・`KvCachePool`（系列単位の再利用）・`PrefixCache`（prefix の非破壊な共有。K/V は `KvColumn`、列単位の Arc COW、ADR 0010）は実装済み。ブロック単位のページングは読み出しが 1.36〜1.65 倍遅くなるため採用しない | KV cache がメモリに収まらない場合のオフロード |
 | 3 | GPU 未接続 | Vulkan は `Backend` 接続済みで、CLI / API の f32 生成・配信から選択可能。add / matmul は GPU。norm / softmax は GPU カーネルがあるが、ホスト転送込みでは CPU より遅いため CPU フォールバック | デバイス常駐テンソルとカーネル融合で転送をなくし、norm / softmax も GPU で使う |
 | 4 | 通信のオーバーラップなし | AllReduce はステップ末尾で同期待ち | 勾配バケットと非同期集合通信 |
@@ -472,11 +473,16 @@ Attention の系列ループを連結行列積に置き換える試みは、他�
 しまうため効果がなく、採用していない。代わりにスコア計算を rayon で
 ヘッド × 系列ごとに並列化し、batch 8 のデコードが small 1.65 倍・medium 1.33 倍
 になった（`benchmarks/models/attention_parallel.md`）。batch 1 は並列化せず、
-並列の手間が費用を上回るため。prefix の共有は `KvColumn`（列単位の Arc COW）で
+並列の手間が費用を上回るため。1 ステップの内訳は `step_breakdown` で測り、
+Attention 全体がモデル 1 ステップの 3〜14%、そのうち射影と出力投影は半分程度
+（全体の 2〜8%）と見積もった。中身は層あたりの費用が層数に対して超線形に増え、
+重み読み出し（medium で 1 ステップ約 22 MB）が帯域律速に近い。prefix の共有は `KvColumn`（列単位の Arc COW）で
 実装し、デコード性能は同等のまま同じ prefix の同時リクエストが再 prefill を
 避けられるようになった（`benchmarks/models/kv_column.md`）。ブロック単位の
 ページングは読み出しが 1.36〜1.65 倍遅くなるため採用しない（ADR 0010）。
-残りは射影・出力投影（グラフ演算なので直列）の費用削減である。
+量子化の CPU 経路はスカラーの参照実装を経由していたのを AVX2 に変え、
+i8 で 1.6〜2.9 倍、i4 で 3.6〜6.9 倍になった
+（`benchmarks/models/quant_cpu.md`、ADR 0011）。
 
 ### 7.3 学習スループット（◐ 一部）
 
@@ -569,6 +575,8 @@ VRAM は Vulkan の `detect_devices` / `VulkanBackend::vram_bytes`、Level Zero 
   `nexyra generate --quantized i8|i4 --backend cpu|vulkan` と
   `nexyra serve --quantized i8|i4 --backend cpu|vulkan` で選ぶ。量子化生成は
   `QuantizedCache` と `forward_step_with` による増分推論（K/V は `f32` で保持）。
+  CPU の経路は AVX2 の `dot` と SSE2 のニブル展開を使う（`CpuQuantizedMatmul` の
+  スカラー実装は正しさの比較基準、ADR 0011）。
   `f32` の生成・配信も `--backend vulkan` を選べる（add / matmul は GPU、
   norm や softmax は CPU フォールバック）。Vulkan には softmax / RMSNorm の
   カーネルもあるが、ホスト⇔デバイスの転送が毎回入るため小さな行列では CPU より
@@ -713,3 +721,4 @@ drain のタイムアウトは実行層の責務です。
 - [0008 GPU 台帳をプロトコル v2 で伝達する](decisions/0008-gpu-protocol.md)
 - [0009 GPU の INT8 行列積を i32 累積で実装する](decisions/0009-gpu-int8.md)
 - [0010 KV cache の共有は列単位の Arc COW にする](decisions/0010-kv-column-cow.md)
+- [0011 CPU 量子化推論の行列積は AVX2 とし、参照実装と経路を分ける](decisions/0011-cpu-quant-kernel.md)
