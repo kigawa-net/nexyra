@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | `nexyra-core` | 共通型・エラー・識別子・バージョン情報 | なし | 1 |
 | `nexyra-memory` | ホストアロケータ・メモリプール | core | 1 |
-| `nexyra-compute` | バックエンド抽象（Device・Buffer・Queue）・量子化行列積 `QuantizedMatmul` | core | 1 |
+| `nexyra-compute` | バックエンド抽象（Device・Buffer・Queue）・量子化行列積 `QuantizedMatmul` とそのポータブルな参照実装（スカラー） | core | 1 |
 | `nexyra-kernel` | カーネル記述・SPIR-V 組み立て・起動設定 | core | 1 |
 
 ## テンソルと自動微分
@@ -60,7 +60,7 @@ GPU バックエンドは `unsafe` を許可し、OS・GPU ドライバ API の�
 
 | クレート | 対象 | 依存 | 状態 | 実装フェーズ |
 | --- | --- | --- | --- | --- |
-| `nexyra-backend-cpu` | 汎用 CPU（スカラー / AVX2 / INT8。matmul は 4×16 タイル） | core, memory, compute, kernel, tensor | 実装済み | 1 |
+| `nexyra-backend-cpu` | 汎用 CPU（スカラー / AVX2。f32 matmul は 4×16 タイル、量子化は AVX2 `dot` と SSE2 ニブル展開） | core, memory, compute, kernel, tensor | 実装済み | 1 |
 | `nexyra-backend-vulkan` | Intel / AMD / NVIDIA | core, compute, kernel, backend-cpu | add・matmul・融合カーネル・VRAM 検出・INT8 / INT4 行列積・softmax / RMSNorm・`Backend`（未対応演算は CPU フォールバック） | 4 |
 | `nexyra-backend-cuda` | NVIDIA（Driver API） | core, compute, kernel | FFI の骨格のみ | 4 |
 | `nexyra-backend-levelzero` | Intel | core, compute, kernel, backend-cpu | add・matmul（CPU フォールバック付き）・VRAM 検出 | 7 |
