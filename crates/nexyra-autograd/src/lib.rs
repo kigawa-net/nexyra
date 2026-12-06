@@ -152,7 +152,7 @@ fn require_same(what: &str, a: &Tensor, b: &Tensor) -> Result<()> {
 ///
 /// 重みのような大きな連続テンソルを毎回 `to_vec()` で複製すると、batch 推論の
 /// ように同じ重みを使い回す場面で無視できないコピー費用になる。
-fn as_slice(t: &Tensor) -> Cow<'_, [f32]> {
+pub(crate) fn as_slice(t: &Tensor) -> Cow<'_, [f32]> {
     match t.data() {
         Some(s) => Cow::Borrowed(s),
         None => Cow::Owned(t.to_vec()),

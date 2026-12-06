@@ -4,7 +4,7 @@ use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_tensor::Tensor;
 
-use super::{dims_of, make, require_rank2, t_scale, Aux, Graph, NodeId, Op};
+use super::{as_slice, dims_of, make, require_rank2, t_scale, Aux, Graph, NodeId, Op};
 
 fn require_vec(what: &str, t: &Tensor, len: usize) -> Result<()> {
     match t.shape().dims() {
@@ -40,10 +40,10 @@ impl Graph {
                 Error::shape("broadcast_add: lhs must have rank >= 1".to_string())
             })?;
         require_vec("broadcast_add bias", vb, cols)?;
-        let b = vb.to_vec();
+        let b = as_slice(vb);
         let mut out = va.to_vec();
         for row in out.chunks_mut(cols) {
-            for (o, bj) in row.iter_mut().zip(&b) {
+            for (o, bj) in row.iter_mut().zip(b.iter()) {
                 *o += bj;
             }
         }
@@ -68,7 +68,7 @@ impl Graph {
             )));
         }
         let mut out = vec![0.0; va.numel()];
-        backend.softmax(&va.to_vec(), &mut out, rows, cols)?;
+        backend.softmax(&as_slice(va), &mut out, rows, cols)?;
         let value = make(va.shape().dims(), out)?;
         let rg = self.any_grad(&[a]);
         let id = self.push(Op::Softmax, vec![a], value, rg);
@@ -90,7 +90,7 @@ impl Graph {
         let (rows, cols) = require_rank2("rms_norm x", vx)?;
         require_vec("rms_norm weight", vw, cols)?;
         let mut out = vec![0.0; vx.numel()];
-        backend.rms_norm(&vx.to_vec(), &vw.to_vec(), &mut out, rows, cols, eps)?;
+        backend.rms_norm(&as_slice(vx), &as_slice(vw), &mut out, rows, cols, eps)?;
         let value = make(&[rows, cols], out)?;
         let rg = self.any_grad(&[x, weight]);
         let id = self.push(Op::RmsNorm, vec![x, weight], value, rg);
@@ -119,9 +119,9 @@ impl Graph {
         require_vec("layer_norm bias", vb, cols)?;
         let mut out = vec![0.0; vx.numel()];
         backend.layer_norm(
-            &vx.to_vec(),
-            &vw.to_vec(),
-            &vb.to_vec(),
+            &as_slice(vx),
+            &as_slice(vw),
+            &as_slice(vb),
             &mut out,
             rows,
             cols,
@@ -149,7 +149,7 @@ impl Graph {
         if indices.is_empty() {
             return Err(Error::shape("gather_rows: indices must not be empty"));
         }
-        let data = vt.to_vec();
+        let data = as_slice(vt);
         let mut out = Vec::with_capacity(indices.len() * hidden);
         let mut idx = Vec::with_capacity(indices.len());
         for &i in indices {
@@ -226,7 +226,7 @@ impl Graph {
     pub fn silu(&mut self, backend: &impl Backend, a: NodeId) -> Result<NodeId> {
         let va = &self.node(a)?.value;
         let mut out = vec![0.0; va.numel()];
-        backend.silu(&va.to_vec(), &mut out)?;
+        backend.silu(&as_slice(va), &mut out)?;
         let value = make(va.shape().dims(), out)?;
         let rg = self.any_grad(&[a]);
         Ok(self.push(Op::Silu, vec![a], value, rg))
