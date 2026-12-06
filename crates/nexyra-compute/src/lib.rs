@@ -198,7 +198,10 @@ pub trait QuantizedMatmul: Send + Sync {
     ) -> Result<Vec<i32>>;
 }
 
-/// 量子化行列積の CPU 参照実装。
+/// 量子化行列積の CPU 参照実装（ポータブルなスカラー実装）。
+///
+/// 正しさの比較基準に使う。速い経路は `nexyra-backend-cpu` の
+/// [`QuantizedMatmul`] 実装（AVX2）を使う。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CpuQuantizedMatmul;
 

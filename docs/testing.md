@@ -60,6 +60,8 @@
 | GPU カーネル | softmax / RMSNorm | `softmax_f32` / `rms_norm_f32` を CPU と比較し、`compare_bench` で時間を計測 | 値が 1e-4 以内で一致。2048² で GPU は 11.6 / 12.5 ms、CPU は 11.1 / 5.3 ms（明示 API のみ） |
 | GPU 量子化 | 量子化推論の接続 | `QuantizedTransformerLm::forward_with` で CPU / Vulkan を比較 | logits が 1e-4 以内で一致 |
 | GPU 量子化 | 量子化 KV cache | `QuantizedCache` でプロンプト + 1 トークンずつ伸ばし、全系列 forward と比較 | 最終行の logits が 1e-5 以内で一致（i8 / i4） |
+| CPU 量子化 | カーネル単体の比較 | `quant_bench` でスカラー参照と AVX2 を同一プロセス内で交互に 31 回計る | i8 は 5.3 倍、i4 のニブル展開は SSE2 化で 213µs → 14µs（`benchmarks/models/quant_cpu.md`） |
+| CPU 量子化 | デコード 1 ステップの前後比較 | `quant_decode_bench` を変更前後のバイナリで交互に 11 回走らせて中央値を取る | i8 が 1.6〜2.9 倍、i4 が 3.6〜6.9 倍。f32 の `decode_bench` は変わらない |
 | CLI 量子化 | `generate --quantized i8|i4` | `train` した小モデルから CPU で生成、フラグ経由でも実行 | i8 / i4 とも決定的で `max_seq_len` で打ち切られる |
 | API 量子化 | `serve --quantized i8|i4` | `start_server_with` で i8 / i4 のサーバーを起動し、通常・ストリーミング・max_tokens 0 を確認 | HTTP 200、greedy は決定的、SSE が `[DONE]` で終わる |
 | 耐障害性 | 復旧時間 | ノード停止から再開まで | 目標時間内に再開する |

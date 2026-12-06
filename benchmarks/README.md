@@ -32,6 +32,15 @@ cargo test --release -p nexyra-infer --test ops_bench -- --ignored --nocapture
 
 # Attention のスコアループ単体の費用
 cargo test --release -p nexyra-infer --test attn_cost -- --ignored --nocapture
+
+# 量子化行列積（スカラー参照 vs AVX2、INT4 の展開費用）
+cargo test --release -p nexyra-backend-cpu --test quant_bench -- --ignored --nocapture
+
+# 量子化のデコード 1 ステップ（系列長 100、最小値）
+cargo test --release -p nexyra-infer --test quant_decode_bench -- --ignored --nocapture
+
+# 1 ステップの内訳（Attention / FFN / 埋め込み / LM head / グラフ演算の費用）
+cargo test --release -p nexyra-infer --test step_breakdown -- --ignored --nocapture
 ```
 
 `--release` でビルドされる。Vulkan はドライバとデバイスが必要で、
