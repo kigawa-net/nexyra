@@ -3,14 +3,20 @@
 ## コンテナイメージ
 
 `Dockerfile` は `nexyra serve` と小さなデモモデル **Nexyra Kotova**（`nexyra-kotova`）を
-含むイメージを作ります。モデルは `deploy/model/` に同梱した、kigawa-net の公開
-リポジトリの README / docs（約 2.2M 文字）で学習した約 1.56M パラメータの
-Transformer です。デモ用で、実用品質ではありません。
+含むイメージを作ります。モデルは `deploy/model/` に同梱した、kigawa-net の公開 README / docs（約 2.0M 文字）と、
+OpenCode のセッションノート / チャット履歴、Claude の応答ログを赤秘・整形して混ぜた
+AI ログ（約 1.85M 文字、全体の約 48%）で学習した約 6.27M パラメータの Transformer です。
+3,000 ステップで学習したチェックポイントから、lr を段階的に下げた 4,000 ステップずつの
+継続学習（0.0003 → 0.0001 → 0.00003）を行い、docs + AI ログの検証損失は 3.82 でした。
+デモ用で、実用品質ではありません。AI ログはメール・IP・UUID・パス・トークン等を
+伏せていますが、内容の完全な除去は保証できません。
 コーパスは `python3 deploy/collect_kigawa_corpus.py` で再生成できます
 （ローカルの公開リポジトリのチェックアウトを読みます）。
 
-`--with-ai-logs` で OpenCode の NOTES / chat-history も赤秘処理して混ぜられますが、
-このモデルには使っていません（品質が崩れたため）。
+`--with-ai-logs` で OpenCode の NOTES / chat-history も赤秘・行フィルタ・重複除去して
+混ぜられます。このモデルでは docs に加えて、Claude の応答から抽出した日本語の散文も
+使い、AI ログ全体で約 48% にしています。コードブロック・URL・パス・コマンド・表・
+英語主体の行は落とし、日本語の散文だけを残しています。
 
 ```bash
 docker build -t harbor.kigawa.net/private/nexyra:main-<sha> .

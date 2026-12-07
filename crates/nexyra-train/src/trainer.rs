@@ -116,6 +116,7 @@ pub struct EvalReport {
 pub struct Trainer {
     config: TrainConfig,
     optimizer: AdamW,
+    dropout: f32,
 }
 
 impl Trainer {
@@ -123,7 +124,20 @@ impl Trainer {
     pub fn new(config: TrainConfig) -> Result<Self> {
         config.validate()?;
         let optimizer = AdamW::with_lr(config.learning_rate)?;
-        Ok(Self { config, optimizer })
+        Ok(Self {
+            config,
+            optimizer,
+            dropout: 0.0,
+        })
+    }
+
+    /// 学習時の dropout 率を設定する。`[0, 1)` の範囲外はエラー。
+    pub fn with_dropout(mut self, p: f32) -> Result<Self> {
+        if !(0.0..1.0).contains(&p) {
+            return Err(Error::invalid_argument("dropout must be in [0, 1)"));
+        }
+        self.dropout = p;
+        Ok(self)
     }
 
     /// 設定。
@@ -424,7 +438,19 @@ impl Trainer {
                 tokens.extend_from_slice(input);
                 targets.extend_from_slice(target);
             }
-            let logits = lm.forward_batch(graph, be, &tokens, batch.len(), seq)?;
+            let logits = if self.dropout > 0.0 {
+                lm.forward_batch_train(
+                    graph,
+                    be,
+                    &tokens,
+                    batch.len(),
+                    seq,
+                    self.dropout,
+                    c.seed ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                )?
+            } else {
+                lm.forward_batch(graph, be, &tokens, batch.len(), seq)?
+            };
             let mean = graph.cross_entropy(be, logits, &targets)?;
             let value = graph.value(mean)?.to_vec()[0];
             if !value.is_finite() {
@@ -534,7 +560,19 @@ impl Trainer {
                 tokens.extend_from_slice(input);
                 targets.extend_from_slice(target);
             }
-            let logits = lm.forward_batch(graph, be, &tokens, batch.len(), seq)?;
+            let logits = if self.dropout > 0.0 {
+                lm.forward_batch_train(
+                    graph,
+                    be,
+                    &tokens,
+                    batch.len(),
+                    seq,
+                    self.dropout,
+                    c.seed ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                )?
+            } else {
+                lm.forward_batch(graph, be, &tokens, batch.len(), seq)?
+            };
             let mean = graph.cross_entropy(be, logits, &targets)?;
             let value = graph.value(mean)?.to_vec()[0];
             if !value.is_finite() {
