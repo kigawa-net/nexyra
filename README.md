@@ -253,7 +253,7 @@ Vulkan のテストはデバイスが無い環境では自動的にスキップ�
 | 学習・通信 | 分散事前学習 / Nexyra Protocol |
 
 デモ配信用の小さなモデルは **Nexyra Kotova**（`nexyra-kotova`）と呼びます。
-kigawa-net の公開 README / docs と、赤秘・整形した AI ログ（OpenCode + Claude、約 48%）で
+kigawa-net の公開 README / docs と、赤秘・整形した AI ログ（OpenCode + Claude + Codex、約 55%）で
 学習した約 6.27M パラメータの Transformer で、
 `deploy/` と `kigawa-net/kigawa-net-k8s` のマニフェストから配信しています。
 

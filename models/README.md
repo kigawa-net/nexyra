@@ -23,6 +23,6 @@ models/
 
 **Nexyra Kotova**（`nexyra-kotova`）は、kigawa-net の公開 README / docs で学習した
 約 6.27M パラメータのデモモデルです。公開 docs に加えて、赤秘・整形した AI ログ
-（OpenCode + Claude）を約 48% 混ぜています。重みとトークナイザは `deploy/model/` に置き、
+（OpenCode + Claude + Codex）を約 55% 混ぜています。重みとトークナイザは `deploy/model/` に置き、
 Kubernetes では initContainer が GitHub から取得します。API のモデル ID も
 `nexyra-kotova` です。
