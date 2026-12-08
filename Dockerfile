@@ -8,7 +8,8 @@ RUN cargo build --release -p nexyra-cli
 FROM debian:trixie-slim
 # Vulkan ローダ。NVIDIA ドライバ本体と ICD は nvidia runtime が注入する
 # （NVIDIA_DRIVER_CAPABILITIES に graphics が必要。マニフェスト側で指定）。
-RUN apt-get update -qq && apt-get install -y -q --no-install-recommends libvulkan1 libx11-6 libxext6 \
+RUN apt-get update -qq && apt-get install -y -q --no-install-recommends \
+    libvulkan1 libx11-6 libxext6 libegl1 \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --create-home nexyra
 COPY --from=build /src/target/release/nexyra-cli /usr/local/bin/nexyra
