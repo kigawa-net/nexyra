@@ -56,7 +56,8 @@ mod op {
     pub const BITCAST: u32 = 124;
     pub const IADD: u32 = 128;
     pub const FADD: u32 = 129;
-    pub const FSUB: u32 = 130;
+    pub const ISUB: u32 = 130;
+    pub const FSUB: u32 = 131;
     pub const IMUL: u32 = 132;
     pub const UDIV: u32 = 134;
     pub const FMUL: u32 = 133;

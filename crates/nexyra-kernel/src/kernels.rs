@@ -758,10 +758,12 @@ pub fn softmax_f32() -> Vec<u32> {
     let max_body = b.new_label();
     let max_cont = b.new_label();
     let max_after = b.new_label();
+    let sum_pre = b.new_label();
     let sum_header = b.new_label();
     let sum_body = b.new_label();
     let sum_cont = b.new_label();
     let sum_after = b.new_label();
+    let write_pre = b.new_label();
     let write_header = b.new_label();
     let write_body = b.new_label();
     let write_cont = b.new_label();
@@ -832,11 +834,14 @@ pub fn softmax_f32() -> Vec<u32> {
     let row_max = b.load(f32t, zero_p);
     b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
 
-    // 指数の和。
+    // 指数の和。reduction で挿入されるブロックとヘッダの間に
+    // preheader を置き、phi の前任ブロックを一意にする。
+    b.branch(sum_pre);
+    b.place_label(sum_pre);
     b.branch(sum_header);
     b.place_label(sum_header);
-    let c2 = b.phi(u32t, &[(lid, max_after), (c2_next, sum_cont)]);
-    let sum = b.phi(f32t, &[(zero_f, max_after), (sum_next, sum_cont)]);
+    let c2 = b.phi(u32t, &[(lid, sum_pre), (c2_next, sum_cont)]);
+    let sum = b.phi(f32t, &[(zero_f, sum_pre), (sum_next, sum_cont)]);
     let more2 = b.ult(boolean, c2, cols);
     b.loop_merge(sum_after, sum_cont);
     b.branch_conditional(more2, sum_body, sum_after);
@@ -883,10 +888,12 @@ pub fn softmax_f32() -> Vec<u32> {
     let row_sum = b.load(f32t, zero_p2);
     b.control_barrier(c_scope_wg, c_scope_wg, c_sem);
 
-    // 正規化して書き出す。
+    // 正規化して書き出す。preheader で前任ブロックを一意にする。
+    b.branch(write_pre);
+    b.place_label(write_pre);
     b.branch(write_header);
     b.place_label(write_header);
-    let c3 = b.phi(u32t, &[(lid, sum_after), (c3_next, write_cont)]);
+    let c3 = b.phi(u32t, &[(lid, write_pre), (c3_next, write_cont)]);
     let more3 = b.ult(boolean, c3, cols);
     b.loop_merge(write_after, write_cont);
     b.branch_conditional(more3, write_body, write_after);
@@ -987,6 +994,7 @@ pub fn rms_norm_f32() -> Vec<u32> {
     let sum_body = b.new_label();
     let sum_cont = b.new_label();
     let sum_after = b.new_label();
+    let write_pre = b.new_label();
     let write_header = b.new_label();
     let write_body = b.new_label();
     let write_cont = b.new_label();
@@ -1060,9 +1068,11 @@ pub fn rms_norm_f32() -> Vec<u32> {
     let root = b.ext_inst(f32t, glsl, crate::spirv::GLSL_SQRT, &[denom]);
     let inv = b.fdiv(f32t, one_f, root);
 
+    b.branch(write_pre);
+    b.place_label(write_pre);
     b.branch(write_header);
     b.place_label(write_header);
-    let c2v = b.phi(u32t, &[(lid, sum_after), (c2_next, write_cont)]);
+    let c2v = b.phi(u32t, &[(lid, write_pre), (c2_next, write_cont)]);
     let more2 = b.ult(boolean, c2v, cols);
     b.loop_merge(write_after, write_cont);
     b.branch_conditional(more2, write_body, write_after);
@@ -1861,8 +1871,8 @@ mod tests {
             // 型・ラベル・関数などの結果型なし
             19..=23 | 28..=30 | 32 | 33 | 248 => Some(operands[0]),
             // 結果型 + 結果 ID
-            43 | 54 | 55 | 59 | 61 | 65 | 67 | 113 | 128 | 129 | 132 | 133 | 136 | 167 | 169
-            | 176 | 186 | 245 => Some(operands[1]),
+            43 | 54 | 55 | 59 | 61 | 65 | 67 | 113 | 128 | 129 | 130 | 131 | 132 | 133 | 134
+            | 136 | 137 | 167 | 169 | 176 | 186 | 245 => Some(operands[1]),
             _ => None,
         }
     }
@@ -2409,6 +2419,100 @@ mod tests {
             assert!(instructions
                 .iter()
                 .any(|(op, o)| *op == 59 && o.contains(&4)));
+        }
+    }
+
+    /// Vulkan バックエンドがパイプライン化する全シェーダ。
+    fn all_shader() -> [(&'static str, Vec<u32>); 11] {
+        [
+            ("elementwise_add", elementwise_add()),
+            ("elementwise_add_relu", elementwise_add_relu()),
+            ("elementwise_add_vec4", elementwise_add_vec4()),
+            ("matmul_f32_tile32", matmul_f32_tile32()),
+            ("matmul_f32_tile32_bk8", matmul_f32_tile32_bk8()),
+            ("matmul_f32_tile32_bk32", matmul_f32_tile32_bk32()),
+            ("matmul_bias_relu_f32", matmul_bias_relu_f32()),
+            ("matmul_i8_i32_tiled", matmul_i8_i32_tiled()),
+            ("matmul_i4_i32_tiled", matmul_i4_i32_tiled()),
+            ("softmax_f32", softmax_f32()),
+            ("rms_norm_f32", rms_norm_f32()),
+        ]
+    }
+
+    /// OpPhi の各 incoming ブロックが、そのブロックの前任者であること。
+    /// 前任でないブロックを書くと NVIDIA のコンパイラがクラッシュする
+    /// （lavapipe や Intel は許容するため、単体テストで検出する）。
+    #[test]
+    fn phi_incoming_blocks_are_predecessors() {
+        use std::collections::HashMap;
+        for (name, w) in all_shader() {
+            let insts = parse(&w);
+            let mut succ: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut cur: Option<u32> = None;
+            for (op, o) in &insts {
+                match *op {
+                    248 => cur = Some(o[0]),
+                    249 => {
+                        succ.entry(cur.expect("branch outside block"))
+                            .or_default()
+                            .push(o[0]);
+                    }
+                    250 => {
+                        let e = succ
+                            .entry(cur.expect("branch outside block"))
+                            .or_default();
+                        e.push(o[1]);
+                        e.push(o[2]);
+                    }
+                    253 => {}
+                    _ => {}
+                }
+            }
+            let mut pred: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (from, tos) in &succ {
+                for to in tos {
+                    pred.entry(*to).or_default().push(*from);
+                }
+            }
+            let mut cur2: Option<u32> = None;
+            for (op, o) in &insts {
+                match *op {
+                    248 => cur2 = Some(o[0]),
+                    245 => {
+                        let here = cur2.expect("phi outside block");
+                        let ps = pred.get(&here).cloned().unwrap_or_default();
+                        for pair in o[2..].chunks_exact(2) {
+                            assert!(
+                                ps.contains(&pair[1]),
+                                "{name}: phi incoming block {} is not a predecessor of {here}",
+                                pair[1]
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                insts.iter().any(|(op, _)| *op == 15),
+                "{name}: no entry point"
+            );
+        }
+    }
+
+    /// バックエンドが使う全シェーダの opcode が既知の集合に収まること。
+    /// 未知の番号（OpISub と OpFSub の取り違えなど）を早期に検出する。
+    #[test]
+    fn shader_opcodes_are_known() {
+        let allowed: HashSet<u32> = [
+            11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 23, 28, 29, 30, 32, 33, 43, 54, 56, 59,
+            61, 62, 65, 71, 72, 112, 124, 128, 129, 131, 132, 133, 134, 136, 137, 167, 169,
+            176, 186, 194, 195, 196, 199, 224, 245, 246, 247, 248, 249, 250, 253,
+        ]
+        .into();
+        for (name, w) in all_shader() {
+            for (op, _) in parse(&w) {
+                assert!(allowed.contains(&op), "{name}: unexpected opcode {op}");
+            }
         }
     }
 }
