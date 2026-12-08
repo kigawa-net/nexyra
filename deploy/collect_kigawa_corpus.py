@@ -23,10 +23,12 @@ GROUPS = ["kigawa-net", "hal", "sakura", "san", "kigawa", "dele", "one", "pixels
 def redact(text: str) -> str:
     text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<email>", text)
     text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", text)
+    text = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", "<uuid>", text)
     text = re.sub(r"\b(?:sk-|ghp_|gho_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}", "<token>", text)
     text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]{8,}=*", r"\1<token>", text)
     text = re.sub(r"(?i)(password|passwd|secret|token|api[_-]?key)(\s*[:=]\s*)[^\s,;]{4,}", r"\1\2<redacted>", text)
-    text = re.sub(r"\b[0-9a-fA-F]{32,}\b", "<hex>", text)
+    text = re.sub(r"\b(?:[0-9a-fA-F]{32,}|[A-Za-z0-9_-]{32,})\b", "<id>", text)
+    text = re.sub(r"(?<![\w])/(?:[\w.@+-]+/){1,}[\w.@+-]*", "<path>", text)
     return text
 
 
@@ -52,6 +54,11 @@ def main() -> None:
             if not file.is_file():
                 continue
             rel = str(file.relative_to(repo))
+            parts = rel.split("/")
+            if any(p.startswith(".") for p in parts):
+                continue
+            if "worktree" in rel or "-wt" in rel:
+                continue
             if any(part in rel for part in (".git/", "node_modules/", "target/", "vendor/", "dist/", "build/", ".next/", "LICENSE", "CHANGELOG")):
                 continue
             try:
