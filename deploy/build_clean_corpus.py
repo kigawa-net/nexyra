@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""v5 クリーンコーパスを構築する。
+"""v6 コーパス: 利用許可が明確なデータのみで構築する。
+
+AI アシスタントの出力 (Claude/Codex/OpenCode 応答) は各社規約でモデル学習への
+利用が禁じられているため含めない。自作 docs + 自分の NOTES + 日本語 Wikipedia
+(CC BY-SA 4.0、帰属表示) のみを使う。
 
 汚れ対策 (v4 の監査で判明):
 - .claude/worktrees や隠しディレクトリ配下の収穫を除外
@@ -12,7 +16,6 @@
 """
 import argparse
 import hashlib
-import json
 import random
 import re
 import sys
@@ -22,7 +25,7 @@ PUBLIC = """.github kweb studilay-bot hakoniwa-core-plugin craft-tools server-ch
 GROUPS = ["kigawa-net", "hal", "sakura", "san", "kigawa", "dele", "one", "pixelsia", "etc", "mksc", "cross", "intern", "grass-click"]
 DEV = Path("/home/kigawa/dev")
 DEFAULT_VAL = Path("/tmp/kigawa-expanded-val.txt")
-DEFAULT_OUT = Path("/tmp/kigawa-v5-train.txt")
+DEFAULT_OUT = Path("/tmp/kigawa-v6-train.txt")
 
 UUID = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 LONG_ID = r"\b(?:[0-9a-fA-F]{32,}|[A-Za-z0-9_-]{32,})\b"
@@ -129,78 +132,19 @@ def harvest_docs() -> list[str]:
     return docs
 
 
-def claude_texts() -> list[str]:
-    root = Path.home() / ".claude/projects"
-    out = []
-    for file in sorted(root.glob("**/*.jsonl")):
-        try:
-            handle = file.open("r", encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        with handle:
-            for line in handle:
-                if '"assistant"' not in line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except Exception:
-                    continue
-                msg = data.get("message") or {}
-                if msg.get("role") != "assistant":
-                    continue
-                texts = [b.get("text") or "" for b in msg.get("content") or []
-                         if isinstance(b, dict) and b.get("type") == "text"]
-                text = "\n".join(t for t in texts if t)
-                if len(text) >= 80:
-                    out.append(text)
-    return out
-
-
-def codex_texts() -> list[str]:
-    out = []
-    files = []
-    for f in sorted((Path.home() / ".codex/sessions").rglob("rollout-*.jsonl")):
-        files.append(f)
-    for f in sorted((Path.home() / ".codex/archived_sessions").glob("rollout-*.jsonl")):
-        if f not in files:
-            files.append(f)
-    for file in files:
-        try:
-            handle = file.open("r", encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        with handle:
-            for line in handle:
-                if "assistant" not in line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except Exception:
-                    continue
-                p = data.get("payload")
-                if not isinstance(p, dict) or p.get("role") != "assistant":
-                    continue
-                for b in p.get("content") or []:
-                    if isinstance(b, dict) and b.get("type") == "output_text" and b.get("text"):
-                        if len(b["text"]) >= 80:
-                            out.append(b["text"])
-    return out
-
-
-def opencode_texts() -> list[str]:
+def notes_texts() -> list[str]:
+    """利用者自身の運用ログのみ。chat-history は AI 応答を含むため使わない。"""
     notes = Path.home() / ".config/opencode/NOTES.md"
-    chat_dir = Path.home() / ".local/share/opencode/chat-history"
-    srcs = []
     if notes.exists():
-        srcs.append(notes.read_text(encoding="utf-8"))
-    for file in sorted(chat_dir.glob("*.md")):
-        try:
-            t = file.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if len(t) >= 80:
-            srcs.append(t)
-    return srcs
+        return [notes.read_text(encoding="utf-8")]
+    return []
+
+
+def wiki_texts(path: Path) -> list[str]:
+    """deploy/extract_wiki.py の出力 (--- 区切り) を読む。"""
+    if not path.exists():
+        return []
+    return [b for b in path.read_text(encoding="utf-8").split("\n\n---\n\n") if b.strip()]
 
 
 def to_blocks(texts: list[str], seen: set, min_block: int = 200) -> list[str]:
@@ -221,7 +165,7 @@ def to_blocks(texts: list[str], seen: set, min_block: int = 200) -> list[str]:
     return kept
 
 
-def main(val_path: Path, out_path: Path) -> None:
+def main(val_path: Path, out_path: Path, wiki_path: Path) -> None:
     val_text = val_path.read_text(encoding="utf-8")
     seen = {norm_key(l) for l in val_text.splitlines() if len(l.strip()) >= 16}
     print(f"val lines excluded: {len(seen)}")
@@ -231,22 +175,19 @@ def main(val_path: Path, out_path: Path) -> None:
     doc_blocks = to_blocks([t for _, t in docs], seen)
     print(f"docs blocks: {len(doc_blocks)} chars: {sum(len(b) for b in doc_blocks)}")
 
-    claude_blocks = to_blocks(claude_texts(), seen)
-    print(f"claude blocks: {len(claude_blocks)} chars: {sum(len(b) for b in claude_blocks)}")
+    notes_blocks = to_blocks(notes_texts(), seen)
+    print(f"notes blocks: {len(notes_blocks)} chars: {sum(len(b) for b in notes_blocks)}")
 
-    codex_blocks = to_blocks(codex_texts(), seen)
-    print(f"codex blocks: {len(codex_blocks)} chars: {sum(len(b) for b in codex_blocks)}")
+    wiki_blocks = to_blocks(wiki_texts(wiki_path), seen)
+    print(f"wiki blocks: {len(wiki_blocks)} chars: {sum(len(b) for b in wiki_blocks)}")
 
-    opencode_blocks = to_blocks(opencode_texts(), seen)
-    print(f"opencode blocks: {len(opencode_blocks)} chars: {sum(len(b) for b in opencode_blocks)}")
-
-    train = doc_blocks + claude_blocks + codex_blocks + opencode_blocks
+    train = doc_blocks + notes_blocks + wiki_blocks
     rng = random.Random(7)
     rng.shuffle(train)
     out_path.write_text("\n\n---\n\n".join(train), encoding="utf-8")
     tc = sum(len(b) for b in train)
-    dc = sum(len(b) for b in doc_blocks)
-    print(f"TOTAL blocks: {len(train)} chars: {tc} (docs {dc} / AI {tc - dc}, AI {100 * (tc - dc) / tc:.1f}%)")
+    print(f"TOTAL blocks: {len(train)} chars: {tc}")
+    print("sources: own docs + own NOTES + jawiki (CC BY-SA 4.0); AI outputs: none")
     # 残留チェック
     residue = VERIFY_RESIDUE.findall("\n".join(train))
     print(f"residue matches: {len(residue)}")
@@ -256,5 +197,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(DEFAULT_OUT))
     parser.add_argument("--val", default=str(DEFAULT_VAL))
+    parser.add_argument("--wiki", default="/tmp/wiki-ja-sample.txt")
     args = parser.parse_args()
-    main(Path(args.val), Path(args.out))
+    main(Path(args.val), Path(args.out), Path(args.wiki))

@@ -3,21 +3,18 @@
 ## コンテナイメージ
 
 `Dockerfile` は `nexyra serve` と小さなデモモデル **Nexyra Kotova**（`nexyra-kotova`）を
-含むイメージを作ります。モデルは `deploy/model/` に同梱した、kigawa-net の公開 README / docs（約 2.1M 文字）と、
-OpenCode のセッションノート / チャット履歴、Claude・Codex・OpenCode の応答ログを赤秘・整形して混ぜた
-AI ログ（約 2.5M 文字、全体の約 55%）で学習した約 6.27M パラメータの Transformer です。
-3,000 ステップで学習したチェックポイントから、lr を段階的に下げた 4,000 ステップずつの
-継続学習（0.0003 → 0.0001 → 0.00003 → 0.00001）と、コーパスを 4.6M 文字に拡張した追加学習、
-さらに lr 0.00003 の継続学習を行い、docs + AI ログの検証損失は 3.70 でした。
-デモ用で、実用品質ではありません。AI ログはメール・IP・UUID・パス・トークン等を
+含むイメージを作ります。モデルは `deploy/model/` に同梱した、利用許可が明確なデータのみで
+学習した約 6.27M パラメータの Transformer です。内訳は kigawa-net の公開 README / docs（約 1.4M 文字。
+利用者自身の著作物）、利用者自身の運用ログ（約 0.4M 文字）、日本語 Wikipedia（約 2.0M 文字、
+CC BY-SA 4.0、帰属表示あり）で、合計約 3.8M 文字です。AI アシスタントの出力は各社規約で
+モデル学習への利用が禁じられているため使っていません。
+デモ用で、実用品質ではありません。メール・IP・UUID・パス・トークン等は
 伏せていますが、内容の完全な除去は保証できません。
-コーパスは `python3 deploy/collect_kigawa_corpus.py` で再生成できます
-（ローカルの公開リポジトリのチェックアウトを読みます）。
+コーパスは `python3 deploy/build_clean_corpus.py` で再生成できます
+（ローカルの公開リポジトリのチェックアウトと Wikipedia サンプルを読みます。
+Wikipedia サンプルは `curl ダンプ | python3 deploy/extract_wiki.py` で作ります）。
 
-`--with-ai-logs` で OpenCode の NOTES / chat-history も赤秘・行フィルタ・重複除去して
-混ぜられます。このモデルでは docs に加えて、Claude・Codex・OpenCode の応答から抽出した
-日本語の散文も使い、AI ログ全体で約 55% にしています。コードブロック・URL・パス・コマンド・表・
-英語主体の行は落とし、日本語の散文だけを残しています。
+`--with-ai-logs` は旧方式のため残していますが、現行モデルでは使いません。
 
 ```bash
 docker build -t harbor.kigawa.net/private/nexyra:main-<sha> .
