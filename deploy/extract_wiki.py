@@ -79,6 +79,8 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--target", type=int, default=2200000)
     ap.add_argument("--mod", type=int, default=600)
+    ap.add_argument("--invert", action="store_true",
+                    help="hash %% mod == 0 以外を採用 (学習に使っていない裏側を検証用に抜く)")
     args = ap.parse_args()
 
     decomp = bz2.BZ2Decompressor()
@@ -123,7 +125,10 @@ def main() -> None:
             if text.lstrip().upper().startswith("#REDIRECT") or text.lstrip().startswith("#転送"):
                 continue
             pid = hashlib.md5(title.encode()).hexdigest()
-            if int(pid, 16) % args.mod != 0:
+            hit = int(pid, 16) % args.mod == 0
+            if args.invert:
+                hit = not hit
+            if not hit:
                 continue
             pages += 1
             lines = jp_lines(clean_wiki(text))
