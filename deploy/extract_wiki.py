@@ -99,6 +99,14 @@ def main() -> None:
         else:
             try:
                 chunk = decomp.decompress(raw)
+            except EOFError:
+                # multistream bz2: ストリーム境界。残りを新 decomp に渡す。
+                raw = decomp.unused_data + raw
+                decomp = bz2.BZ2Decompressor()
+                try:
+                    chunk = decomp.decompress(raw)
+                except Exception:
+                    break
             except Exception:
                 break
         buf += chunk.decode("utf-8", errors="ignore")
