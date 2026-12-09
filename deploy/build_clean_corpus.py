@@ -147,12 +147,15 @@ def wiki_texts(path: Path) -> list[str]:
     return [b for b in path.read_text(encoding="utf-8").split("\n\n---\n\n") if b.strip()]
 
 
-def to_blocks(texts: list[str], seen: set, min_block: int = 200) -> list[str]:
+def to_blocks(texts: list[str], seen: set, min_block: int = 200,
+              dedupe_blocks: bool = True) -> list[str]:
     blocks = []
     for text in texts:
         lines = clean_lines(text, seen)
         if sum(len(l) for l in lines) >= min_block:
             blocks.append("\n".join(lines))
+    if not dedupe_blocks:
+        return blocks
     # ブロック類似除去 (Jaccard > 0.55)
     blocks.sort(key=len, reverse=True)
     kept, kept_sets = [], []
@@ -165,7 +168,39 @@ def to_blocks(texts: list[str], seen: set, min_block: int = 200) -> list[str]:
     return kept
 
 
-def main(val_path: Path, out_path: Path, wiki_path: Path) -> None:
+def aozora_texts(path: Path, max_books: int = 1500) -> list[str]:
+    """CC-BY-4.0 の青空文庫クリーニング済みデータ (jsonl.gz) を読む。
+    本文はパブリックドメイン。帰属は deploy/README.md に記載。
+    作品ID ハッシュで均等サンプリングする (上流で重複除去済み)。"""
+    import gzip
+    import hashlib
+    import json as _json
+
+    if not path.exists() or path.stat().st_size == 0:
+        return []
+    picked: list[tuple[str, str]] = []
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = _json.loads(line)
+            except ValueError:
+                continue
+            t = d.get("text") or ""
+            if len(t) < 200:
+                continue
+            wid = str((d.get("meta") or {}).get("作品ID", t[:64]))
+            h = int(hashlib.sha256(wid.encode()).hexdigest(), 16)
+            picked.append((h, t))
+    picked.sort(key=lambda x: x[0])
+    # 均等間引きで max_books 件
+    step = max(1, len(picked) // max_books)
+    return [t for _, t in picked[::step][:max_books]]
+
+
+def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | None) -> None:
     val_text = val_path.read_text(encoding="utf-8")
     seen = {norm_key(l) for l in val_text.splitlines() if len(l.strip()) >= 16}
     print(f"val lines excluded: {len(seen)}")
@@ -181,13 +216,19 @@ def main(val_path: Path, out_path: Path, wiki_path: Path) -> None:
     wiki_blocks = to_blocks(wiki_texts(wiki_path), seen)
     print(f"wiki blocks: {len(wiki_blocks)} chars: {sum(len(b) for b in wiki_blocks)}")
 
-    train = doc_blocks + notes_blocks + wiki_blocks
+    aozora_blocks: list[str] = []
+    if aozora_path is not None:
+        # 上流で重複除去済みのためブロック類似除去は省く (O(n^2) 回避)。
+        aozora_blocks = to_blocks(aozora_texts(aozora_path), seen, dedupe_blocks=False)
+        print(f"aozora blocks: {len(aozora_blocks)} chars: {sum(len(b) for b in aozora_blocks)}")
+
+    train = doc_blocks + notes_blocks + wiki_blocks + aozora_blocks
     rng = random.Random(7)
     rng.shuffle(train)
     out_path.write_text("\n\n---\n\n".join(train), encoding="utf-8")
     tc = sum(len(b) for b in train)
     print(f"TOTAL blocks: {len(train)} chars: {tc}")
-    print("sources: own docs + own NOTES + jawiki (CC BY-SA 4.0); AI outputs: none")
+    print("sources: own docs + own NOTES + jawiki (CC BY-SA 4.0) + aozora (CC-BY-4.0, PD texts); AI outputs: none")
     # 残留チェック
     residue = VERIFY_RESIDUE.findall("\n".join(train))
     print(f"residue matches: {len(residue)}")
@@ -198,5 +239,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", default=str(DEFAULT_OUT))
     parser.add_argument("--val", default=str(DEFAULT_VAL))
     parser.add_argument("--wiki", default="/tmp/wiki-ja-sample.txt")
+    parser.add_argument("--aozora", default=None)
     args = parser.parse_args()
-    main(Path(args.val), Path(args.out), Path(args.wiki))
+    main(Path(args.val), Path(args.out), Path(args.wiki),
+         Path(args.aozora) if args.aozora else None)
