@@ -228,7 +228,9 @@ def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | No
     out_path.write_text("\n\n---\n\n".join(train), encoding="utf-8")
     tc = sum(len(b) for b in train)
     print(f"TOTAL blocks: {len(train)} chars: {tc}")
-    print("sources: own docs + own NOTES + jawiki (CC BY-SA 4.0) + aozora (CC-BY-4.0, PD texts); AI outputs: none")
+    print("sources: own docs + own NOTES + jawiki (CC BY-SA 4.0)" +
+          (" + aozora (CC-BY-4.0, PD texts)" if aozora_blocks else "") +
+          "; AI outputs: none")
     # 残留チェック
     residue = VERIFY_RESIDUE.findall("\n".join(train))
     print(f"residue matches: {len(residue)}")
