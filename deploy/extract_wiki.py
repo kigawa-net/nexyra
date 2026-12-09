@@ -79,37 +79,26 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--target", type=int, default=2200000)
     ap.add_argument("--mod", type=int, default=600)
+    ap.add_argument("--in", dest="inp", default=None,
+                    help="入力 bz2 ファイル (省略時は stdin)")
     ap.add_argument("--invert", action="store_true",
                     help="hash %% mod == 0 以外を採用 (学習に使っていない裏側を検証用に抜く)")
     args = ap.parse_args()
 
-    decomp = bz2.BZ2Decompressor()
+    # bz2.open / BZ2File は multistream 連結にネイティブ対応する。
+    # 自前の BZ2Decompressor 繋ぎ変えは境界処理が壊れやすいため使わない。
+    if args.inp:
+        inp = bz2.open(args.inp, "rb")
+    else:
+        inp = bz2.BZ2File(sys.stdin.buffer)
     buf = ""
     kept, used = [], 0
     pages = scanned = 0
-    raw = sys.stdin.buffer.read(1 << 20)
-    eof = False
-    while not eof:
+    while True:
+        raw = inp.read(1 << 20)
         if raw == b"":
-            eof = True
-            try:
-                chunk = decomp.decompress(b"")
-            except Exception:
-                chunk = b""
-        else:
-            try:
-                chunk = decomp.decompress(raw)
-            except EOFError:
-                # multistream bz2: ストリーム境界。残りを新 decomp に渡す。
-                raw = decomp.unused_data + raw
-                decomp = bz2.BZ2Decompressor()
-                try:
-                    chunk = decomp.decompress(raw)
-                except Exception:
-                    break
-            except Exception:
-                break
-        buf += chunk.decode("utf-8", errors="ignore")
+            break
+        buf += raw.decode("utf-8", errors="ignore")
         while True:
             s = buf.find("<page>")
             e = buf.find("</page>", s)
@@ -119,6 +108,8 @@ def main() -> None:
             page = buf[s:e + 7]
             buf = buf[e + 7:]
             scanned += 1
+            if scanned % 100000 == 0:
+                print(f"progress scanned={scanned} kept={len(kept)} chars={used}", file=sys.stderr, flush=True)
             m_ns = re.search(r"<ns>(\d+)</ns>", page)
             if not m_ns or m_ns.group(1) != "0":
                 continue
@@ -149,8 +140,7 @@ def main() -> None:
                     break
         if used >= args.target:
             break
-        if not eof:
-            raw = sys.stdin.buffer.read(1 << 20)
+    inp.close()
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n\n---\n\n".join(kept))
     print(f"scanned={scanned} kept_articles={len(kept)} chars={used}", flush=True)
