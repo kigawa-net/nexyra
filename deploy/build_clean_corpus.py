@@ -200,7 +200,8 @@ def aozora_texts(path: Path, max_books: int = 1500) -> list[str]:
     return [t for _, t in picked[::step][:max_books]]
 
 
-def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | None) -> None:
+def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | None,
+         aozora_ratio: float = 0.0) -> None:
     val_text = val_path.read_text(encoding="utf-8")
     seen = {norm_key(l) for l in val_text.splitlines() if len(l.strip()) >= 16}
     print(f"val lines excluded: {len(seen)}")
@@ -219,7 +220,21 @@ def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | No
     aozora_blocks: list[str] = []
     if aozora_path is not None:
         # 上流で重複除去済みのためブロック類似除去は省く (O(n^2) 回避)。
-        aozora_blocks = to_blocks(aozora_texts(aozora_path), seen, dedupe_blocks=False)
+        got = to_blocks(aozora_texts(aozora_path), seen, dedupe_blocks=False)
+        print(f"aozora blocks (raw): {len(got)} chars: {sum(len(b) for b in got)}")
+        if aozora_ratio > 0:
+            # 文体ドリフトを避けるため、wiki 文字数に対する比率で上限を切る。
+            budget = int(aozora_ratio * sum(len(b) for b in wiki_blocks))
+            picked, used = [], 0
+            for b in got:
+                if used + len(b) > budget:
+                    break
+                picked.append(b)
+                used += len(b)
+            aozora_blocks = picked
+            print(f"aozora ratio cap {aozora_ratio:.2f}: budget {budget} chars")
+        else:
+            aozora_blocks = got
         print(f"aozora blocks: {len(aozora_blocks)} chars: {sum(len(b) for b in aozora_blocks)}")
 
     train = doc_blocks + notes_blocks + wiki_blocks + aozora_blocks
@@ -242,6 +257,8 @@ if __name__ == "__main__":
     parser.add_argument("--val", default=str(DEFAULT_VAL))
     parser.add_argument("--wiki", default="/tmp/wiki-ja-sample.txt")
     parser.add_argument("--aozora", default=None)
+    parser.add_argument("--aozora-ratio", type=float, default=0.0,
+                        help="青空文庫の文字数を wiki 文字数のこの比率までに制限する (0 で無制限)")
     args = parser.parse_args()
     main(Path(args.val), Path(args.out), Path(args.wiki),
-         Path(args.aozora) if args.aozora else None)
+         Path(args.aozora) if args.aozora else None, args.aozora_ratio)
