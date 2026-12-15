@@ -168,17 +168,17 @@ def to_blocks(texts: list[str], seen: set, min_block: int = 200,
     return kept
 
 
-def aozora_texts(path: Path, max_books: int = 1500) -> list[str]:
+def aozora_items(path: Path) -> list[tuple[int, str]]:
     """CC-BY-4.0 の青空文庫クリーニング済みデータ (jsonl.gz) を読む。
     本文はパブリックドメイン。帰属は deploy/README.md に記載。
-    作品ID ハッシュで均等サンプリングする (上流で重複除去済み)。"""
+    作品ID のハッシュと本文を返す (上流で重複除去済み)。"""
     import gzip
     import hashlib
     import json as _json
 
     if not path.exists() or path.stat().st_size == 0:
         return []
-    picked: list[tuple[str, str]] = []
+    picked: list[tuple[int, str]] = []
     with gzip.open(path, "rt", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -195,13 +195,25 @@ def aozora_texts(path: Path, max_books: int = 1500) -> list[str]:
             h = int(hashlib.sha256(wid.encode()).hexdigest(), 16)
             picked.append((h, t))
     picked.sort(key=lambda x: x[0])
-    # 均等間引きで max_books 件
-    step = max(1, len(picked) // max_books)
-    return [t for _, t in picked[::step][:max_books]]
+    return picked
+
+
+def aozora_split(items: list[tuple[int, str]], val_mod: int,
+                 max_books: int = 1500) -> tuple[list[str], list[str]]:
+    """作品ハッシュで学習用と検証用に分ける。val_mod が 0 なら全部学習用。
+    max_books は学習側のサンプル数上限 (ハッシュ順に均等間引き)。"""
+    if val_mod <= 0:
+        step = max(1, len(items) // max_books)
+        return [t for _, t in items[::step][:max_books]], []
+    train = [t for h, t in items if h % val_mod != 0]
+    val = [t for h, t in items if h % val_mod == 0]
+    step = max(1, len(train) // max_books)
+    return train[::step][:max_books], val
 
 
 def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | None,
-         aozora_ratio: float = 0.0) -> None:
+         aozora_ratio: float = 0.0, aozora_val_mod: int = 0,
+         aozora_val_out: Path | None = None) -> None:
     val_text = val_path.read_text(encoding="utf-8")
     seen = {norm_key(l) for l in val_text.splitlines() if len(l.strip()) >= 16}
     print(f"val lines excluded: {len(seen)}")
@@ -219,8 +231,16 @@ def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | No
 
     aozora_blocks: list[str] = []
     if aozora_path is not None:
+        train_texts, val_texts = aozora_split(aozora_items(aozora_path), aozora_val_mod)
+        print(f"aozora split: train {len(train_texts)} / val {len(val_texts)} books")
+        if aozora_val_out is not None and val_texts:
+            # 検証セット自体に seen を適用しない (行の欠落を防ぐ)。
+            val_blocks = to_blocks(val_texts, set(), dedupe_blocks=False)
+            aozora_val_out.write_text("\n\n---\n\n".join(val_blocks), encoding="utf-8")
+            print(f"aozora val blocks: {len(val_blocks)} chars: "
+                  f"{sum(len(b) for b in val_blocks)} -> {aozora_val_out}")
         # 上流で重複除去済みのためブロック類似除去は省く (O(n^2) 回避)。
-        got = to_blocks(aozora_texts(aozora_path), seen, dedupe_blocks=False)
+        got = to_blocks(train_texts, seen, dedupe_blocks=False)
         print(f"aozora blocks (raw): {len(got)} chars: {sum(len(b) for b in got)}")
         if aozora_ratio > 0:
             # 文体ドリフトを避けるため、wiki 文字数に対する比率で上限を切る。
@@ -259,6 +279,12 @@ if __name__ == "__main__":
     parser.add_argument("--aozora", default=None)
     parser.add_argument("--aozora-ratio", type=float, default=0.0,
                         help="青空文庫の文字数を wiki 文字数のこの比率までに制限する (0 で無制限)")
+    parser.add_argument("--aozora-val-mod", type=int, default=0,
+                        help="作品ハッシュ %% N == 0 を検証用に分離する (0 で分離しない)")
+    parser.add_argument("--aozora-val-out", default=None,
+                        help="分離した青空文庫の検証セットの書き出し先")
     args = parser.parse_args()
     main(Path(args.val), Path(args.out), Path(args.wiki),
-         Path(args.aozora) if args.aozora else None, args.aozora_ratio)
+         Path(args.aozora) if args.aozora else None, args.aozora_ratio,
+         args.aozora_val_mod,
+         Path(args.aozora_val_out) if args.aozora_val_out else None)
