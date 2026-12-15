@@ -215,7 +215,8 @@ def aozora_split(items: list[tuple[int, str]], val_mod: int,
 
 def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | None,
          aozora_ratio: float = 0.0, aozora_val_mod: int = 0,
-         aozora_val_out: Path | None = None) -> None:
+         aozora_val_out: Path | None = None, dedupe_wiki: bool = False,
+         aozora_val_target: int = 1_000_000) -> None:
     val_text = val_path.read_text(encoding="utf-8")
     seen = {norm_key(l) for l in val_text.splitlines() if len(l.strip()) >= 16}
     print(f"val lines excluded: {len(seen)}")
@@ -228,7 +229,8 @@ def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | No
     notes_blocks = to_blocks(notes_texts(), seen)
     print(f"notes blocks: {len(notes_blocks)} chars: {sum(len(b) for b in notes_blocks)}")
 
-    wiki_blocks = to_blocks(wiki_texts(wiki_path), seen)
+    # wiki は記事単位で一意なので、既定では重いブロック類似除去を行わない。
+    wiki_blocks = to_blocks(wiki_texts(wiki_path), seen, dedupe_blocks=dedupe_wiki)
     print(f"wiki blocks: {len(wiki_blocks)} chars: {sum(len(b) for b in wiki_blocks)}")
 
     aozora_blocks: list[str] = []
@@ -238,6 +240,14 @@ def main(val_path: Path, out_path: Path, wiki_path: Path, aozora_path: Path | No
         if aozora_val_out is not None and val_texts:
             # 検証セット自体に seen を適用しない (行の欠落を防ぐ)。
             val_blocks = to_blocks(val_texts, set(), dedupe_blocks=False)
+            if aozora_val_target > 0:
+                capped, acc = [], 0
+                for b in val_blocks:
+                    if acc + len(b) > aozora_val_target:
+                        continue
+                    capped.append(b)
+                    acc += len(b)
+                val_blocks = capped
             aozora_val_out.write_text("\n\n---\n\n".join(val_blocks), encoding="utf-8")
             print(f"aozora val blocks: {len(val_blocks)} chars: "
                   f"{sum(len(b) for b in val_blocks)} -> {aozora_val_out}")
@@ -285,8 +295,13 @@ if __name__ == "__main__":
                         help="作品ハッシュ %% N == 0 を検証用に分離する (0 で分離しない)")
     parser.add_argument("--aozora-val-out", default=None,
                         help="分離した青空文庫の検証セットの書き出し先")
+    parser.add_argument("--aozora-val-target", type=int, default=1_000_000,
+                        help="青空文庫の検証セットの目標文字数 (0 で無制限)")
+    parser.add_argument("--dedupe-wiki", action="store_true",
+                        help="wiki ブロックにも類似除去をかける (既定 off。記事単位で一意なので不要)")
     args = parser.parse_args()
     main(Path(args.val), Path(args.out), Path(args.wiki),
          Path(args.aozora) if args.aozora else None, args.aozora_ratio,
          args.aozora_val_mod,
-         Path(args.aozora_val_out) if args.aozora_val_out else None)
+         Path(args.aozora_val_out) if args.aozora_val_out else None,
+         args.dedupe_wiki, args.aozora_val_target)
