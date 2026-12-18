@@ -138,7 +138,14 @@ def main() -> None:
                     used += len(block)
                 if used >= args.target:
                     break
-        if used >= args.target:
+            # ブロックは最小 300 文字なので、残余が 300 未満なら今後 1 件も
+            # 入らない。ナップサック停止による最後までの走査を防ぐ
+            # (出力は変わらない。早期打ち止めで val 生成が数十秒で終わる)。
+            if args.target - used < 300:
+                break
+        # ページループを抜けた後も外側の読み込みループを止める
+        # (残余 < 300 なら今後 1 件も入らないので出力は変わらない)。
+        if used >= args.target or args.target - used < 300:
             break
     inp.close()
     with open(args.out, "w", encoding="utf-8") as f:
