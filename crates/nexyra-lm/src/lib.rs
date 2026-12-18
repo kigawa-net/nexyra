@@ -525,10 +525,17 @@ impl KvCachePool {
 }
 
 /// decoder-only Transformer 言語モデル。
+///
+/// 位置エンコーディングは学習対象の絶対位置テーブル (`pos_table`) で、
+/// トークン埋め込みに加算する。ゼロ初期化なので、テーブルが無い旧チェックポイント
+/// から warm-start しても初期挙動は変わらない（[`crate::nexyra_train`] の読み込みは
+/// 欠損パラメータを許容する）。
 #[derive(Debug, Clone)]
 pub struct TransformerLm {
     config: LmConfig,
     embedding: Embedding,
+    /// `[max_seq_len, hidden]`。ゼロ初期化の学習対象テーブル。
+    pos_table: NodeId,
     blocks: Vec<TransformerBlock>,
     final_norm: NodeId,
     /// `tie_embeddings` が偽のときのみ `Some`。
@@ -553,6 +560,9 @@ impl TransformerLm {
         }
         let norm = Tensor::from_vec(Shape::new(vec![h])?, vec![1.0; h])?;
         let final_norm = graph.leaf(norm, true);
+        let pos_len = config.max_seq_len * h;
+        let pos = Tensor::from_vec(Shape::new(vec![config.max_seq_len, h])?, vec![0.0; pos_len])?;
+        let pos_table = graph.leaf(pos, true);
         let head = if config.tie_embeddings {
             None
         } else {
@@ -566,6 +576,7 @@ impl TransformerLm {
         Ok(Self {
             config,
             embedding,
+            pos_table,
             blocks,
             final_norm,
             head,
@@ -579,6 +590,23 @@ impl TransformerLm {
 
     fn embedding_table(&self) -> NodeId {
         self.embedding.params()[0]
+    }
+
+    /// 位置 `pos_ids`（系列内の 0 始まり位置）のテーブル行を `x` に加算する。
+    fn add_pos(
+        &self,
+        graph: &mut Graph,
+        be: &impl Backend,
+        x: NodeId,
+        pos_ids: &[u32],
+    ) -> Result<NodeId> {
+        let rows = graph.gather_rows(be, self.pos_table, pos_ids)?;
+        graph.add(be, x, rows)
+    }
+
+    /// `0..len` を `batch` 回繰り返した位置 ID。
+    fn pos_ids_batched(batch: usize, len: usize) -> Vec<u32> {
+        (0..batch).flat_map(|_| 0..len as u32).collect()
     }
 
     /// `tokens` → logits `[tokens.len(), vocab_size]`。
@@ -602,7 +630,9 @@ impl TransformerLm {
                 len: self.config.vocab_size,
             });
         }
-        let mut x = self.embedding.forward(graph, be, tokens)?;
+        let x = self.embedding.forward(graph, be, tokens)?;
+        let pos_ids: Vec<u32> = (0..tokens.len() as u32).collect();
+        let mut x = self.add_pos(graph, be, x, &pos_ids)?;
         for b in &self.blocks {
             x = b.forward(graph, be, x)?;
         }
@@ -651,7 +681,9 @@ impl TransformerLm {
                 len: self.config.vocab_size,
             });
         }
-        let mut x = self.embedding.forward(graph, be, tokens)?;
+        let x = self.embedding.forward(graph, be, tokens)?;
+        let pos_ids = Self::pos_ids_batched(batch, seq);
+        let mut x = self.add_pos(graph, be, x, &pos_ids)?;
         for b in &self.blocks {
             x = b.forward_batched(graph, be, x, batch, seq)?;
         }
@@ -700,7 +732,9 @@ impl TransformerLm {
             });
         }
         let mut rng = Lcg::new(seed);
-        let mut x = self.embedding.forward(graph, be, tokens)?;
+        let x = self.embedding.forward(graph, be, tokens)?;
+        let pos_ids = Self::pos_ids_batched(batch, seq);
+        let mut x = self.add_pos(graph, be, x, &pos_ids)?;
         for b in &self.blocks {
             x = b.forward_batched_train(graph, be, x, batch, seq, dropout_p, &mut rng)?;
         }
@@ -758,7 +792,9 @@ impl TransformerLm {
                 len: self.config.vocab_size,
             });
         }
-        let mut x = self.embedding.forward(graph, be, &tokens)?;
+        let x = self.embedding.forward(graph, be, &tokens)?;
+        let pos_ids = Self::pos_ids_batched(batch, max_len);
+        let mut x = self.add_pos(graph, be, x, &pos_ids)?;
         for b in &self.blocks {
             x = b.forward_batched_lengths(graph, be, x, batch, max_len, &lengths)?;
         }
@@ -824,7 +860,9 @@ impl TransformerLm {
             .iter()
             .map(|l| l.heads.iter().map(|h| (h.k.len(), h.v.len())).collect())
             .collect();
-        let mut x = self.embedding.forward(graph, be, tokens)?;
+        let x = self.embedding.forward(graph, be, tokens)?;
+        let pos_ids: Vec<u32> = (start as u32..(start + tokens.len()) as u32).collect();
+        let mut x = self.add_pos(graph, be, x, &pos_ids)?;
         let result = (|| -> Result<NodeId> {
             for (b, lc) in self.blocks.iter().zip(cache.layers.iter_mut()) {
                 x = b.forward_step(graph, be, x, lc, start)?;
@@ -924,7 +962,9 @@ impl TransformerLm {
                     .collect()
             })
             .collect();
-        let mut x = self.embedding.forward(graph, be, tokens)?;
+        let x = self.embedding.forward(graph, be, tokens)?;
+        let pos_ids: Vec<u32> = start.iter().map(|&s| s as u32).collect();
+        let mut x = self.add_pos(graph, be, x, &pos_ids)?;
         let result = (|| -> Result<NodeId> {
             for (b, lc) in self.blocks.iter().zip(cache.layers.iter_mut()) {
                 x = b.forward_step_batch(graph, be, x, lc, &start)?;
@@ -976,6 +1016,7 @@ impl TransformerLm {
     /// 全学習対象パラメータ（重複なし）。
     pub fn params(&self) -> Vec<NodeId> {
         let mut p = self.embedding.params();
+        p.push(self.pos_table);
         for b in &self.blocks {
             p.extend(b.params());
         }
@@ -991,6 +1032,7 @@ impl TransformerLm {
     /// tie 時は `head` を含まない（`embedding` が兼ねる）。
     pub fn named_params(&self, _graph: &Graph) -> Vec<(String, NodeId)> {
         let mut out = vec![("embedding".to_string(), self.embedding_table())];
+        out.push(("pos_table".to_string(), self.pos_table));
         for (i, b) in self.blocks.iter().enumerate() {
             let mut names = vec![format!("blocks.{i}.norm1")];
             for h in 0..self.config.num_heads {

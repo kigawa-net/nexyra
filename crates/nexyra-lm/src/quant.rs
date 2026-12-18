@@ -16,6 +16,8 @@ use crate::{LmConfig, TransformerLm};
 pub struct QuantizedTransformerLm {
     config: LmConfig,
     embedding: Vec<f32>,
+    /// `[max_seq_len, hidden]`。学習済みの位置テーブル（旧形式ではゼロ）。
+    pos: Vec<f32>,
     blocks: Vec<QuantizedBlock>,
     final_norm: Vec<f32>,
     head: Option<QuantizedLinear>,
@@ -110,6 +112,7 @@ impl TransformerLm {
 
     fn quantize_with(&self, graph: &Graph, int4: bool) -> Result<QuantizedTransformerLm> {
         let embedding = graph.value(self.embedding.table())?.to_vec();
+        let pos = graph.value(self.pos_table)?.to_vec();
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
             blocks.push(QuantizedBlock {
@@ -130,6 +133,7 @@ impl TransformerLm {
         Ok(QuantizedTransformerLm {
             config: self.config.clone(),
             embedding,
+            pos,
             blocks,
             final_norm,
             head,
@@ -208,9 +212,12 @@ impl QuantizedTransformerLm {
         let hidden = self.config.hidden_size;
         let eps = self.config.rms_eps;
         let mut x = Vec::with_capacity(seq * hidden);
-        for &t in tokens {
+        for (i, &t) in tokens.iter().enumerate() {
             let start = t as usize * hidden;
-            x.extend_from_slice(&self.embedding[start..start + hidden]);
+            let p = i * hidden;
+            for j in 0..hidden {
+                x.push(self.embedding[start + j] + self.pos[p + j]);
+            }
         }
         for block in &self.blocks {
             let n1 = rms_norm(&x, &block.norm1, seq, hidden, eps);
@@ -298,9 +305,12 @@ impl QuantizedTransformerLm {
         let hidden = self.config.hidden_size;
         let eps = self.config.rms_eps;
         let mut x = Vec::with_capacity(seq * hidden);
-        for &t in tokens {
+        for (i, &t) in tokens.iter().enumerate() {
             let at = t as usize * hidden;
-            x.extend_from_slice(&self.embedding[at..at + hidden]);
+            let p = (start + i) * hidden;
+            for j in 0..hidden {
+                x.push(self.embedding[at + j] + self.pos[p + j]);
+            }
         }
         let saved: Vec<Vec<(usize, usize)>> = cache
             .layers

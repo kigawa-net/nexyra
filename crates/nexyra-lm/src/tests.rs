@@ -116,11 +116,12 @@ fn tie_embeddings_param_count() {
     let (p1, p2) = (untied.params(), tied.params());
     assert_eq!(p1.len(), p2.len() + 1);
     assert_eq!(count(&g1, &p1), count(&g2, &p2) + 32 * 20);
-    // 手計算: emb + blocks + final_norm (+ head)
+    // 手計算: emb + pos_table + blocks + final_norm (+ head)
     let h = 32;
     let block =
         2 * h + 4 * (3 * h * (h / 4) + (h / 4) * h) + h + (h * 4 * h + 4 * h) + (4 * h * h + h);
-    assert_eq!(count(&g2, &p2), 20 * h + 2 * block + h);
+    let pos = 64 * h;
+    assert_eq!(count(&g2, &p2), 20 * h + pos + 2 * block + h);
 }
 
 #[test]
@@ -134,7 +135,59 @@ fn named_params_unique_and_match_params() {
         assert_eq!(ids, lm.params());
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
         assert_eq!(names.contains("head"), !tie);
+        assert!(names.contains("pos_table"));
     }
+}
+
+/// 位置テーブルを書き換えると、その位置以降の logits だけが変わる。
+#[test]
+fn pos_embedding_shifts_logits_from_its_position() {
+    let be = CpuBackend::new();
+    let (mut g, lm) = setup(false);
+    let tokens = [1u32, 2, 3, 4];
+    let base = lm.forward(&mut g, &be, &tokens).unwrap();
+    let base_rows = g.value(base).unwrap().to_vec();
+    let vocab = lm.config().vocab_size;
+    let h = lm.config().hidden_size;
+    let row = |rows: &[f32], i: usize| rows[i * vocab..(i + 1) * vocab].to_vec();
+
+    let (name, id) = lm
+        .named_params(&g)
+        .into_iter()
+        .find(|(n, _)| n == "pos_table")
+        .unwrap();
+    assert_eq!(name, "pos_table");
+    let tensor = g.value(id).unwrap().clone();
+    let mut values = tensor.to_vec();
+    for v in &mut values[2 * h..3 * h] {
+        *v = 0.5;
+    }
+    g.set_value(
+        id,
+        Tensor::from_vec(tensor.shape().clone(), values).unwrap(),
+    )
+    .unwrap();
+
+    let after = lm.forward(&mut g, &be, &tokens).unwrap();
+    let after_rows = g.value(after).unwrap().to_vec();
+    // 位置 0〜1 はテーブル行 0〜1 を使うので不変
+    assert_eq!(row(&base_rows, 0), row(&after_rows, 0));
+    assert_eq!(row(&base_rows, 1), row(&after_rows, 1));
+    // 位置 2 は書き換えた行を使うので変化する
+    assert_ne!(row(&base_rows, 2), row(&after_rows, 2));
+    assert_ne!(row(&base_rows, 3), row(&after_rows, 3));
+}
+
+/// ゼロ初期化の位置テーブルは forward 結果を変えない（warm-start 互換）。
+#[test]
+fn pos_table_starts_at_zero() {
+    let (g, lm) = setup(false);
+    let (_, id) = lm
+        .named_params(&g)
+        .into_iter()
+        .find(|(n, _)| n == "pos_table")
+        .unwrap();
+    assert!(g.value(id).unwrap().to_vec().iter().all(|v| *v == 0.0));
 }
 
 #[test]

@@ -673,10 +673,15 @@ impl Trainer {
         };
         let named = lm.named_params(graph);
         let mut updates = Vec::with_capacity(named.len());
+        let mut missing = Vec::new();
         for (name, id) in named {
-            let t = ckpt.get(&name).ok_or_else(|| {
-                Error::invalid_argument(format!("checkpoint is missing parameter {name:?}"))
-            })?;
+            let Some(t) = ckpt.get(&name) else {
+                // チェックポイントに無いパラメータ（例: 旧形式に無い位置テーブル）は
+                // 初期値のままにする。ゼロ初期化のパラメータなら warm-start しても
+                // 初期挙動は変わらない。
+                missing.push(name);
+                continue;
+            };
             if t.shape() != graph.value(id)?.shape() {
                 return Err(Error::shape(format!(
                     "checkpoint parameter {name:?} has a different shape"
@@ -686,6 +691,13 @@ impl Trainer {
         }
         for (id, t) in updates {
             graph.set_value(id, t)?;
+        }
+        if !missing.is_empty() {
+            eprintln!(
+                "checkpoint {}: parameters kept at their initial values: {}",
+                key,
+                missing.join(", ")
+            );
         }
         Ok(true)
     }
