@@ -42,6 +42,10 @@ TRAIN OPTIONS:
                                                   [default: 0.0]
     --max-grad-norm <F> clip gradients to this global L2 norm (> 0)
                                                   [default: off]
+    --dropout <F>       dropout rate for training [0, 1) [default: 0.0]
+    --backend <S>       execution backend: cpu|vulkan [default: $NEXYRA_BACKEND
+                        or cpu]. Vulkan accelerates add / matmul and runs the
+                        other ops on CPU.
     --resume            if <out>/model.ckpt exists, load it (using the existing
                         <out>/config and tokenizer.bpe) and keep training;
                         otherwise start fresh (noted on stderr)
@@ -134,6 +138,10 @@ pub struct TrainArgs {
     pub min_lr: f32,
     /// 勾配のグローバル L2 ノルムの上限。`None` でクリップなし。
     pub max_grad_norm: Option<f32>,
+    /// 学習時の dropout 率。`[0, 1)`。
+    pub dropout: f32,
+    /// 実行バックエンド。`None` は `NEXYRA_BACKEND` 環境変数（既定 CPU）。
+    pub backend: Option<String>,
     /// 出力先に `model.ckpt` があればそこから学習を続ける。
     pub resume: bool,
     /// 検証コーパスのパス。`None` で検証なし。
@@ -163,6 +171,8 @@ impl TrainArgs {
             warmup: 0,
             min_lr: 0.0,
             max_grad_norm: None,
+            dropout: 0.0,
+            backend: None,
             resume: false,
             val_corpus: None,
             val_every: 0,
@@ -393,7 +403,7 @@ impl Opts {
 }
 
 fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
-    const KEYS: [&str; 17] = [
+    const KEYS: [&str; 19] = [
         "corpus",
         "val-corpus",
         "val-every",
@@ -411,6 +421,8 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
         "warmup",
         "min-lr",
         "max-grad-norm",
+        "dropout",
+        "backend",
     ];
     let mut o = Opts::parse(args, &KEYS, &["resume", "save-best"])?;
     let d = TrainArgs::new("", "");
@@ -452,6 +464,16 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
         warmup: o.value("warmup", d.warmup)?,
         min_lr: o.value("min-lr", d.min_lr)?,
         max_grad_norm,
+        dropout: o.value("dropout", d.dropout)?,
+        backend: match o.map.remove("backend") {
+            None => None,
+            Some(kind) if kind == "cpu" || kind == "vulkan" => Some(kind),
+            Some(other) => {
+                return Err(usage(format!(
+                    "invalid value {other:?} for --backend (expected cpu|vulkan)"
+                )))
+            }
+        },
         resume: o.flag("resume"),
         val_corpus,
         val_every: o.value("val-every", d.val_every)?,
@@ -476,6 +498,9 @@ fn parse_train(args: &[String]) -> Result<TrainArgs, CliError> {
     }
     if !a.lr.is_finite() || a.lr <= 0.0 {
         return Err(usage("--lr must be finite and > 0"));
+    }
+    if !a.dropout.is_finite() || !(0.0..1.0).contains(&a.dropout) {
+        return Err(usage("--dropout must be in [0, 1)"));
     }
     if a.vocab < 256 {
         return Err(usage("--vocab must be >= 256 (byte-level base vocabulary)"));

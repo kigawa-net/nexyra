@@ -25,6 +25,8 @@ pub mod config;
 pub mod error;
 pub mod serve;
 
+mod backend;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -229,13 +231,14 @@ pub fn run_train_logged(
 
     writeln!(
         out,
-        "train: schedule={} lr={} warmup={} min_lr={} max_grad_norm={} resume={}",
+        "train: schedule={} lr={} warmup={} min_lr={} max_grad_norm={} dropout={} resume={}",
         args.schedule.name(),
         args.lr,
         args.warmup,
         args.min_lr,
         args.max_grad_norm
             .map_or_else(|| "off".to_string(), |g| g.to_string()),
+        args.dropout,
         if resuming { "yes" } else { "no" }
     )
     .map_err(log_err)?;
@@ -250,7 +253,8 @@ pub fn run_train_logged(
         checkpoint_every: None,
         schedule: lr_schedule(args),
         max_grad_norm: args.max_grad_norm,
-    })?;
+    })?
+    .with_dropout(args.dropout)?;
     let val_dataset = match &val_text {
         Some(t) => Some(TokenDataset::from_text(&tokenizer, t)?),
         None => None,
@@ -262,9 +266,11 @@ pub fn run_train_logged(
     let saver = trainer.clone();
     let mut best_val: Option<(usize, f32)> = None;
     let mut saved_best = false;
+    let backend = backend::select_backend(args.backend.as_deref());
+    writeln!(out, "backend: {}", backend.name()).map_err(log_err)?;
     let report = trainer.run_with_validation(
         &mut graph,
-        &CpuBackend::new(),
+        &backend,
         &lm,
         &dataset,
         val_dataset.as_ref(),

@@ -16,14 +16,18 @@ pub(crate) enum AnyBackend {
     Vulkan(Box<VulkanBackend>),
 }
 
-/// 環境変数 `NEXYRA_BACKEND` を見てバックエンドを選ぶ。
+/// 環境変数 `NEXYRA_BACKEND` と明示指定からバックエンドを選ぶ。
 ///
+/// - `explicit`: `--backend` フラグの値。`NEXYRA_BACKEND` より優先される
 /// - `cpu`: CPU
 /// - `vulkan`: Vulkan（使えなければ警告して CPU）
 /// - 未設定 / その他: CPU
-pub(crate) fn select_backend() -> AnyBackend {
-    match std::env::var("NEXYRA_BACKEND").as_deref() {
-        Ok("vulkan") => match VulkanBackend::new() {
+pub(crate) fn select_backend(explicit: Option<&str>) -> AnyBackend {
+    let chosen = explicit
+        .map(str::to_string)
+        .or_else(|| std::env::var("NEXYRA_BACKEND").ok());
+    match chosen.as_deref() {
+        Some("vulkan") => match VulkanBackend::new() {
             Ok(be) => AnyBackend::Vulkan(Box::new(be)),
             Err(e) => {
                 eprintln!("NEXYRA_BACKEND=vulkan を指定されましたが Vulkan を使えません: {e}");
@@ -67,21 +71,21 @@ impl Backend for AnyBackend {
     fn sub(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Self::Cpu(be) => be.sub(a, b, out),
-            Self::Vulkan(be) => be.sub(a, b, out),
+            Self::Vulkan(be) => Backend::sub(be.as_ref(), a, b, out),
         }
     }
 
     fn mul(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Self::Cpu(be) => be.mul(a, b, out),
-            Self::Vulkan(be) => be.mul(a, b, out),
+            Self::Vulkan(be) => Backend::mul(be.as_ref(), a, b, out),
         }
     }
 
     fn div(&self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Self::Cpu(be) => be.div(a, b, out),
-            Self::Vulkan(be) => be.div(a, b, out),
+            Self::Vulkan(be) => Backend::div(be.as_ref(), a, b, out),
         }
     }
 
@@ -103,56 +107,56 @@ impl Backend for AnyBackend {
     fn transpose(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
         match self {
             Self::Cpu(be) => be.transpose(a, out, rows, cols),
-            Self::Vulkan(be) => be.transpose(a, out, rows, cols),
+            Self::Vulkan(be) => Backend::transpose(be.as_ref(), a, out, rows, cols),
         }
     }
 
     fn sum(&self, a: &[f32]) -> Result<f32> {
         match self {
             Self::Cpu(be) => be.sum(a),
-            Self::Vulkan(be) => be.sum(a),
+            Self::Vulkan(be) => Backend::sum(be.as_ref(), a),
         }
     }
 
     fn mean(&self, a: &[f32]) -> Result<f32> {
         match self {
             Self::Cpu(be) => be.mean(a),
-            Self::Vulkan(be) => be.mean(a),
+            Self::Vulkan(be) => Backend::mean(be.as_ref(), a),
         }
     }
 
     fn max(&self, a: &[f32]) -> Result<f32> {
         match self {
             Self::Cpu(be) => be.max(a),
-            Self::Vulkan(be) => be.max(a),
+            Self::Vulkan(be) => Backend::max(be.as_ref(), a),
         }
     }
 
     fn relu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Self::Cpu(be) => be.relu(a, out),
-            Self::Vulkan(be) => be.relu(a, out),
+            Self::Vulkan(be) => Backend::relu(be.as_ref(), a, out),
         }
     }
 
     fn silu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Self::Cpu(be) => be.silu(a, out),
-            Self::Vulkan(be) => be.silu(a, out),
+            Self::Vulkan(be) => Backend::silu(be.as_ref(), a, out),
         }
     }
 
     fn gelu(&self, a: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Self::Cpu(be) => be.gelu(a, out),
-            Self::Vulkan(be) => be.gelu(a, out),
+            Self::Vulkan(be) => Backend::gelu(be.as_ref(), a, out),
         }
     }
 
     fn softmax(&self, a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> Result<()> {
         match self {
             Self::Cpu(be) => be.softmax(a, out, rows, cols),
-            Self::Vulkan(be) => be.softmax(a, out, rows, cols),
+            Self::Vulkan(be) => Backend::softmax(be.as_ref(), a, out, rows, cols),
         }
     }
 
@@ -167,7 +171,7 @@ impl Backend for AnyBackend {
     ) -> Result<()> {
         match self {
             Self::Cpu(be) => be.rms_norm(x, weight, out, rows, cols, eps),
-            Self::Vulkan(be) => be.rms_norm(x, weight, out, rows, cols, eps),
+            Self::Vulkan(be) => Backend::rms_norm(be.as_ref(), x, weight, out, rows, cols, eps),
         }
     }
 
@@ -183,7 +187,9 @@ impl Backend for AnyBackend {
     ) -> Result<()> {
         match self {
             Self::Cpu(be) => be.layer_norm(x, weight, bias, out, rows, cols, eps),
-            Self::Vulkan(be) => be.layer_norm(x, weight, bias, out, rows, cols, eps),
+            Self::Vulkan(be) => {
+                Backend::layer_norm(be.as_ref(), x, weight, bias, out, rows, cols, eps)
+            }
         }
     }
 }

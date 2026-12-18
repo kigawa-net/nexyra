@@ -26,6 +26,23 @@ Wikipedia サンプルは `python3 deploy/extract_wiki.py --in <dump> --out ... 
 
 `--with-ai-logs` は旧方式のため残していますが、現行モデルでは使いません。
 
+## 学習のバックエンド
+
+`train` は `--backend cpu|vulkan`（既定は `NEXYRA_BACKEND` 環境変数、無ければ cpu）で
+実行バックエンドを選べる。`vulkan` は `add` / `matmul`（順伝播・逆伝播とも）を GPU で
+実行し、他の演算は CPU で行う混合実行。結果は CPU と同一（同一 seed で同一 loss）。
+
+測定（Arc A750 / 20 コア CPU、負荷のある環境）:
+
+| 構成 | CPU | Vulkan |
+| --- | --- | --- |
+| 6.27M（hidden 256 / 6 層 / batch 8） | 0.85 秒/step | 1.49 秒/step（GPU 転送の往復が支配的） |
+| 28.3M（hidden 512 / 8 層 / batch 8） | 3.49 秒/step | 3.30 秒/step（CPU 使用時間は 5.8 分 → 3.6 分） |
+
+小さいモデルでは CPU の方が速く、28M 以上では GPU が僅かに速く CPU 負荷も下がる。
+GPU を速くするには演算間の中間テンソルを VRAM に保持する変更（現状は op ごとに
+ホスト ⇄ デバイスを往復）が必要。
+
 ```bash
 docker build -t harbor.kigawa.net/private/nexyra:main-<sha> .
 docker push harbor.kigawa.net/private/nexyra:main-<sha>
