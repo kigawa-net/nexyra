@@ -28,6 +28,10 @@ use nexyra_core::{Error, Result};
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-backend-cpu";
 
+/// 並列化する最小の要素数（要素演算・softmax・正規化）。
+/// これ未満はスレッド起動のオーバーヘッドが計算を上回る。
+pub(crate) const PARALLEL_MIN_ELEMS: usize = 32_768;
+
 /// スカラー実装の CPU バックエンド。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CpuBackend;

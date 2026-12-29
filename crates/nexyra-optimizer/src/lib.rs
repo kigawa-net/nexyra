@@ -14,6 +14,10 @@ use std::collections::HashMap;
 use nexyra_autograd::{Graph, NodeId};
 use nexyra_core::{Error, Result};
 use nexyra_tensor::Tensor;
+use rayon::prelude::*;
+
+/// これ以上の要素数なら 1 パラメータ内を並列に更新する。
+const PARALLEL_MIN_ELEMS: usize = 32_768;
 
 /// クレート名。
 pub const CRATE_NAME: &str = "nexyra-optimizer";
@@ -331,6 +335,8 @@ impl Optimizer for AdamW {
     }
 
     fn step(&mut self, graph: &mut Graph, params: &[NodeId]) -> Result<()> {
+        let (beta1, beta2, eps, lr, weight_decay) =
+            (self.beta1, self.beta2, self.eps, self.lr, self.weight_decay);
         for &id in params {
             let Some((mut x, g)) = fetch(graph, id)? else {
                 continue;
@@ -341,15 +347,26 @@ impl Optimizer for AdamW {
                 v: vec![0.0; x.len()],
             });
             st.t = st.t.saturating_add(1);
-            let bc1 = 1.0 - self.beta1.powi(st.t);
-            let bc2 = 1.0 - self.beta2.powi(st.t);
-            for i in 0..x.len() {
-                st.m[i] = self.beta1 * st.m[i] + (1.0 - self.beta1) * g[i];
-                st.v[i] = self.beta2 * st.v[i] + (1.0 - self.beta2) * g[i] * g[i];
-                let m_hat = st.m[i] / bc1;
-                let v_hat = st.v[i] / bc2;
-                x[i] *= 1.0 - self.lr * self.weight_decay;
-                x[i] -= self.lr * m_hat / (v_hat.sqrt() + self.eps);
+            let bc1 = 1.0 - beta1.powi(st.t);
+            let bc2 = 1.0 - beta2.powi(st.t);
+            let update = |x: &mut f32, &g: &f32, m: &mut f32, v: &mut f32| {
+                *m = beta1 * *m + (1.0 - beta1) * g;
+                *v = beta2 * *v + (1.0 - beta2) * g * g;
+                let m_hat = *m / bc1;
+                let v_hat = *v / bc2;
+                *x *= 1.0 - lr * weight_decay;
+                *x -= lr * m_hat / (v_hat.sqrt() + eps);
+            };
+            if rayon::current_num_threads() > 1 && x.len() >= PARALLEL_MIN_ELEMS {
+                x.par_iter_mut()
+                    .zip(g.par_iter())
+                    .zip(st.m.par_iter_mut())
+                    .zip(st.v.par_iter_mut())
+                    .for_each(|(((x, &g), m), v)| update(x, &g, m, v));
+            } else {
+                for i in 0..x.len() {
+                    update(&mut x[i], &g[i], &mut st.m[i], &mut st.v[i]);
+                }
             }
             store(graph, id, x)?;
         }

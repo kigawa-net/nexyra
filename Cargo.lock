@@ -51,6 +51,7 @@ dependencies = [
  "nexyra-compute",
  "nexyra-core",
  "nexyra-tensor",
+ "rayon",
 ]
 
 [[package]]
@@ -62,6 +63,7 @@ dependencies = [
  "nexyra-kernel",
  "nexyra-memory",
  "nexyra-tensor",
+ "rayon",
 ]
 
 [[package]]
@@ -237,6 +239,7 @@ dependencies = [
  "nexyra-backend-cpu",
  "nexyra-core",
  "nexyra-tensor",
+ "rayon",
 ]
 
 [[package]]

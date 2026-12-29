@@ -1,7 +1,8 @@
 //! 要素ごとの二項演算。x86_64 で AVX2 が使えれば SIMD、なければスカラー。
 
-use crate::check_len;
+use crate::{check_len, PARALLEL_MIN_ELEMS};
 use nexyra_core::Result;
+use rayon::prelude::*;
 
 /// スカラー参照実装（長さ検査済みの前提）。
 pub(crate) fn binary(
@@ -42,12 +43,27 @@ macro_rules! define_op {
             Ok(false)
         }
 
-        /// 実行時検出で SIMD / スカラーを選ぶ。
+        /// 実行時検出で SIMD / スカラーを選ぶ。大きな入力は行方向に並列化する。
         pub(crate) fn $dispatch(a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
-            if $simd(a, b, out)? {
+            check_len(concat!($name, ": b"), b.len(), a.len())?;
+            check_len(concat!($name, ": out"), out.len(), a.len())?;
+            let run = |x: &[f32], y: &[f32], o: &mut [f32]| -> Result<()> {
+                if $simd(x, y, o)? {
+                    Ok(())
+                } else {
+                    $scalar(x, y, o)
+                }
+            };
+            let threads = rayon::current_num_threads();
+            if threads > 1 && a.len() >= PARALLEL_MIN_ELEMS {
+                let chunk = (a.len().div_ceil(threads).max(1) + 7) & !7;
+                out.par_chunks_mut(chunk)
+                    .zip(a.par_chunks(chunk))
+                    .zip(b.par_chunks(chunk))
+                    .try_for_each(|((o, x), y)| run(x, y, o))?;
                 Ok(())
             } else {
-                $scalar(a, b, out)
+                run(a, b, out)
             }
         }
     };

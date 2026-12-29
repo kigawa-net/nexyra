@@ -1,12 +1,24 @@
 //! 活性化関数と softmax。
 
-use crate::{check_len, checked_mul};
+use crate::{check_len, checked_mul, PARALLEL_MIN_ELEMS};
 use nexyra_core::Result;
+use rayon::prelude::*;
 
-pub(crate) fn unary(op: &str, a: &[f32], out: &mut [f32], f: impl Fn(f32) -> f32) -> Result<()> {
+pub(crate) fn unary(
+    op: &str,
+    a: &[f32],
+    out: &mut [f32],
+    f: impl Fn(f32) -> f32 + Sync,
+) -> Result<()> {
     check_len(&format!("{op}: out"), out.len(), a.len())?;
-    for (o, &x) in out.iter_mut().zip(a) {
-        *o = f(x);
+    if rayon::current_num_threads() > 1 && a.len() >= PARALLEL_MIN_ELEMS {
+        out.par_iter_mut().zip(a.par_iter()).for_each(|(o, &x)| {
+            *o = f(x);
+        });
+    } else {
+        for (o, &x) in out.iter_mut().zip(a) {
+            *o = f(x);
+        }
     }
     Ok(())
 }
@@ -24,16 +36,28 @@ pub(crate) fn softmax(a: &[f32], out: &mut [f32], rows: usize, cols: usize) -> R
     if cols == 0 {
         return Ok(());
     }
-    for (src, dst) in a.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
-        let max = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0f32;
-        for (d, &x) in dst.iter_mut().zip(src) {
-            *d = (x - max).exp();
-            sum += *d;
+    let run = |src: &[f32], dst: &mut [f32]| {
+        for (src, dst) in src.chunks_exact(cols).zip(dst.chunks_exact_mut(cols)) {
+            let max = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for (d, &x) in dst.iter_mut().zip(src) {
+                *d = (x - max).exp();
+                sum += *d;
+            }
+            for d in dst.iter_mut() {
+                *d /= sum;
+            }
         }
-        for d in dst.iter_mut() {
-            *d /= sum;
-        }
+    };
+    let threads = rayon::current_num_threads();
+    if threads > 1 && total >= PARALLEL_MIN_ELEMS && rows > 1 {
+        let chunk_rows = rows.div_ceil(threads).max(1);
+        let chunk = chunk_rows * cols;
+        out.par_chunks_mut(chunk)
+            .zip(a.par_chunks(chunk))
+            .for_each(|(dst, src)| run(src, dst));
+    } else {
+        run(a, out);
     }
     Ok(())
 }

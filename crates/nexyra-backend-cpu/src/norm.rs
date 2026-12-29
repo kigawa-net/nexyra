@@ -1,7 +1,8 @@
 //! RMSNorm / LayerNorm。
 
-use crate::{check_len, checked_mul};
+use crate::{check_len, checked_mul, PARALLEL_MIN_ELEMS};
 use nexyra_core::Result;
+use rayon::prelude::*;
 
 fn validate(
     x: &[f32],
@@ -31,12 +32,26 @@ pub(crate) fn rms_norm(
     if cols == 0 {
         return Ok(());
     }
-    for (src, dst) in x.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
-        let ms = src.iter().map(|v| v * v).sum::<f32>() / cols as f32;
-        let inv = 1.0 / (ms + eps).sqrt();
-        for ((d, &v), &w) in dst.iter_mut().zip(src).zip(weight) {
-            *d = v * inv * w;
+    let run = |src_rows: &[f32], dst_rows: &mut [f32]| {
+        for (src, dst) in src_rows
+            .chunks_exact(cols)
+            .zip(dst_rows.chunks_exact_mut(cols))
+        {
+            let ms = src.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            for ((d, &v), &w) in dst.iter_mut().zip(src).zip(weight) {
+                *d = v * inv * w;
+            }
         }
+    };
+    let threads = rayon::current_num_threads();
+    if threads > 1 && rows.saturating_mul(cols) >= PARALLEL_MIN_ELEMS && rows > 1 {
+        let chunk = rows.div_ceil(threads).max(1) * cols;
+        out.par_chunks_mut(chunk)
+            .zip(x.par_chunks(chunk))
+            .for_each(|(dst, src)| run(src, dst));
+    } else {
+        run(x, out);
     }
     Ok(())
 }
@@ -54,13 +69,27 @@ pub(crate) fn layer_norm(
     if cols == 0 {
         return Ok(());
     }
-    for (src, dst) in x.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
-        let mean = src.iter().sum::<f32>() / cols as f32;
-        let var = src.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / cols as f32;
-        let inv = 1.0 / (var + eps).sqrt();
-        for (((d, &v), &w), &b) in dst.iter_mut().zip(src).zip(weight).zip(bias) {
-            *d = (v - mean) * inv * w + b;
+    let run = |src_rows: &[f32], dst_rows: &mut [f32]| {
+        for (src, dst) in src_rows
+            .chunks_exact(cols)
+            .zip(dst_rows.chunks_exact_mut(cols))
+        {
+            let mean = src.iter().sum::<f32>() / cols as f32;
+            let var = src.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / cols as f32;
+            let inv = 1.0 / (var + eps).sqrt();
+            for (((d, &v), &w), &b) in dst.iter_mut().zip(src).zip(weight).zip(bias) {
+                *d = (v - mean) * inv * w + b;
+            }
         }
+    };
+    let threads = rayon::current_num_threads();
+    if threads > 1 && rows.saturating_mul(cols) >= PARALLEL_MIN_ELEMS && rows > 1 {
+        let chunk = rows.div_ceil(threads).max(1) * cols;
+        out.par_chunks_mut(chunk)
+            .zip(x.par_chunks(chunk))
+            .for_each(|(dst, src)| run(src, dst));
+    } else {
+        run(x, out);
     }
     Ok(())
 }

@@ -3,8 +3,12 @@
 use nexyra_compute::Backend;
 use nexyra_core::{Error, Result};
 use nexyra_tensor::Tensor;
+use rayon::prelude::*;
 
 use super::{as_slice, dims_of, make, require_rank2, t_scale, Aux, Graph, NodeId, Op};
+
+/// これ以上の要素数なら行並列にする（スレッド起動の損益分岐）。
+const PARALLEL_MIN_ELEMS: usize = 32_768;
 
 fn require_vec(what: &str, t: &Tensor, len: usize) -> Result<()> {
     match t.shape().dims() {
@@ -252,19 +256,32 @@ impl Graph {
             )));
         }
         let data = vl.to_vec();
-        let mut total = 0.0f32;
-        for (row, &t) in data.chunks(cols).zip(targets) {
-            let t = t as usize;
-            if t >= cols {
-                return Err(Error::IndexOutOfBounds {
-                    index: t,
-                    len: cols,
-                });
-            }
+        if let Some(&t) = targets.iter().find(|&&t| t as usize >= cols) {
+            return Err(Error::IndexOutOfBounds {
+                index: t as usize,
+                len: cols,
+            });
+        }
+        let row_loss = |row: &[f32], t: usize| {
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let lse = max + row.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
-            total += lse - row[t];
-        }
+            lse - row[t]
+        };
+        // 行ごとの損失を集めてから行順に足す（並列でも加算順序は同じ）。
+        let losses: Vec<f32> = if rayon::current_num_threads() > 1
+            && rows.saturating_mul(cols) >= PARALLEL_MIN_ELEMS
+        {
+            data.par_chunks(cols)
+                .zip(targets.par_iter())
+                .map(|(row, &t)| row_loss(row, t as usize))
+                .collect()
+        } else {
+            data.chunks(cols)
+                .zip(targets)
+                .map(|(row, &t)| row_loss(row, t as usize))
+                .collect()
+        };
+        let total: f32 = losses.iter().sum();
         let value = make(&[], vec![total / rows as f32])?;
         let rg = self.any_grad(&[logits]);
         let id = self.push(Op::CrossEntropy, vec![logits], value, rg);
@@ -313,10 +330,22 @@ impl Graph {
                 };
                 let cols = *cols;
                 let mut dx = vec![0.0; y.len()];
-                for ((dr, yr), gr) in dx.chunks_mut(cols).zip(y.chunks(cols)).zip(gd.chunks(cols)) {
+                let run = |dr: &mut [f32], yr: &[f32], gr: &[f32]| {
                     let dot: f32 = yr.iter().zip(gr).map(|(a, b)| a * b).sum();
                     for ((d, yv), gv) in dr.iter_mut().zip(yr).zip(gr) {
                         *d = yv * (gv - dot);
+                    }
+                };
+                if rayon::current_num_threads() > 1 && y.len() >= PARALLEL_MIN_ELEMS {
+                    dx.par_chunks_mut(cols)
+                        .zip(y.par_chunks(cols))
+                        .zip(gd.par_chunks(cols))
+                        .for_each(|((dr, yr), gr)| run(dr, yr, gr));
+                } else {
+                    for ((dr, yr), gr) in
+                        dx.chunks_mut(cols).zip(y.chunks(cols)).zip(gd.chunks(cols))
+                    {
+                        run(dr, yr, gr);
                     }
                 }
                 vec![(inp(0), make(&dims_of(&node.value), dx)?)]
@@ -327,16 +356,43 @@ impl Graph {
                 let (x, w) = (val(0).to_vec(), val(1).to_vec());
                 let mut dx = vec![0.0; rows * cols];
                 let mut dw = vec![0.0; cols];
-                for r in 0..rows {
-                    let xr = &x[r * cols..(r + 1) * cols];
-                    let gr = &gd[r * cols..(r + 1) * cols];
-                    let ms = xr.iter().map(|v| v * v).sum::<f32>() / cols as f32;
-                    let inv = 1.0 / (ms + eps).sqrt();
-                    let s: f32 = (0..cols).map(|i| gr[i] * w[i] * xr[i]).sum();
-                    let k = inv * inv * inv / cols as f32 * s;
-                    for j in 0..cols {
-                        dw[j] += gr[j] * xr[j] * inv;
-                        dx[r * cols + j] = inv * w[j] * gr[j] - k * xr[j];
+                if rayon::current_num_threads() > 1
+                    && rows > 1
+                    && rows.saturating_mul(cols) >= PARALLEL_MIN_ELEMS
+                {
+                    dx.par_chunks_mut(cols).enumerate().for_each(|(r, drow)| {
+                        let xr = &x[r * cols..(r + 1) * cols];
+                        let gr = &gd[r * cols..(r + 1) * cols];
+                        let ms = xr.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+                        let inv = 1.0 / (ms + eps).sqrt();
+                        let s: f32 = (0..cols).map(|i| gr[i] * w[i] * xr[i]).sum();
+                        let k = inv * inv * inv / cols as f32 * s;
+                        for j in 0..cols {
+                            drow[j] = inv * w[j] * gr[j] - k * xr[j];
+                        }
+                    });
+                    // dw は行順に足して加算順序を保つ。
+                    for r in 0..rows {
+                        let xr = &x[r * cols..(r + 1) * cols];
+                        let gr = &gd[r * cols..(r + 1) * cols];
+                        let ms = xr.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+                        let inv = 1.0 / (ms + eps).sqrt();
+                        for j in 0..cols {
+                            dw[j] += gr[j] * xr[j] * inv;
+                        }
+                    }
+                } else {
+                    for r in 0..rows {
+                        let xr = &x[r * cols..(r + 1) * cols];
+                        let gr = &gd[r * cols..(r + 1) * cols];
+                        let ms = xr.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+                        let inv = 1.0 / (ms + eps).sqrt();
+                        let s: f32 = (0..cols).map(|i| gr[i] * w[i] * xr[i]).sum();
+                        let k = inv * inv * inv / cols as f32 * s;
+                        for j in 0..cols {
+                            dw[j] += gr[j] * xr[j] * inv;
+                            dx[r * cols + j] = inv * w[j] * gr[j] - k * xr[j];
+                        }
                     }
                 }
                 vec![
@@ -398,15 +454,17 @@ impl Graph {
                 ]
             }
             Op::Silu => {
-                let dx: Vec<f32> = val(0)
-                    .to_vec()
-                    .iter()
-                    .zip(&gd)
-                    .map(|(&x, &gv)| {
-                        let s = 1.0 / (1.0 + (-x).exp());
-                        gv * (s + x * s * (1.0 - s))
-                    })
-                    .collect();
+                let x = val(0).to_vec();
+                let elem = |(&x, &gv): (&f32, &f32)| {
+                    let s = 1.0 / (1.0 + (-x).exp());
+                    gv * (s + x * s * (1.0 - s))
+                };
+                let dx: Vec<f32> =
+                    if rayon::current_num_threads() > 1 && x.len() >= PARALLEL_MIN_ELEMS {
+                        x.par_iter().zip(gd.par_iter()).map(elem).collect()
+                    } else {
+                        x.iter().zip(&gd).map(elem).collect()
+                    };
                 vec![(inp(0), make(&dims_of(val(0)), dx)?)]
             }
             Op::CrossEntropy => {
@@ -414,12 +472,24 @@ impl Graph {
                 let x = val(0).to_vec();
                 let scale = gd[0] / rows as f32;
                 let mut dl = vec![0.0; rows * cols];
-                for ((dr, xr), &t) in dl.chunks_mut(cols).zip(x.chunks(cols)).zip(indices()?) {
+                let run = |dr: &mut [f32], xr: &[f32], &t: &usize| {
                     let max = xr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let sum: f32 = xr.iter().map(|v| (v - max).exp()).sum();
                     for (j, (d, v)) in dr.iter_mut().zip(xr).enumerate() {
                         let p = (v - max).exp() / sum;
                         *d = (p - if j == t { 1.0 } else { 0.0 }) * scale;
+                    }
+                };
+                if rayon::current_num_threads() > 1
+                    && rows.saturating_mul(cols) >= PARALLEL_MIN_ELEMS
+                {
+                    dl.par_chunks_mut(cols)
+                        .zip(x.par_chunks(cols))
+                        .zip(indices()?.par_iter())
+                        .for_each(|((dr, xr), t)| run(dr, xr, t));
+                } else {
+                    for ((dr, xr), &t) in dl.chunks_mut(cols).zip(x.chunks(cols)).zip(indices()?) {
+                        run(dr, xr, &t);
                     }
                 }
                 vec![(inp(0), make(&[rows, cols], dl)?)]

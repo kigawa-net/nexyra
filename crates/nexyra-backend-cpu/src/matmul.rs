@@ -2,6 +2,11 @@
 
 use crate::{check_len, checked_mul};
 use nexyra_core::Result;
+use rayon::prelude::*;
+
+/// 並列化する最小の積和回数（`m * k * n`）。これ未満はスレッド起動の
+/// オーバーヘッドが計算を上回るので 1 スレッドで計算する。
+const PARALLEL_MIN_MACS: u128 = 1 << 20;
 
 /// 形状と長さを検査し、AVX2/FMA が使えれば SIMD、なければスカラーで計算する。
 pub(crate) fn matmul(
@@ -79,9 +84,32 @@ fn matmul_simd_unchecked(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        // SAFETY: 実行時検出で AVX2 と FMA の対応を確認済み。
-        // a.len()==m*k, b.len()==k*n, out.len()==m*n は呼び出し元で検査済み。
-        unsafe { avx2::matmul(a, b, out, m, k, n) };
+        let macs = (m as u128) * (k as u128) * (n as u128);
+        let threads = rayon::current_num_threads();
+        if threads > 1 && macs >= PARALLEL_MIN_MACS && m >= 8 && k > 0 && n > 0 {
+            // 行方向に分割する。各出力要素の積和順序は 1 スレッド版と
+            // 同じなので、結果はビット単位で一致する。
+            let mut chunk = m.div_ceil(threads).max(1);
+            // MR=4 のタイル境界に揃える。
+            chunk = chunk.div_ceil(4) * 4;
+            out.par_chunks_mut(chunk * n)
+                .enumerate()
+                .for_each(|(ci, os)| {
+                    let rows = os.len() / n;
+                    if rows == 0 {
+                        return;
+                    }
+                    let i0 = ci * chunk;
+                    let a_sub = &a[i0 * k..(i0 + rows) * k];
+                    // SAFETY: 実行時検出で AVX2 と FMA の対応を確認済み。
+                    // a_sub.len()==rows*k, b.len()==k*n, os.len()==rows*n。
+                    unsafe { avx2::matmul(a_sub, b, os, rows, k, n) };
+                });
+        } else {
+            // SAFETY: 実行時検出で AVX2 と FMA の対応を確認済み。
+            // a.len()==m*k, b.len()==k*n, out.len()==m*n は呼び出し元で検査済み。
+            unsafe { avx2::matmul(a, b, out, m, k, n) };
+        }
         return true;
     }
     let _ = (a, b, out, m, k, n);
@@ -373,6 +401,25 @@ mod tests {
     fn simd_shape_errors() {
         let mut o = [0.0; 4];
         assert!(super::matmul_simd(&[1.0; 5], &[1.0; 6], &mut o, 2, 3, 2).is_err());
+    }
+
+    /// 並列経路は 1 スレッドの AVX2 経路とビット単位で一致する。
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn parallel_matches_serial_exactly() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        for &(m, k, n) in &[(256, 64, 96), (37, 512, 64), (129, 128, 64)] {
+            let a = rand_vec(m * k, 31 + m as u32);
+            let b = rand_vec(k * n, 97 + n as u32);
+            let mut par = vec![0.0; m * n];
+            super::matmul(&a, &b, &mut par, m, k, n).unwrap();
+            let mut ser = vec![0.0; m * n];
+            // SAFETY: 実行時検出済み・長さは rand_vec で一致。
+            unsafe { super::avx2::matmul(&a, &b, &mut ser, m, k, n) };
+            assert_eq!(par, ser, "m{m} k{k} n{n}");
+        }
     }
 
     #[test]
